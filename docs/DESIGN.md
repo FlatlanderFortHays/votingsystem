@@ -69,9 +69,12 @@ only: no instance shares state with another.
 `localhost` counts as a secure context, so WebAuthn works without TLS, and the RP ID is `localhost`.
 
 **Public: one site, separate tier hosts.**
-- The website is served by Cloudflare Pages. Its hostname is the passkey **RP ID** for every
-  county. `pages.dev` is a public suffix, so the RP ID must be the full `<project>.pages.dev` name
-  (or a custom domain later).
+- The website is served by Cloudflare Pages at **`https://votingsystem-61a.pages.dev`**. That
+  hostname is the passkey **RP ID** for every county: `votingsystem-61a.pages.dev`. `pages.dev` is a
+  public suffix, so the RP ID must be the full project hostname. A custom domain would mean a new
+  RP ID, and every voter would need to enroll new passkeys.
+- Pages build settings: root directory blank, build command `npm run build --workspace web`,
+  output directory `web/dist`, and `NODE_VERSION=22`.
 - Each tier instance has its own public HTTPS hostname through the Cloudflare Tunnel (`publicUrl` in
   config). The browser calls the three tiers **directly**, so a vote is three requests to three
   separate servers, visible in the browser's network tab.
