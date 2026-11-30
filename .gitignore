@@ -1,0 +1,20 @@
+node_modules/
+dist/
+*.log
+
+# Env files: only .env.example is committed
+.env
+.env.*
+!.env.example
+
+# Tier signing keys and trustee key shares never go in git (docs/DESIGN.md §9)
+keys/
+*.share.json
+*.pem
+*.key
+
+# Host-specific ops notes stay local (public repo)
+*.local.md
+
+# Course materials (instructor's documents)
+Final Project*.pdf

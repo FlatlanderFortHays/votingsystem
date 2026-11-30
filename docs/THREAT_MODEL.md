@@ -1,0 +1,133 @@
+# VotingSystem: threat model and scorecard
+
+Status: Phase 0, 2026-11-30. This document defines what "more secure than mail-in voting" means
+for this project, and how the simulator checks it. Design details are in [DESIGN.md](DESIGN.md),
+and sources ([R#]) are in [REFERENCES.md](REFERENCES.md).
+
+## 1. The claim, and what we don't claim
+
+**Claim:** on each row of the scorecard (§4) marked *Yes*, this design gives a stronger guarantee
+than postal mail-in voting, and the simulator shows it by running the listed attacks.
+
+**Not claimed:**
+- that this design is safe for real elections (see [R1][R12], and the deployed systems analysed in [R10][R11][R17][R23]);
+- that it matches in-person voting;
+- that it resists denial of service better than mail-in (§6, R-4);
+- that it resists coercion better than mail-in (§6, R-2);
+- that the demo shows any real separation of power. Patrick holds every key (§6, R-11).
+
+## 2. Security goals
+
+| Goal | Meaning here |
+|---|---|
+| G1 Eligibility | Only registered, identity-checked voters can cast a ballot. |
+| G2 One voter, one vote | At most one ballot per voter is counted (the last one, if they re-vote). |
+| G3 Ballot secrecy | No single party can learn how a voter voted; only per-county totals are ever decrypted. |
+| G4 Cast as intended | The encrypted ballot holds what the voter chose (Benaloh audit). |
+| G5 Recorded as cast | The ballot each database stored is exactly the one the voter cast (tracking code plus 3 signed confirmations). |
+| G6 Counted as recorded | Anyone can check that the results come from the stored ballots (public totals plus decryption proofs). |
+| G7 Custody across tiers | County, state and federal hold the same ballots, and any difference is detected. |
+| G8 PII privacy | Federal never sees identities, and the public board has none. |
+| G9 Availability | Voters can vote and confirm while the system is up. This is a weak spot, documented rather than solved. |
+
+## 3. Adversaries and trust assumptions
+
+| Id | Adversary | Can |
+|---|---|---|
+| A1 | Network attacker | Observe and tamper with traffic, replay requests. |
+| A2 | Malicious voter | Send malformed ballots, double-vote, register twice. |
+| A3 | Malware on the voter's device | Change what's encrypted, show false screens. |
+| A4 | One dishonest tier: a county, state or federal insider, **including a DB superuser** | Insert, drop or edit its own rows, sign whatever it likes with its own key, refuse service. |
+| A5 | Coercer or vote buyer | Watch the voter vote, demand proof. |
+| A6 | Credential thief | Use a stolen passkey, for example through a taken-over synced account. |
+| A7 | Rogue trustee | Pick a malicious key share, publish a false decryption share. |
+| A8 | DoS attacker | Flood or take down a tier. |
+
+**Trust assumptions:**
+- At least **two of the three tiers** holding a county's ballots are honest at any time. With one
+  honest tier, a problem is still **detected**, but nobody can tell which side is right without the
+  voters' receipts.
+- At least **one trustee** is honest (n-of-n, for secrecy).
+- The voter's authenticator (phone or security key) isn't compromised.
+- The cryptographic primitives (ristretto255, SHA-2, Ed25519, ECDSA P-256) are sound.
+
+## 4. Scorecard: mail-in vs this design
+
+The mail-in baseline is described qualitatively. Back each baseline sentence with a source
+before it goes into the final report.
+
+| # | Area | Mail-in baseline | This design | Scenarios | Better? |
+|---|---|---|---|---|---|
+| 1 | Who is voting | Envelope signature matched by staff: subjective, and varies between jurisdictions | Passkey (UV required) enrolled after an ID check; **each ballot is signed by it** | S08, S13 | **Yes** |
+| 2 | Ballot in transit | Ballots can be stolen, intercepted or lost in the mail; absentee ballots are called the largest source of potential fraud [R22] | Nothing physical in transit; signed, replay-proof submission; a vote notice and re-voting override a thief | S07, S08, S13 | **Yes** |
+| 3 | Voter can verify | At best, "ballot received" tracking | Tracking code, **3 signed confirmations at cast time**, Check my vote, a public board | S02, S04, S05 | **Yes** |
+| 4 | Secrecy | Depends on staff separating envelope from ballot | Ballot encrypted in the browser; key split across every office (n-of-n); only totals decrypted | crypto tests, S15, S16 | **Yes** |
+| 5 | Custody between offices | Procedure and chain-of-custody forms | **Every ballot held by 3 independent databases**; continuous comparison; append-only, signed boards | S01, S02, S03, S04 | **Yes** |
+| 6 | Double voting | Manual roll cross-checks, often after the fact | Proofs stop overvotes; `(alias, seq)` rules; in-state dedup plus a federal cross-state fingerprint match | S06, S09, S10, S11 | **Yes** |
+| 7 | Coercion / vote buying | Voted at home, so a coercer can watch | Re-vote until close, and the receipt doesn't reveal the vote. A coercer who holds the credential until close still wins | S13 | **≈ Equal** |
+| 8 | Attacks at scale | Physical fraud scales poorly | One exploit could reach many ballots. Signatures, three witnesses and public verifiability make mass forgery **detectable** | S01, S06, S14 | **Measured** |
+| 9 | Voter's device | n/a (paper) | A lying device is caught by Benaloh audits with probability `1 − (1−p)^k` (§5.1) | S12 | **Measured** |
+| 10 | Server compromise / outage | Distributed and physical; no single point of DoS | No server can read or forge ballots; **an outage blocks full confirmation** | S01–S05, S19 | **Partly** (R-4) |
+
+## 5. Attack scenarios (simulator)
+
+Each scenario has an expected outcome. `npm run scorecard` runs them all and fails if any outcome
+regresses. **Must** scenarios are needed for the walkthrough (DESIGN §18).
+
+| Id | Pri | Attack | Expected outcome | Caught by | Pass when |
+|---|---|---|---|---|---|
+| S01 | Must | A tier inserts a ballot with no valid passkey signature (DB superuser) | **Detected**, tally blocked | reconciler (extra at one tier), verifier | alert names the county and `tc` within 40 s; certification refused |
+| S02 | Must | A tier confirms a ballot, then deletes it (trigger disabled) | **Detected** | reconciler; the voter's receipt holds that tier's signed confirmation | alert within 40 s; Check my vote shows the tier as missing |
+| S03 | Must | Insider edits a stored ballot's ciphertext in SQL | **Detected** | `tc` recompute fails; reconciler hash mismatch; board chain check | alert names the `tc`; chain verification fails at that tier |
+| S04 | Must | A tier returns a confirmation with a different `tc` | **Detected at cast time** | browser check (DESIGN §10.4) | that line shows red Mismatch; no "confirmed across all 3" |
+| S05 | Must | One tier is down during casting | **No loss** | browser retry (and catch-up, Should) | Retrying… until restart, then all 3 Confirmed; counts match |
+| S06 | Must | Malformed ballot: 2 for one option, or two selections in a contest | **Blocked** at all 3 | 0-or-1 and contest proofs | 400 from every tier; counts unchanged |
+| S07 | Must | Replay of an accepted cast request | **No effect** | idempotent intake | same confirmation returned; count unchanged |
+| S08 | Must | Cast request re-pointed at another county, election or alias | **Blocked** | the passkey challenge binds election, alias, seq and `tc` | WebAuthn verification fails at every tier |
+| S09 | Must | Voter submits a second ballot with the same `seq` | **Blocked** + alert | `(alias, seq)` rule | 409 plus an equivocation alert; first ballot stands |
+| S10 | Must | Same person registers in Aurora and Borealis | **Detected** | federal fingerprint match | both registrations `pending_review` |
+| S11 | Must | Same person registers twice in one state | **Blocked** | state dedup | second application rejected |
+| S12 | Must | Device malware flips selections; voters audit with probability p | **Detected** at the expected rate | Benaloh audit | measured detection rate within the confidence interval of `1 − (1−p)^k` |
+| S13 | Should | A stolen passkey casts a ballot | **Detected + overridden** | vote notice, re-vote | final tally has the real voter's choice; notice sent |
+| S14 | Should | A county pads its roster with fake aliases | **Detected** | roster size vs state registry count | alert at the state |
+| S15 | Must | Rogue trustee key with no valid proof of knowledge | **Blocked** | PoK check | key rejected; ceremony can't finish |
+| S16 | Must | Trustee publishes a false decryption share | **Blocked** | decryption proof checked at every tier | share rejected; not certified |
+| S17 | Could | Mass fake recoveries in one county | **Detected** | recovery-rate anomaly | alert |
+| S18 | Could | A tier rewrites its own history and re-signs the chain | Partly detected (ballot sets diverge); fully with countersigned checkpoints | reconciler; checkpoints | alert |
+| S19 | – | DoS on one tier | **Not mitigated**: confirmation blocked | – | documented only (R-4) |
+
+### 5.1 Device-malware detection math (S12)
+The device shows the tracking code **before** it learns whether the voter will cast or audit, so
+it can't adapt. If each voter audits with probability `p` before casting, a device that cheats on `k`
+ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k = 50`, that's
+`0.9^50 ≈ 0.5%`. The simulator measures the real detection rate over many runs and compares.
+
+## 6. Residual risks (stated plainly in the report)
+
+- **R-1 Registration-time insider fraud.** A dishonest registrar and state could add fake voters.
+  Roster-size checks and audits *detect* inconsistencies but don't *prevent* it. This is the same
+  weak point voter rolls have today.
+- **R-2 Coercion.** Re-voting beats a one-time coercer, but not one who controls the credential until
+  polls close. Real coercion resistance needs JCJ-style fake credentials [R8]. Rated equal to mail-in.
+- **R-3 Compromised web origin.** The site serves the code that encrypts *and* draws the 3-line
+  screen, so malicious code could do both. Mitigations: Benaloh audit checked with the independent
+  verifier CLI, Check my vote from a second device, and a published build hash. Not fully solved.
+- **R-4 Availability.** All three tiers must be up for full confirmation, so one outage blocks it
+  everywhere. Strictly worse than mail-in here.
+- **R-5 Trustees.** n-of-n means all trustees must collude to read individual ballots, which is
+  strong secrecy, but one lost key share blocks the tally. k-of-n DKG [R16] trades some of that
+  secrecy for availability.
+- **R-6 Long-term secrecy.** Elliptic-curve ElGamal isn't post-quantum, so encrypted ballots kept on
+  public boards could be decrypted by a future quantum computer. This affects similar E2E-V systems too.
+- **R-7 Synced-passkey account takeover.** Whoever takes over a voter's Apple or Google account gets
+  their passkey. Mitigated by vote notices and re-voting (S13).
+- **R-8 Linking aliases to voters.** The county database links aliases to voters. Without trustee
+  collusion that reveals only *that* and *when* someone voted, which is already public record for
+  mail-in.
+- **R-9 Same code at every tier.** All three tiers run the same intake module, so a bug that accepts
+  a bad ballot is accepted three times. The three-way check guards against a dishonest tier, not
+  against a shared bug. Partial mitigation: the independent verifier re-checks every ballot from the boards.
+- **R-10 Timing and IP metadata.** Server logs could link a voter's connection to an alias. That
+  doesn't reveal the vote.
+- **R-11 Demo key custody.** Patrick holds every tier key and trustee share. The demo shows the
+  *mechanisms*, not a real separation of power.

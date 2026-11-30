@@ -1,0 +1,11 @@
+# Checkouts use LF even when core.autocrlf is true (Windows).
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.zip binary
