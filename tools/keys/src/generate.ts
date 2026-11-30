@@ -1,5 +1,6 @@
 // `npm run keys:generate -- [--config <path>] [--keys-dir <path>]`
-// Creates any missing tier key and pins its public key in the config. Never prints a secret key.
+// Creates any missing tier key and the states' fingerprint key (keys/states_fp.key), and pins each
+// tier's public key in the config. Never prints a secret key.
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { DEFAULT_CONFIG_PATH, DEFAULT_KEYS_DIR } from '@vs/shared/node';
@@ -20,6 +21,7 @@ try {
   console.log(`keys directory: ${keysDir}`);
   console.log(`created:  ${result.created.length > 0 ? result.created.join(', ') : '(none)'}`);
   console.log(`existing: ${result.existing.length > 0 ? result.existing.join(', ') : '(none)'}`);
+  console.log(`states fingerprint key: ${result.statesKey}`);
   console.log(
     result.configUpdated
       ? `config updated with public keys: ${configPath}`

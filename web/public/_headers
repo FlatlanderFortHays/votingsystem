@@ -1,0 +1,11 @@
+# Cloudflare Pages response headers for every page and asset.
+# The site is never meant to be framed: frame-ancestors / X-Frame-Options stop UI redressing of
+# the registrar console and the passkey ceremonies (the tier servers also refuse WebAuthn responses
+# made in a cross-origin iframe). The CSP allows only the site's own scripts and styles; API calls
+# go to the tier servers over HTTPS.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(), microphone=(), geolocation=()

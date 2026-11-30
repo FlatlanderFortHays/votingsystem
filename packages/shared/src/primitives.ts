@@ -28,6 +28,7 @@ export const IsoTimestampSchema = z.iso.datetime({ precision: 3 }); // Date#toIS
 export const SeqSchema = z.int().min(1).max(1_000_000); // voter ballot seq (DESIGN 10.2)
 export const BoardSeqSchema = z.int().min(1); // z.int() = safe integer
 export const CountSchema = z.int().min(0);
+export const UuidSchema = z.uuid(); // lower-case RFC 9562 UUID, e.g. from crypto.randomUUID()
 export const TierKindSchema = z.enum(['county', 'state', 'federal']);
 export const ElectionStateSchema = z.enum([
   'DRAFT',

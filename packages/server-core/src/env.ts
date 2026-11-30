@@ -36,6 +36,13 @@ export interface ServerEnv {
   peerTimeoutMs: number;
   requestMaxSkewMs: number;
   logLevel: LogLevel;
+  sessionIdleMs: number;
+  sessionAbsoluteMs: number;
+  enrollmentCodeTtlMs: number;
+  webauthnChallengeTtlMs: number;
+  rateLimitMultiplier: number;
+  registrationSyncEnabled: boolean;
+  registrationSyncIntervalMs: number;
 }
 
 // Tiers are only ever reached through the local tunnel end or a reverse proxy on the same host,
@@ -122,13 +129,15 @@ export function parseServerEnv(env: NodeJS.ProcessEnv): ServerEnv {
     fail('TIER_SIGNING_KEY', 'must be a canonical base64url 32-byte seed');
   }
 
-  const enabledRaw = get('RECONCILE_ENABLED');
-  let reconcileEnabled = true;
-  if (enabledRaw !== undefined) {
-    if (enabledRaw === 'true') reconcileEnabled = true;
-    else if (enabledRaw === 'false') reconcileEnabled = false;
-    else fail('RECONCILE_ENABLED', `must be true or false, got "${enabledRaw}"`);
-  }
+  const bool = (name: string, fallback: boolean): boolean => {
+    const v = get(name);
+    if (v === undefined) return fallback;
+    if (v === 'true') return true;
+    if (v === 'false') return false;
+    fail(name, `must be true or false, got "${v}"`);
+    return fallback;
+  };
+  const reconcileEnabled = bool('RECONCILE_ENABLED', true);
 
   const result: ServerEnv = {
     tierId,
@@ -150,6 +159,13 @@ export function parseServerEnv(env: NodeJS.ProcessEnv): ServerEnv {
     peerTimeoutMs: int('PEER_TIMEOUT_MS', 3_000, 100, MAX_TIMER_MS),
     requestMaxSkewMs: int('REQUEST_MAX_SKEW_MS', 60_000, 1_000, Number.MAX_SAFE_INTEGER),
     logLevel: choice('LOG_LEVEL', 'info', LOG_LEVELS),
+    sessionIdleMs: int('SESSION_IDLE_MS', 1_800_000, 1_000, 86_400_000),
+    sessionAbsoluteMs: int('SESSION_ABSOLUTE_MS', 28_800_000, 1_000, 604_800_000),
+    enrollmentCodeTtlMs: int('ENROLLMENT_CODE_TTL_MS', 900_000, 1_000, 86_400_000),
+    webauthnChallengeTtlMs: int('WEBAUTHN_CHALLENGE_TTL_MS', 300_000, 1_000, 3_600_000),
+    rateLimitMultiplier: int('RATE_LIMIT_MULTIPLIER', 1, 1, 100_000),
+    registrationSyncEnabled: bool('REGISTRATION_SYNC_ENABLED', true),
+    registrationSyncIntervalMs: int('REGISTRATION_SYNC_INTERVAL_MS', 5_000, 100, MAX_TIMER_MS),
   };
   if (problems.length > 0) throw new Error(`Invalid configuration: ${problems.join('; ')}`);
   return result;

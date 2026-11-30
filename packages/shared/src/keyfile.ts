@@ -12,3 +12,14 @@ export const TierKeyFileSchema = z.strictObject({
 });
 
 export type TierKeyFile = z.infer<typeof TierKeyFileSchema>;
+
+// keys/states_fp.key: K_states, the HMAC key shared by the state tiers only (fingerprints sent to
+// federal). Never committed. Federal and county code never read it.
+export const StatesFpKeyFileSchema = z.strictObject({
+  format: z.literal('vs-states-fp-key/v1'),
+  algorithm: z.literal('HMAC-SHA256'),
+  secretKey: B64u32Schema, // 32 random bytes
+  createdAt: IsoTimestampSchema,
+});
+
+export type StatesFpKeyFile = z.infer<typeof StatesFpKeyFileSchema>;

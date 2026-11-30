@@ -7,7 +7,7 @@ import { testDb, underHarness } from '@vs/test-harness/env';
 import { COMMON_MIGRATIONS_DIR, createPool, listMigrations, runMigrations } from '../src/index.js';
 import { migrate, resetSchema } from './helpers/db.js';
 
-const ALL = ['0001_board', '0002_ballots', '0003_mutable_state'];
+const ALL = ['0001_board', '0002_ballots', '0003_mutable_state', '0004_auth'];
 
 describe('listMigrations (files only)', () => {
   let tmp: string;
@@ -26,6 +26,7 @@ describe('listMigrations (files only)', () => {
         ['0001_board', 1],
         ['0002_ballots', 2],
         ['0003_mutable_state', 3],
+        ['0004_auth', 4],
       ],
     );
     for (const f of files) assert.match(f.checksum, /^[0-9a-f]{64}$/);
@@ -92,6 +93,7 @@ describe('runMigrations', { skip: underHarness() ? false : 'run through npm test
       'applied 0001_board',
       'applied 0002_ballots',
       'applied 0003_mutable_state',
+      'applied 0004_auth',
       'database is up to date',
     ]);
   });
@@ -129,21 +131,21 @@ describe('runMigrations', { skip: underHarness() ? false : 'run through npm test
     const dir = join(tmp, 'failing');
     await cp(COMMON_MIGRATIONS_DIR, dir, { recursive: true });
     await writeFile(
-      join(dir, '0004_broken.sql'),
+      join(dir, '0099_broken.sql'),
       'CREATE TABLE ok_part (x int);\nSELECT * FROM no_such_table;\n',
     );
-    await assert.rejects(migrate('county', [dir]), /Migration 0004_broken failed: .*no_such_table/);
+    await assert.rejects(migrate('county', [dir]), /Migration 0099_broken failed: .*no_such_table/);
     const owner = createPool(testDb('county').owner, 1);
     try {
       const { rows } = await owner.query("SELECT to_regclass('public.ok_part') AS t");
       assert.equal((rows[0] as { t: unknown }).t, null);
       const applied = await owner.query('SELECT version FROM schema_migrations');
-      assert.equal(applied.rowCount, 3);
+      assert.equal(applied.rowCount, 4);
     } finally {
       await owner.end();
     }
     // The file content is what we wrote (sanity check that the edit landed).
-    assert.match(await readFile(join(dir, '0004_broken.sql'), 'utf8'), /no_such_table/);
+    assert.match(await readFile(join(dir, '0099_broken.sql'), 'utf8'), /no_such_table/);
   });
 
   it('two runners at once apply each migration exactly once', async () => {
@@ -157,7 +159,7 @@ describe('runMigrations', { skip: underHarness() ? false : 'run through npm test
       ]);
       assert.deepEqual([...ra, ...rb].sort(), ALL);
       const { rows } = await a.query('SELECT version FROM schema_migrations');
-      assert.equal(rows.length, 3);
+      assert.equal(rows.length, 4);
     } finally {
       await a.end();
       await b.end();

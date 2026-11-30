@@ -1,7 +1,8 @@
 # VotingSystem: threat model and scorecard
 
-Status: Phase 0, 2026-11-30. This document defines what "more secure than mail-in voting" means
-for this project, and how the simulator checks it. Design details are in [DESIGN.md](DESIGN.md),
+Status, 2026-11-30: written in Phase 0. S10 and S11 are covered by Phase 2 tests; the other
+scenarios wait for voting and the simulator. This document defines what "more secure than mail-in
+voting" means for this project, and how the simulator checks it. Design details are in [DESIGN.md](DESIGN.md),
 and sources ([R#]) are in [REFERENCES.md](REFERENCES.md).
 
 ## 1. The claim, and what we don't claim
@@ -85,8 +86,8 @@ regresses. **Must** scenarios are needed for the walkthrough (DESIGN §18).
 | S07 | Must | Replay of an accepted cast request | **No effect** | idempotent intake | same confirmation returned; count unchanged |
 | S08 | Must | Cast request re-pointed at another county, election or alias | **Blocked** | the passkey challenge binds election, alias, seq and `tc` | WebAuthn verification fails at every tier |
 | S09 | Must | Voter submits a second ballot with the same `seq` | **Blocked** + alert | `(alias, seq)` rule | 409 plus an equivocation alert; first ballot stands |
-| S10 | Must | Same person registers in Aurora and Borealis | **Detected** | federal fingerprint match | both registrations `pending_review` |
-| S11 | Must | Same person registers twice in one state | **Blocked** | state dedup | second application rejected |
+| S10 | Must | Same person registers in Aurora and Borealis | **Detected** | federal fingerprint match | both registrations `pending_review` (`cross_state_match`); the first county's unused enrollment code is superseded; Phase 3 rosters take only `registered` voters. Tested: e2e 5, federal and state tests |
+| S11 | Must | Same person registers twice in one state | **Blocked** | state dedup | second application rejected (`already_registered`, same licence). Same name and birth date with a different licence is held as `pending_review` instead. Tested: e2e 3 and 4, state registry tests |
 | S12 | Must | Device malware flips selections; voters audit with probability p | **Detected** at the expected rate | Benaloh audit | measured detection rate within the confidence interval of `1 − (1−p)^k` |
 | S13 | Should | A stolen passkey casts a ballot | **Detected + overridden** | vote notice, re-vote | final tally has the real voter's choice; notice sent |
 | S14 | Should | A county pads its roster with fake aliases | **Detected** | roster size vs state registry count | alert at the state |
@@ -106,7 +107,10 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
 
 - **R-1 Registration-time insider fraud.** A dishonest registrar and state could add fake voters.
   Roster-size checks and audits *detect* inconsistencies but don't *prevent* it. This is the same
-  weak point voter rolls have today.
+  weak point voter rolls have today. Approvals, rejections, enrollment codes and recoveries record
+  the acting registrar's id (in the application's `decided_by` and the append-only
+  `application_events`), so a dishonest registrar leaves an attributable trail. The state doesn't yet keep the county's signed request,
+  so that trail lives at the county only.
 - **R-2 Coercion.** Re-voting beats a one-time coercer, but not one who controls the credential until
   polls close. Real coercion resistance needs JCJ-style fake credentials [R8]. Rated equal to mail-in.
 - **R-3 Compromised web origin.** The site serves the code that encrypts *and* draws the 3-line
@@ -131,3 +135,14 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
   doesn't reveal the vote.
 - **R-11 Demo key custody.** Patrick holds every tier key and trustee share. The demo shows the
   *mechanisms*, not a real separation of power.
+- **R-12 A compromised state can flag other states' voters.** Every state holds `K_states`, and the
+  fake identities are public. So whoever holds `K_states` and one state's signing key can compute
+  the fingerprints of another state's voters and send them, pushing those voters to
+  `pending_review`. Federal can't tell these from real fingerprints. Detection needs per-state
+  volume monitoring, or published per-state counts compared with registry sizes (deferred with
+  S14/S17). Real ERIC-style matching has the same weakness.
+- **R-13 `K_states` on a single host.** In the dev layout every tier is started with the same
+  `keys/` directory, so a compromised federal process could read `keys/states_fp.key` and reverse
+  fingerprints by trying every identity. "Federal never holds `K_states`" holds at code level: no
+  federal or county code loads it, and the launcher passes it to state tiers only. A real deployment
+  needs a separate keys directory and OS user per tier.

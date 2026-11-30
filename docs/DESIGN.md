@@ -1,9 +1,11 @@
 # VotingSystem: design
 
-Status, 2026-11-30: §18 Must items 1–2 are built.
-- Built: the workspace skeleton, config and keys, bootstrap SQL, server-core, the signed board, the
-  reconciler, and the ballot cryptography package.
-- Not built yet: registration, passkeys, voting, tally and the simulator.
+Status, 2026-11-30: §18 Must items 1–3 are built.
+- Built in Phase 1: the workspace skeleton, config and keys, bootstrap SQL, server-core, the signed
+  board, the reconciler, and the ballot cryptography package.
+- Built in Phase 2: registration (§5), passkeys and sessions (§6), passkey recovery, and the
+  register, enroll, login and registrar pages of the website.
+- Not built yet: the election lifecycle, voting, the tally and the simulator.
 
 This document is the source of truth for how the system works. When code and this document
 disagree, fix one of them on purpose.
@@ -101,6 +103,7 @@ only: no instance shares state with another.
 |---|---|---|---|
 | Voter applications + PII | own voters | registry copy (authoritative, HAVA-style [R19]) | **no PII**, only keyed fingerprints (§5) |
 | Simulated DMV records | – | yes (seeded) | – |
+| Passkeys, sessions, enrollment codes (§6) | own voters and registrars | – (tables exist for Phase 3 admins) | – (same) |
 | Alias roster (alias + passkey public keys) | own county (and the private alias→voter link) | its counties | all counties |
 | Ballots (full encrypted ballot, every contest) | own county | its counties | all counties |
 | Sealed running totals, per county | own county | each of its counties | each county |
@@ -117,36 +120,96 @@ voter ──apply──▶ county ──(registrar approves)──▶ state ─�
                    └──────── statewide id / held ───┘
 ```
 
+Every tier-to-tier call is a signed request (§9). Each hop answers synchronously, and status also
+flows back **by pull**: the county polls the state's `GET /registry/events`, and the state polls
+federal's `GET /fingerprints/flags`, each with a cursor, every `REGISTRATION_SYNC_INTERVAL_MS`
+(default 5 s). Applications stuck in `approved` and registrations stuck in `pending_federal` are
+retried by the same loops.
+
 1. **Apply.** On the county portal the voter enters a generated fake identity: name, date of
-   birth, address in the county, a fake driver's licence number and the last 4 of a fake SSN.
-2. **DMV check.** The county asks the state `POST /dmv/verify`. The state checks the details
-   against its seeded `dmv_records` table and returns match or no match.
-3. **Registrar approval.** A registrar reviews the application in the registrar portal. This
-   stands in for an in-person ID check. On approval, the county sends the record to its state,
-   signed with the county's key.
-4. **State registry.** The state checks the county's signature and the DMV match. It then dedups
-   within the state: the same licence number, or the same normalized name and date of birth, counts
-   as a duplicate. If it's clean, it assigns a random statewide voter id.
+   birth, address in the county, a fake driver's licence number and the last 4 of a fake SSN
+   (`packages/identities` generates them, including cross-state "movers" and same-name
+   "namesakes" for the demo). The county answers with an application id and a status token. The
+   page checks status with `GET /applications/:id/status`, sending the token in the
+   `Authorization` header so it never appears in a URL.
+2. **Registrar approval.** A registrar reviews the queue in the registrar portal. This stands in
+   for an in-person ID check.
+3. **DMV check, at approval.** Only on approval does the county ask the state
+   `POST /dmv/verify`, so the public apply endpoint is never a DMV lookup oracle. The state compares
+   the details with its seeded `dmv_records` and answers `match` or `no_match`. A `no_match`
+   rejects the application (`dmv_no_match`). If the state is unreachable, approval answers 503 and
+   nothing changes. A state whose DMV holds no records for that county answers 503
+   `dmv_unavailable`, never `no_match`, so an unseeded DMV can't reject everyone. The state gives
+   each signing county a budget of 10 `no_match` answers per 10 minutes; after that, every DMV
+   check from that county gets 429 until the window ends, and the state logs an error. That stops
+   a stolen county key from guessing a resident's missing details one value at a time.
+4. **State registry.** On a match the county sends `POST /registry`. The state checks the county's
+   signature and re-checks the DMV, then dedups within the state:
+   - the same licence number is a duplicate: rejected as `already_registered`, nothing stored
+     (THREAT_MODEL S11);
+   - the same normalized name and date of birth with a different licence is held as
+     `pending_review` (`same_name_and_dob`) and not sent to federal;
+   - otherwise it assigns a random statewide voter id (16 Crockford characters, 80 bits) and the
+     registration waits as `pending_federal`.
 5. **Federal cross-state check.** The state computes
-   `fp = HMAC-SHA256(K_states, normalize(name) | dob | ssn4)`. `K_states` is a key shared by the
-   states and **not held by federal**, so federal can't brute-force identities from fingerprints. The
-   state sends `{stateId, statewideId, fp}` to federal. If the same `fp` is active in another state,
-   federal flags a duplicate. Both states then hold the registration as `pending_review`. This
-   follows ERIC-style matching.
-6. **Enrollment code.** Once fully approved, the registrar screen shows a one-time enrollment code
-   (15-minute expiry). The voter uses it to enroll their first passkey, which simulates doing it at
-   the office.
+   `fp = HMAC-SHA256(K_states, lp("vs/fp/v1") ‖ lp(nameKey) ‖ lp(dob) ‖ lp(ssn4))`, where `nameKey`
+   is the given and family name normalized (NFKC, case-folded, whitespace collapsed). `K_states` is
+   a key shared by the states and **not held by federal**, so federal can't brute-force identities
+   from fingerprints. The state sends `{stateId, statewideId, fp, keyCheck}` to federal:
+   - If any other registration holds the same `fp` (another state, or the same state as defence in
+     depth), federal flags both, and both states move them to `pending_review`
+     (`cross_state_match`). This follows ERIC-style matching.
+   - `keyCheck = HMAC-SHA256(K_states, lp("vs/fp-keycheck/v1"))` reveals nothing about the key.
+     Federal pins the first value it sees and refuses a state that sends a different one (409
+     `states_key_mismatch`). Without it, a state running with the wrong `K_states` would get
+     `clear` for everyone and duplicate detection would stop silently.
+   - If federal is down, the registration stays `pending_federal` and no enrollment code is issued.
+   - Phase 2 has no way to resolve `pending_review`. Phase 3 rosters include only `registered`
+     voters.
+6. **Enrollment code.** Once the registration is `registered`, the registrar screen shows a
+   one-time enrollment code (15-minute expiry, §6). The voter uses it to enroll their first passkey,
+   which simulates doing it at the office. If federal later flags the voter, the county supersedes
+   any unused code in the same transaction that moves the application to `pending_review`.
 
 ## 6. Passkeys
 
-- Library: `@simplewebauthn/server` and `@simplewebauthn/browser`. RP ID = the web origin's host.
+- Library: `@simplewebauthn/server` 14 and `@simplewebauthn/browser` 14. RP ID = the web origin's
+  host. Passkeys are discoverable (`residentKey: 'required'`), attestation is `none`, and the
+  algorithms are pinned to EdDSA, ES256 and RS256.
 - `userVerification: 'required'` everywhere, so a PIN or biometric is needed and an unlocked phone alone isn't enough.
-- Signature counters are **not** enforced, because synced passkeys report 0.
-- **Voters** can enroll extra passkeys while logged in. **Recovery** (Should, §18): the voter
-  re-proves their identity to the registrar, all their passkeys are revoked, and a new enrollment code is
-  issued. Each revoke or enroll is a board entry, and the per-county recovery count is public.
-- **Registrars and election admins** also use passkeys. The first admin enrolls with a one-time
-  code printed by a CLI (`npm run admin:bootstrap -- --tier pine`).
+- Signature counters are stored but **not** enforced, because synced passkeys report 0.
+- **Ceremonies.** Every challenge is 32 random bytes, stored server-side, bound to its flow (and to
+  the enrollment code or session that started it), valid for 5 minutes, and consumed before the
+  response is verified. Each session and each enrollment code holds at most one open register
+  challenge: asking for a new one drops the old one. A response made inside a cross-origin iframe
+  (`crossOrigin: true` or a `topOrigin` in the client data) is refused, and the website sends
+  `frame-ancestors 'none'` (§15), so the registrar console can't be framed and clicked through.
+- **Enrollment codes:** 12 Crockford base32 characters (60 bits), shown as `XXXX-XXXX-XXXX`, stored
+  only as a tagged hash. A code works once, expires after 15 minutes, and allows 5 ceremonies.
+  Issuing a new code supersedes any unused one, and the registrar can re-issue an expired code.
+  Enrolling doesn't log the voter in.
+- **Login** is discoverable: no username. The WebAuthn `user.name` is a random non-PII label such as
+  `pine-voter-7kq2m9xd`, and the user handle is 32 random bytes, checked again at login.
+- **Sessions** are opaque 32-byte bearer tokens. The browser keeps them in `sessionStorage`, never
+  in cookies or `localStorage`, and the server stores only a tagged hash. They expire after
+  30 minutes idle or 8 hours in total. Every request checks the session's role and county.
+- **Voters** can enroll extra passkeys while logged in, up to 10 per person. That ceremony
+  re-checks the session inside the transaction that stores the passkey, under the same lock
+  recovery takes, so a recovery that lands mid-ceremony wins.
+- **Recovery** (Should, §18, built): the voter re-proves their identity to the registrar, who
+  confirms "identity re-checked". All the voter's passkeys and sessions are revoked, and a recovery
+  code is issued. A voter held as `pending_review` can also be recovered, which revokes their
+  passkeys, but gets no new code. Each enroll or revoke is a board entry with no PII (§13.2), so
+  the per-county recovery count is public. The registrar who issued a code or ran a recovery is
+  recorded in `application_events` (THREAT_MODEL R-1).
+- **Registrars and election admins** also use passkeys. The first registrar enrolls with a one-time
+  code printed by a CLI (`npm run admin:bootstrap -- --tier pine`). In Phase 2 the CLI supports
+  county tiers only. The tier must have started once, and running it again adds another registrar.
+- **Rate limits** (in memory, per process): apply 5 per 10 minutes, application status 30 per
+  10 minutes, enrollment code 10 per 10 minutes, login 20 per minute. The client key is the
+  `cf-connecting-ip` header in production and the socket address in dev. IPv6 addresses are
+  grouped by /64, because one client controls a whole /64. `RATE_LIMIT_MULTIPLIER` raises every
+  limit for simulator and e2e runs.
 - Simulated voters use `tools/virtual-authenticator`: a software P-256 authenticator that produces
   real WebAuthn registration and assertion responses. The servers run the same verification code
   for simulated and real voters.
@@ -260,10 +323,15 @@ or baby-step giant-step. Combining refuses to run if:
 | Tier signing key (Ed25519), one per tier instance | that tier | `keys/<tier>.key` (gitignored); root-only env file on the server | board entries, confirmations, registry records, manifests (federal) |
 | Tier public keys | everyone | `config/jurisdictions.json` → pinned in the SPA build | verifying all of the above |
 | Trustee share `s_i` | trustee (Patrick, in the demo) | `*.share.json`, **never on a server** | key ceremony, partial decryption |
-| `K_states` (HMAC) | state tiers only | state env | cross-state fingerprints |
+| `K_states` (HMAC, 32 bytes) | state tiers only | `keys/states_fp.key` (gitignored), or `STATES_FP_KEY`, which wins | cross-state fingerprints (§5) |
 | DB passwords | each tier | `.env` (dev), root-only env file on the server | Postgres |
 
 `npm run keys:generate` creates any missing tier keys and writes their public keys into the config.
+It also creates `keys/states_fp.key` if it is missing. A state refuses to start without
+`K_states`. The launcher passes `STATES_FP_KEY` to state tiers only (tested), and no federal or
+county code loads the key (a source test checks federal). **Limit:** in the single-host dev layout every tier is
+started with the same `keys/` directory, so a compromised federal process could read the file. A
+real deployment gives each tier its own keys directory and OS user.
 If a public key in the config doesn't match an existing key file, it stops without writing
 anything. Key files are JSON (`vs-tier-key/v1`). A service can instead read its key from
 `TIER_SIGNING_KEY_<ID>`.
@@ -475,7 +543,28 @@ Grants to `vote_app`:
 | `totals`, `counters`, `election_state` | `SELECT, INSERT, UPDATE` |
 | `alerts` | `SELECT, INSERT`, and `UPDATE` on the `status` and `updated_at` columns only |
 
-Phase 2 adds `applications` and `sessions`.
+Phase 2 tables (column lists are the only columns the app role may `UPDATE`):
+
+| Where | Table | Privileges |
+|---|---|---|
+| every tier (0004) | `principals` | `SELECT, INSERT`; `UPDATE (status)` |
+| every tier | `passkeys` (public keys only) | `SELECT, INSERT`; `UPDATE (sign_count, last_used_at, status, revoked_at, revoke_reason, revoke_board_seq)` |
+| every tier | `enrollment_codes` (hashes only) | `SELECT, INSERT`; `UPDATE (attempts, used_at, superseded_at)` |
+| every tier | `sessions` (hashes only) | `SELECT, INSERT`; `UPDATE (last_seen_at, revoked_at)` |
+| every tier | `webauthn_challenges` | `SELECT, INSERT, DELETE`; `UPDATE (used_at)` |
+| county (0100) | `applications` | `SELECT, INSERT`; `UPDATE (status, reason, updated_at, decided_at, decided_by, statewide_id, principal_id)` |
+| county | `application_events` (append-only) | `SELECT, INSERT` |
+| county, state | `sync_cursors` | `SELECT, INSERT, UPDATE` |
+| state (0200) | `dmv_records` | `SELECT` only; seeded by the owner role after migrations |
+| state | `registrations` | `SELECT, INSERT`; `UPDATE (status, review_reason, updated_at)` |
+| state | `registry_events` (append-only) | `SELECT, INSERT` |
+| federal (0300) | `fingerprints` | `SELECT, INSERT`; `UPDATE (status, updated_at)` |
+| federal | `fingerprint_flags` (append-only) | `SELECT, INSERT` |
+| federal | `states_key_check` (one row, §5) | `SELECT, INSERT` |
+
+The auth tables are common so Phase 3 election admins can use them at the state and federal
+tiers. `application_events` also records registrar actions (`enrollment_code_issued`,
+`passkey_recovery`) with the acting registrar's id.
 
 **Append-only.** `BEFORE UPDATE OR DELETE` row triggers and a `BEFORE TRUNCATE` statement trigger
 on `ballots` and `board_entries` raise SQLSTATE `VS001`. The app role has no privilege to drop or
@@ -505,6 +594,11 @@ Entry types: `manifest`, `state_change`, `roster_entry`, `credential_enroll`, `c
 `ballot_cast`, `ballot_spoiled`, `alert`, `decryption_share` and `result`. Each body is validated
 against its type's schema before it is appended.
 
+`credential_enroll` is `{countyId, role, via}`, where `via` is `enrollment_code`, `recovery_code`,
+`bootstrap_code` or `session`. `credential_revoke` is `{countyId, role, reason, credentials}`: one entry per action,
+giving the number of passkeys revoked. Neither carries a credential id or an alias, so the public
+enrollment and recovery counts can't be linked to Phase 3 roster aliases.
+
 A `ballot_cast` entry's body is `{electionId, alias, seq, tc, countyId}`. The ballot itself lives in
 `ballots`, and `tc` is its hash, so the chain still commits to it without storing every ballot
 twice. The board holds **no PII**: aliases appear, names don't. `GET /board?after=<seq>` and
@@ -528,14 +622,22 @@ session (V), a registrar or admin session (R), or a valid tier signature (T). Th
 
 | Tier | Method + path | Auth | Purpose |
 |---|---|---|---|
-| county | `POST /applications` | – | apply to register |
-| county | `GET /registrar/queue`, `POST /registrar/applications/:id/{approve,reject}` | R | registrar review |
-| county | `POST /passkeys/register/{options,verify}` | enrollment code or V | enroll a passkey |
-| county | `POST /login/{options,verify}` | – | passkey login → session |
+| county | `POST /applications` | – (rate-limited) | apply to register; returns the application id and a status token (built) |
+| county | `GET /applications/:id/status` | status token as Bearer | application status (built) |
+| county | `GET /registrar/queue` | R | submitted and recently decided applications (built) |
+| county | `POST /registrar/applications/:id/{approve,reject}` | R | registrar decision; approve runs the DMV check and the registry submission (built) |
+| county | `POST /registrar/applications/:id/enrollment-code` | R | issue or re-issue a voter's code; 409 if not `registered` or already enrolled (built) |
+| county | `POST /registrar/applications/:id/recovery` | R | revoke all passkeys and sessions; a code only if `registered` (built) |
+| county | `GET /voter/registration` | V | the voter's own registration status (built) |
+| county | `POST /passkeys/register/{options,verify}` | enrollment code or V | enroll a passkey (built) |
+| county | `POST /login/{options,verify}` | – (rate-limited) | discoverable passkey login → session token (built) |
+| county | `GET /session`, `POST /logout`, `GET /passkeys` | V or R | session view, logout, own passkeys (built) |
 | county | `GET /me/ballot` | V | alias, next `seq`, ballot style, manifest |
-| state | `POST /dmv/verify` | T (county) | DMV match |
-| state | `POST /registry` | T (county) | submit an approved registration |
-| federal | `POST /fingerprints` | T (state) | cross-state duplicate check |
+| state | `POST /dmv/verify` | T (county) | DMV match; per-county `no_match` budget (built) |
+| state | `POST /registry` | T (county) | submit an approved registration (built) |
+| state | `GET /registry/events?after=&limit=` | T (county) | status changes for that county's applications, by cursor (built) |
+| federal | `POST /fingerprints` | T (state) | cross-state duplicate check (built) |
+| federal | `GET /fingerprints/flags?after=&limit=` | T (state) | duplicate flags for that state, by cursor (built) |
 | all | `POST /ballots` | ballot signature | cast (§10.3) |
 | all | `POST /ballots/spoiled` | – | post an audited ballot |
 | all | `GET /ballots/:tc` | – | Check my vote |
@@ -553,16 +655,24 @@ session (V), a registrar or admin session (R), or a valid tier signature (T). Th
 
 | Page | Who | Notes |
 |---|---|---|
-| `/register` | voter | apply, see status |
-| `/enroll` | voter | enrollment code → passkey |
+| `/` | anyone | home page with links (built) |
+| `/register` | voter | apply with a generated sample identity, see status (built) |
+| `/enroll` | voter | enrollment code → passkey (built) |
+| `/login` | voter, registrar | passkey sign-in, session status, extra passkeys (built) |
 | `/vote` | voter | ballot → tracking code → Cast or Audit → **3-line confirmation** |
 | `/check` | anyone with a receipt | 3-line status from `tc` |
 | `/audit` | voter | shows the audited ballot's selections (§8.5) |
-| `/registrar` | registrar | queue, approve, enrollment codes, (Should) recovery |
+| `/registrar` | registrar | queue, approve, reject, enrollment codes, recovery (built) |
 | `/admin` | election admin | lifecycle, key ceremony status, tally |
 | `/dashboard` | public | live ballot counts per county **at all 3 tiers side by side**, sealed-total match ✓/✗, alerts |
 | `/results` | public | county / state / federal results side by side |
 | `/outbox` | dev | simulated email: vote notices, enrollment letters (Should) |
+
+`web/public/_headers` sets the Cloudflare Pages response headers: a Content-Security-Policy with
+`frame-ancestors 'none'`, `script-src 'self'`, `object-src 'none'`, `base-uri 'none'` and
+`connect-src 'self' https:`, plus `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy:
+no-referrer`. The site is never meant to be framed, and the CSP limits what an injected script
+could reach.
 
 ## 16. Repo layout (npm workspaces)
 
@@ -573,19 +683,25 @@ packages/crypto/                 pure TS, no I/O, browser + Node; tsconfig forbi
   src/ballot/                    ElGamal, proofs, ballot encrypt/verify/audit, tally and decryption
 packages/shared/                 zod schemas: config, API bodies, manifest, ballot, confirmation, board
                                  entries, alerts, reconcile; Node-only helpers under @vs/shared/node
+packages/identities/             deterministic fake identities (regulars, cross-state movers, namesakes)
 packages/server-core/            Fastify app, env config, pg pool, migrations (+ common SQL), board store,
-                                 tier identity/binding, tier request signing, reconciler; later intake,
-                                 catch-up, WebAuthn helpers
-services/county/ services/state/ services/federal/   entry points + per-type migrations
+                                 tier identity/binding, tier request signing, signed peer client,
+                                 CORS, rate limits, reconciler; auth/ (passkeys, sessions, codes);
+                                 later intake and catch-up
+services/county/                 applications, registrar routes, sync with the state
+services/state/                  DMV seed and check, registry, fingerprints, sync with federal
+services/federal/                fingerprints and flags
 services/launcher/               starts every tier instance in config (dev); only it reads .env
-web/                             the SPA (Phase 1: placeholder page)
+web/                             the SPA: register, enroll, login, registrar pages
 db/                              plan.ts + bootstrap.ts: emit bootstrap SQL (roles, databases, grants)
-tools/keys/                      keys:generate
+tools/keys/                      keys:generate (tier keys and K_states)
+tools/admin/                     admin:bootstrap (first registrar's enrollment code)
+tools/e2e/                       cross-tier end-to-end tests (all six tiers in-process)
 tools/test-harness/              npm test: embedded throwaway Postgres + every workspace's tests
 tools/trustee/                   keygen, decryption shares (keys stay off-server)
 tools/verifier/                  independent verifier (packages/crypto only)
-tools/simulator/                 fake identities, voters, turnout, attacks, scorecard
-tools/virtual-authenticator/     software WebAuthn authenticator
+tools/simulator/                 voters, turnout, attacks, scorecard
+tools/virtual-authenticator/     software WebAuthn authenticator (built)
 docs/                            this file, THREAT_MODEL.md, REFERENCES.md
 ```
 
@@ -641,7 +757,7 @@ Solo project; Patrick manages the timeline. Build in this order, so the walkthro
 **Must (the walkthrough depends on it)**
 1. Workspace skeleton, config, key generation, bootstrap SQL, server-core, launcher, migrations, health checks. **Done (Phase 1)**, including the signed board and the reconciler from item 6.
 2. `packages/crypto`: ElGamal, both proofs, tracking code, decryption shares, PoK, tests (§19). **Done (Phase 1).**
-3. Registration: DMV seed, apply → approve → state registry → federal fingerprints; enrollment code; passkeys (voter and registrar).
+3. Registration: DMV seed, apply → approve → state registry → federal fingerprints; enrollment code; passkeys (voter and registrar). **Done (Phase 2)**, including passkey recovery from the Should list.
 4. Election lifecycle and manifest, trustee keygen CLI.
 5. Voting: roster, shared intake, **three-way cast, the 3-line confirmation screen**, Check my vote, Benaloh audit.
 6. Sealed running totals, reconciler and alerts, dashboard.
@@ -652,7 +768,7 @@ Solo project; Patrick manages the timeline. Build in this order, so the walkthro
 - Re-voting.
 - Catch-up forwarder.
 - Vote notices (outbox).
-- Passkey recovery.
+- Passkey recovery. **Done (Phase 2).**
 - Roster-size check.
 - Independent verifier CLI.
 - The remaining attack scenarios.
@@ -668,8 +784,8 @@ Solo project; Patrick manages the timeline. Build in this order, so the walkthro
 
 ## 19. Testing
 
-`npm test` runs every workspace's tests with `node --test`. Phase 1 has 407 tests; one is skipped on
-Windows (the POSIX key-file permission check).
+`npm test` runs every workspace's tests with `node --test`, plus `web/test` and `tools/e2e`. After
+Phase 2 there are 738 tests; one is skipped on Windows (the POSIX key-file permission check).
 
 - **Crypto:**
   - encrypt/decrypt round trip, and every proof verifies;
@@ -698,8 +814,20 @@ Windows (the POSIX key-file permission check).
   - a dropped database connection doesn't crash the process;
   - the launcher starts all six tiers, which answer `/health`, and stops them cleanly;
   - a repo-hygiene test fails if tracked files contain host details, IP or e-mail addresses, private
-    keys or `/etc` paths.
-- **End to end:**
+    keys or `/etc` paths;
+  - passkeys: wrong origin, wrong RP ID, missing UV, a cross-origin iframe, a replayed challenge and
+    a used, expired or superseded code are all refused; a recovery that commits during a session
+    ceremony wins; each session or code holds one open challenge;
+  - rate limits, including IPv6 /64 grouping, the DMV `no_match` budget and an empty DMV
+    (503, not `no_match`);
+  - federal holds no `K_states`, refuses a mismatched `keyCheck`, and flags both sides of a
+    duplicate.
+- **Registration end to end** (`tools/e2e`): all six tiers run in-process over real HTTP with the
+  virtual authenticator. The 11 scenarios cover the happy path (apply, approve, enroll, login, a
+  second passkey), code expiry and replay, S11 (same licence), the namesake `pending_review` case,
+  S10 (cross-state mover), county scope and role checks, tier-signature checks, a state or federal
+  outage with recovery afterwards, passkey recovery, and a final scan that no board holds PII.
+- **End to end (voting):**
   - the simulator casts about 200 ballots across all counties;
   - county, state and federal results equal each other **and** the simulator's ground truth;
   - all attack scenarios produce their expected outcome; `npm run scorecard` exits non-zero on any regression.

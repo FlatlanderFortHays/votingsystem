@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import { AlertBodySchema } from './alerts.js';
+import {
+  CredentialEnrollViaSchema,
+  CredentialRevokeReasonSchema,
+  PrincipalRoleSchema,
+} from './auth.js';
 import { DecryptionShareSchema } from './ballot.js';
 import { SignedManifestSchema } from './manifest.js';
 import {
@@ -54,18 +59,18 @@ export const BoardBodySchemas = {
     alias: AliasSchema,
     credentials: z.array(CredentialSchema).min(1).max(10),
   }),
+  // Non-PII and election-independent: no credential id or alias, so an enrollment time can never be
+  // linked to a later roster alias. Per-county counts by role / via / reason are public.
   credential_enroll: z.strictObject({
-    electionId: ElectionIdSchema,
     countyId: TierIdSchema,
-    alias: AliasSchema,
-    credential: CredentialSchema,
+    role: PrincipalRoleSchema,
+    via: CredentialEnrollViaSchema,
   }),
   credential_revoke: z.strictObject({
-    electionId: ElectionIdSchema,
     countyId: TierIdSchema,
-    alias: AliasSchema,
-    credentialId: b64uString(1, 1366),
-    reason: z.enum(['voter_request', 'recovery', 'admin']),
+    role: PrincipalRoleSchema,
+    reason: CredentialRevokeReasonSchema,
+    credentials: z.int().min(1).max(100), // passkeys revoked by this one action
   }),
   ballot_cast: z.strictObject({
     electionId: ElectionIdSchema,

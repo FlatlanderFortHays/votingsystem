@@ -1,4 +1,4 @@
-// The Fastify app every tier runs. Phase 1 serves only public, read-only routes.
+// The Fastify app every tier runs: the Phase 1 public, read-only routes plus any extensions.
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { bytesToB64u, GENESIS_HASH } from '@vs/crypto/ledger';
 import {
@@ -15,7 +15,9 @@ import {
 } from '@vs/shared';
 import { listAlerts } from './alerts.js';
 import { boardEntryToWire, type BoardStore } from './board.js';
+import { corsOriginsFor, installCors } from './cors.js';
 import { withTransaction, type Pool } from './db.js';
+import type { TierExtension } from './extension.js';
 import { HttpError, installErrorHandlers, parseOrBadRequest } from './http.js';
 import type { TierIdentity } from './identity.js';
 import type { Reconciler } from './reconcile/reconciler.js';
@@ -31,6 +33,8 @@ export interface TierAppDeps {
   reconciler: Reconciler | null;
   now?: () => Date;
   logger?: FastifyServerOptions['logger']; // tests: false
+  webMode?: 'dev' | 'production'; // selects the CORS origin; default 'dev'
+  extensions?: readonly TierExtension[]; // Phase 2 routes, registered after the core routes
 }
 
 const READ_ONLY = { isolation: 'repeatable read', readOnly: true } as const;
@@ -45,6 +49,7 @@ export function buildTierApp(deps: TierAppDeps): FastifyInstance {
   });
   registerRawBody(app);
   installErrorHandlers(app);
+  installCors(app, corsOriginsFor(deps.jurisdictions, deps.webMode ?? 'dev'));
 
   const reconcileQuery = (query: unknown): { electionId: string; countyId: string } => {
     const q = parseOrBadRequest(ReconcileQuerySchema, query);
@@ -141,6 +146,8 @@ export function buildTierApp(deps: TierAppDeps): FastifyInstance {
     if (q.county !== undefined) filter.countyId = q.county;
     return { tier: tier.id, alerts: await listAlerts(pool, filter) };
   });
+
+  for (const ext of deps.extensions ?? []) ext.register(app);
 
   return app;
 }

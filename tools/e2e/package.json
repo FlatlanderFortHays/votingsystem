@@ -1,0 +1,27 @@
+{
+  "name": "@vs/e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@noble/hashes": "2.4.0",
+    "@types/pg": "8.23.1",
+    "@vs/county": "*",
+    "@vs/crypto": "*",
+    "@vs/federal": "*",
+    "@vs/identities": "*",
+    "@vs/keys": "*",
+    "@vs/server-core": "*",
+    "@vs/shared": "*",
+    "@vs/state": "*",
+    "@vs/test-harness": "*",
+    "@vs/virtual-authenticator": "*",
+    "pg": "8.23.1"
+  }
+}

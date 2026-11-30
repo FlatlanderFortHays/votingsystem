@@ -45,4 +45,40 @@ export { HttpError, installErrorHandlers, parseOrBadRequest } from './http.js';
 export { buildTierApp } from './app.js';
 export type { TierAppDeps } from './app.js';
 export { runTierService } from './service.js';
-export type { TierServiceHandle } from './service.js';
+export type { RunTierServiceOptions, TierServiceHandle } from './service.js';
+export { createTierContext } from './extension.js';
+export type {
+  AfterMigrationsHook,
+  CreateTierContextInput,
+  ExtensionLog,
+  ExtensionLogLevel,
+  MigrationHookContext,
+  TierContext,
+  TierExtension,
+  TierExtensionFactory,
+} from './extension.js';
+export { corsOriginsFor, installCors } from './cors.js';
+export {
+  addressBucket,
+  clientKey,
+  enforceRateLimit,
+  RATE_LIMITS,
+  RateLimiter,
+  rateLimitedError,
+  scaledRule,
+} from './rate-limit.js';
+export type { RateLimitRule } from './rate-limit.js';
+export { createPeerClient } from './peer-client.js';
+export type {
+  PeerCallInput,
+  PeerClient,
+  PeerClientOptions,
+  PeerFailureKind,
+  PeerResult,
+} from './peer-client.js';
+export type {
+  AuthService,
+  IssuedEnrollmentCode,
+  PrincipalSummary,
+  SessionInfo,
+} from './auth/contract.js';

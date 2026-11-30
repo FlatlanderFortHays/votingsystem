@@ -1,0 +1,219 @@
+// Voter registration wire shapes (DESIGN 5): the public county API, the registrar API, and the
+// tier-signed county -> state and state -> federal calls. Browser-safe (zod only).
+import { z } from 'zod';
+import { EnrollmentPurposeSchema } from './auth.js';
+import { EnrollmentCodeSchema, StatewideIdSchema } from './codes.js';
+import { IdentityInputSchema } from './identity.js';
+import {
+  B64u32Schema,
+  CountSchema,
+  IsoTimestampSchema,
+  TierIdSchema,
+  UuidSchema,
+} from './primitives.js';
+
+export const StatusTokenSchema = B64u32Schema;
+export const ApplicationStatusSchema = z.enum([
+  'submitted',
+  'rejected',
+  'approved',
+  'pending_federal',
+  'registered',
+  'pending_review',
+]);
+export const RegistrarRejectReasonSchema = z.enum([
+  'identity_not_verified',
+  'not_eligible',
+  'duplicate_application',
+  'other',
+]);
+export const StateRejectReasonSchema = z.enum(['dmv_no_match', 'already_registered']);
+export const ReviewReasonSchema = z.enum(['same_name_and_dob', 'cross_state_match']);
+export const ApplicationReasonSchema = z.enum([
+  'identity_not_verified',
+  'not_eligible',
+  'duplicate_application',
+  'other',
+  'dmv_no_match',
+  'already_registered',
+  'same_name_and_dob',
+  'cross_state_match',
+]);
+
+// ---- county, public ----
+export const ApplicationRequestSchema = z.strictObject({
+  countyId: TierIdSchema,
+  identity: IdentityInputSchema,
+});
+export const ApplicationCreatedSchema = z.strictObject({
+  applicationId: UuidSchema,
+  countyId: TierIdSchema,
+  status: z.literal('submitted'),
+  statusToken: StatusTokenSchema, // shown once; the applicant keeps it
+  submittedAt: IsoTimestampSchema,
+});
+// No PII.
+export const ApplicationStatusViewSchema = z.strictObject({
+  applicationId: UuidSchema,
+  countyId: TierIdSchema,
+  status: ApplicationStatusSchema,
+  reason: ApplicationReasonSchema.nullable(),
+  submittedAt: IsoTimestampSchema,
+  updatedAt: IsoTimestampSchema,
+});
+
+// ---- county, registrar ----
+export const EnrollmentSummarySchema = z.strictObject({
+  principalCreated: z.boolean(),
+  activePasskeys: CountSchema,
+  activeCodeExpiresAt: IsoTimestampSchema.nullable(),
+});
+export const RegistrarApplicationSchema = z.strictObject({
+  applicationId: UuidSchema,
+  countyId: TierIdSchema,
+  status: ApplicationStatusSchema,
+  reason: ApplicationReasonSchema.nullable(),
+  identity: IdentityInputSchema, // PII: registrar screen only
+  statewideId: StatewideIdSchema.nullable(),
+  submittedAt: IsoTimestampSchema,
+  updatedAt: IsoTimestampSchema,
+  decidedAt: IsoTimestampSchema.nullable(),
+  enrollment: EnrollmentSummarySchema,
+});
+export const RegistrarQueueSchema = z.strictObject({
+  countyId: TierIdSchema,
+  submitted: z.array(RegistrarApplicationSchema).max(100), // oldest first
+  recent: z.array(RegistrarApplicationSchema).max(50), // everything else, newest updatedAt first
+});
+export const RejectRequestSchema = z.strictObject({ reason: RegistrarRejectReasonSchema });
+export const RecoveryRequestSchema = z.strictObject({ identityReverified: z.literal(true) });
+export const EnrollmentCodeIssueSchema = z.strictObject({
+  code: EnrollmentCodeSchema,
+  expiresAt: IsoTimestampSchema,
+  purpose: EnrollmentPurposeSchema,
+});
+export const RegistrarActionResponseSchema = z.strictObject({
+  application: RegistrarApplicationSchema,
+  enrollmentCode: EnrollmentCodeIssueSchema.nullable(), // shown once
+  stateContacted: z.boolean(),
+});
+
+// ---- county, voter ----
+export const VoterRegistrationViewSchema = z.strictObject({
+  countyId: TierIdSchema,
+  applicationId: UuidSchema,
+  status: ApplicationStatusSchema,
+  reason: ApplicationReasonSchema.nullable(),
+  statewideId: StatewideIdSchema.nullable(),
+});
+
+// ---- county -> state (tier-signed) ----
+export const DmvVerifyRequestSchema = z.strictObject({
+  countyId: TierIdSchema,
+  identity: IdentityInputSchema,
+});
+export const DmvVerifyResponseSchema = z.strictObject({ result: z.enum(['match', 'no_match']) });
+export const RegistryRequestSchema = z.strictObject({
+  countyId: TierIdSchema,
+  applicationId: UuidSchema,
+  identity: IdentityInputSchema,
+});
+export const RegistryResponseSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    applicationId: UuidSchema,
+    status: z.literal('rejected'),
+    statewideId: z.null(),
+    reason: StateRejectReasonSchema,
+  }),
+  z.strictObject({
+    applicationId: UuidSchema,
+    status: z.literal('pending_federal'),
+    statewideId: StatewideIdSchema,
+    reason: z.null(),
+  }),
+  z.strictObject({
+    applicationId: UuidSchema,
+    status: z.literal('registered'),
+    statewideId: StatewideIdSchema,
+    reason: z.null(),
+  }),
+  z.strictObject({
+    applicationId: UuidSchema,
+    status: z.literal('pending_review'),
+    statewideId: StatewideIdSchema,
+    reason: ReviewReasonSchema,
+  }),
+]);
+export const SyncPageQuerySchema = z.strictObject({
+  after: z.coerce.number().pipe(z.int().min(0)).default(0),
+  limit: z.coerce.number().pipe(z.int().min(1).max(500)).default(200),
+});
+const EventBase = {
+  id: z.int().min(1),
+  countyId: TierIdSchema,
+  applicationId: UuidSchema,
+  statewideId: StatewideIdSchema,
+  at: IsoTimestampSchema,
+};
+export const RegistryEventSchema = z.discriminatedUnion('status', [
+  z.strictObject({ ...EventBase, status: z.literal('pending_federal'), reason: z.null() }),
+  z.strictObject({ ...EventBase, status: z.literal('registered'), reason: z.null() }),
+  z.strictObject({ ...EventBase, status: z.literal('pending_review'), reason: ReviewReasonSchema }),
+]);
+export const RegistryEventsResponseSchema = z.strictObject({
+  stateId: TierIdSchema,
+  countyId: TierIdSchema, // = the requesting county
+  events: z.array(RegistryEventSchema).max(500), // id ascending
+});
+
+// ---- state -> federal (tier-signed); no PII ----
+export const FingerprintRequestSchema = z.strictObject({
+  stateId: TierIdSchema,
+  statewideId: StatewideIdSchema,
+  fp: B64u32Schema,
+  /** HMAC-SHA256(K_states, lp("vs/fp-keycheck/v1")): lets federal see that all states share K_states. */
+  keyCheck: B64u32Schema,
+});
+export const FingerprintResponseSchema = z.strictObject({
+  statewideId: StatewideIdSchema,
+  status: z.enum(['clear', 'duplicate']),
+});
+export const FingerprintFlagSchema = z.strictObject({
+  id: z.int().min(1),
+  statewideId: StatewideIdSchema,
+  matchedStateId: TierIdSchema,
+  at: IsoTimestampSchema,
+});
+export const FingerprintFlagsResponseSchema = z.strictObject({
+  stateId: TierIdSchema, // = the requesting state
+  flags: z.array(FingerprintFlagSchema).max(500), // id ascending
+});
+
+export type StatusToken = z.infer<typeof StatusTokenSchema>;
+export type ApplicationStatus = z.infer<typeof ApplicationStatusSchema>;
+export type RegistrarRejectReason = z.infer<typeof RegistrarRejectReasonSchema>;
+export type StateRejectReason = z.infer<typeof StateRejectReasonSchema>;
+export type ReviewReason = z.infer<typeof ReviewReasonSchema>;
+export type ApplicationReason = z.infer<typeof ApplicationReasonSchema>;
+export type ApplicationRequest = z.infer<typeof ApplicationRequestSchema>;
+export type ApplicationCreated = z.infer<typeof ApplicationCreatedSchema>;
+export type ApplicationStatusView = z.infer<typeof ApplicationStatusViewSchema>;
+export type EnrollmentSummary = z.infer<typeof EnrollmentSummarySchema>;
+export type RegistrarApplication = z.infer<typeof RegistrarApplicationSchema>;
+export type RegistrarQueue = z.infer<typeof RegistrarQueueSchema>;
+export type RejectRequest = z.infer<typeof RejectRequestSchema>;
+export type RecoveryRequest = z.infer<typeof RecoveryRequestSchema>;
+export type EnrollmentCodeIssue = z.infer<typeof EnrollmentCodeIssueSchema>;
+export type RegistrarActionResponse = z.infer<typeof RegistrarActionResponseSchema>;
+export type VoterRegistrationView = z.infer<typeof VoterRegistrationViewSchema>;
+export type DmvVerifyRequest = z.infer<typeof DmvVerifyRequestSchema>;
+export type DmvVerifyResponse = z.infer<typeof DmvVerifyResponseSchema>;
+export type RegistryRequest = z.infer<typeof RegistryRequestSchema>;
+export type RegistryResponse = z.infer<typeof RegistryResponseSchema>;
+export type SyncPageQuery = z.infer<typeof SyncPageQuerySchema>;
+export type RegistryEvent = z.infer<typeof RegistryEventSchema>;
+export type RegistryEventsResponse = z.infer<typeof RegistryEventsResponseSchema>;
+export type FingerprintRequest = z.infer<typeof FingerprintRequestSchema>;
+export type FingerprintResponse = z.infer<typeof FingerprintResponseSchema>;
+export type FingerprintFlag = z.infer<typeof FingerprintFlagSchema>;
+export type FingerprintFlagsResponse = z.infer<typeof FingerprintFlagsResponseSchema>;

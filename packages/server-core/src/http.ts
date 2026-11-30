@@ -7,6 +7,7 @@ export class HttpError extends Error {
     readonly statusCode: number,
     readonly code: string,
     message?: string,
+    readonly headers: Readonly<Record<string, string>> = {},
   ) {
     super(message ?? code);
     this.name = 'HttpError';
@@ -39,6 +40,7 @@ export function installErrorHandlers(app: FastifyInstance): void {
     if (error instanceof HttpError) {
       const body: { error: string; message?: string } = { error: error.code };
       if (error.message !== error.code) body.message = error.message;
+      for (const [name, value] of Object.entries(error.headers)) void reply.header(name, value);
       return reply.code(error.statusCode).send(body);
     }
     const status = statusOf(error);

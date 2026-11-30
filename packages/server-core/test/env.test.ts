@@ -30,6 +30,13 @@ describe('parseServerEnv', () => {
       peerTimeoutMs: 3_000,
       requestMaxSkewMs: 60_000,
       logLevel: 'info',
+      sessionIdleMs: 1_800_000,
+      sessionAbsoluteMs: 28_800_000,
+      enrollmentCodeTtlMs: 900_000,
+      webauthnChallengeTtlMs: 300_000,
+      rateLimitMultiplier: 1,
+      registrationSyncEnabled: true,
+      registrationSyncIntervalMs: 5_000,
     });
   });
 
@@ -52,6 +59,13 @@ describe('parseServerEnv', () => {
       PEER_TIMEOUT_MS: '100',
       REQUEST_MAX_SKEW_MS: '1000',
       LOG_LEVEL: 'silent',
+      SESSION_IDLE_MS: '1000',
+      SESSION_ABSOLUTE_MS: '604800000',
+      ENROLLMENT_CODE_TTL_MS: '86400000',
+      WEBAUTHN_CHALLENGE_TTL_MS: '3600000',
+      RATE_LIMIT_MULTIPLIER: '100000',
+      REGISTRATION_SYNC_ENABLED: 'false',
+      REGISTRATION_SYNC_INTERVAL_MS: '100',
     });
     assert.equal(env.host, 'localhost');
     assert.equal(env.port, 0);
@@ -72,6 +86,13 @@ describe('parseServerEnv', () => {
     assert.equal(env.peerTimeoutMs, 100);
     assert.equal(env.requestMaxSkewMs, 1000);
     assert.equal(env.logLevel, 'silent');
+    assert.equal(env.sessionIdleMs, 1000);
+    assert.equal(env.sessionAbsoluteMs, 604_800_000);
+    assert.equal(env.enrollmentCodeTtlMs, 86_400_000);
+    assert.equal(env.webauthnChallengeTtlMs, 3_600_000);
+    assert.equal(env.rateLimitMultiplier, 100_000);
+    assert.equal(env.registrationSyncEnabled, false);
+    assert.equal(env.registrationSyncIntervalMs, 100);
   });
 
   it('treats empty strings as unset', () => {
@@ -120,6 +141,17 @@ describe('parseServerEnv', () => {
     ['PEER_TIMEOUT_MS', '2147483648'],
     ['REQUEST_MAX_SKEW_MS', '999'],
     ['LOG_LEVEL', 'verbose'],
+    ['SESSION_IDLE_MS', '999'],
+    ['SESSION_IDLE_MS', '86400001'],
+    ['SESSION_ABSOLUTE_MS', '604800001'],
+    ['ENROLLMENT_CODE_TTL_MS', '999'],
+    ['ENROLLMENT_CODE_TTL_MS', '86400001'],
+    ['WEBAUTHN_CHALLENGE_TTL_MS', '3600001'],
+    ['RATE_LIMIT_MULTIPLIER', '0'],
+    ['RATE_LIMIT_MULTIPLIER', '100001'],
+    ['REGISTRATION_SYNC_ENABLED', 'yes'],
+    ['REGISTRATION_SYNC_INTERVAL_MS', '99'],
+    ['REGISTRATION_SYNC_INTERVAL_MS', '2147483648'],
   ];
   for (const [name, value] of failures) {
     it(`rejects ${name}=${JSON.stringify(value)}`, () => {

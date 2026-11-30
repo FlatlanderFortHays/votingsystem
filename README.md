@@ -20,10 +20,17 @@ Phase 1 is built:
 - database bootstrap SQL;
 - the three tier services with signed, hash-chained public boards;
 - the cross-tier reconciler;
-- the ballot cryptography package (ElGamal on ristretto255 with zero-knowledge proofs);
-- a placeholder website.
+- the ballot cryptography package (ElGamal on ristretto255 with zero-knowledge proofs).
 
-Registration, passkeys, voting and the tally come next.
+Phase 2 is built:
+- voter registration: county application, registrar approval, the state's simulated DMV and
+  registry with in-state duplicate checks, and federal cross-state duplicate checks on keyed
+  fingerprints;
+- passkey sign-in for voters and registrars, enrollment codes, and passkey recovery;
+- the website's register, enroll, sign-in and registrar pages;
+- a software passkey authenticator for tests and simulated voters.
+
+The election lifecycle, voting and the tally come next.
 
 ## Running it
 
@@ -33,7 +40,9 @@ Requires Node 22.12 or newer.
 npm install
 npm test               # all tests; starts a throwaway local Postgres, no setup needed
 npm run typecheck
-npm run keys:generate  # creates tier signing keys in keys/ (gitignored)
+npm run keys:generate  # creates tier signing keys and the states' fingerprint key in keys/ (gitignored)
 npm run dev            # starts all six tier servers (needs a database and .env, see .env.example)
+npm run dev --workspace web                    # the website on localhost:5173, proxying to the tiers
+npm run admin:bootstrap -- --tier pine         # prints a one-time code for a county's first registrar
 npm run build          # builds the website into web/dist
 ```

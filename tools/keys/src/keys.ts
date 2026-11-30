@@ -1,19 +1,33 @@
-// Tier signing keys (keys/<tierId>.key) and the public keys pinned in config/jurisdictions.json.
+// Tier signing keys (keys/<tierId>.key), the states' shared fingerprint key K_states
+// (keys/states_fp.key) and the public keys pinned in config/jurisdictions.json.
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { b64uToBytes, bytesToB64u, ed25519Keygen, ed25519PublicKey } from '@vs/crypto/ledger';
+import {
+  b64uToBytes,
+  bytesToB64u,
+  ed25519Keygen,
+  ed25519PublicKey,
+  randomBytes,
+} from '@vs/crypto/ledger';
 import {
   ConfigError,
   listTiers,
   parseJurisdictionsConfig,
+  type StatesFpKeyFile,
   type TierKeyFile,
   type TierInfo,
 } from '@vs/shared';
-import { readTierKeyFile, tierKeyPath } from '@vs/shared/node';
+import {
+  readStatesFpKeyFile,
+  readTierKeyFile,
+  statesFpKeyPath,
+  tierKeyPath,
+} from '@vs/shared/node';
 
 export interface GenerateKeysResult {
-  created: string[];
-  existing: string[];
+  created: string[]; // tier ids
+  existing: string[]; // tier ids
   configUpdated: boolean;
+  statesKey: 'created' | 'existing';
 }
 
 interface RawEndpoint {
@@ -85,6 +99,10 @@ export async function generateMissingKeys(options: {
     }
     fileKeys.set(tier.id, file.publicKey);
   }
+  // An existing K_states file must be valid too (readStatesFpKeyFile never echoes its contents).
+  const statesPath = statesFpKeyPath(options.keysDir);
+  const statesKeyExists = await exists(statesPath);
+  if (statesKeyExists) readStatesFpKeyFile(statesPath);
 
   // Pass 2: create missing key files (never overwrite: flag wx).
   const created: string[] = [];
@@ -106,6 +124,16 @@ export async function generateMissingKeys(options: {
     created.push(tier.id);
     log(`created key for ${tier.id}`);
   }
+  if (!statesKeyExists) {
+    const file: StatesFpKeyFile = {
+      format: 'vs-states-fp-key/v1',
+      algorithm: 'HMAC-SHA256',
+      secretKey: bytesToB64u(randomBytes(32)),
+      createdAt: now().toISOString(),
+    };
+    await writeFile(statesPath, JSON.stringify(file, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    log('created the states fingerprint key');
+  }
 
   // Pass 3: fill null public keys in the config.
   let changed = false;
@@ -124,5 +152,10 @@ export async function generateMissingKeys(options: {
   }
 
   const existing = tiers.map((t) => t.id).filter((id) => !created.includes(id));
-  return { created, existing, configUpdated: changed };
+  return {
+    created,
+    existing,
+    configUpdated: changed,
+    statesKey: statesKeyExists ? 'existing' : 'created',
+  };
 }

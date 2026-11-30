@@ -40,9 +40,12 @@ describe(
       assert.equal(new URL(superuserUrlFor('vote_test_state')).pathname, '/vote_test_state');
     });
 
-    test('no outside database credentials leak into tests', () => {
+    test('no outside database credentials or keys leak into tests', () => {
       for (const key of Object.keys(process.env)) {
-        assert.doesNotMatch(key, /^(MIGRATION_)?DATABASE_URL|^TIER_SIGNING_KEY|^REMOTE_TEST_/);
+        assert.doesNotMatch(
+          key,
+          /^(MIGRATION_)?DATABASE_URL|^TIER_SIGNING_KEY|^REMOTE_TEST_|^STATES_FP_KEY$/,
+        );
       }
     });
 

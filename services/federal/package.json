@@ -7,13 +7,24 @@
     "node": ">=22.12.0"
   },
   "exports": {
-    "./migrations": "./src/migrations.ts"
+    "./migrations": "./src/migrations.ts",
+    "./extension": "./src/extension.ts",
+    "./service-options": "./src/service-options.ts"
   },
   "scripts": {
     "start": "node --import tsx src/main.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@vs/server-core": "*"
+    "@vs/crypto": "*",
+    "@vs/server-core": "*",
+    "@vs/shared": "*",
+    "fastify": "5.12.8",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1",
+    "@vs/test-harness": "*",
+    "pg": "8.23.1"
   }
 }

@@ -19,9 +19,15 @@ import {
 import { envSuffix } from '@vs/shared';
 import { loadJurisdictionsConfig, REPO_ROOT } from '@vs/shared/node';
 
-const SEARCH_ROOTS = ['packages', 'services', 'tools', 'db'];
+const SEARCH_ROOTS = ['packages', 'services', 'tools', 'db', 'web'];
 const TEST_FILE_RE = /(^|\/)test\/.*\.test\.ts$/;
-const STRIPPED_ENV_RE = [/^(MIGRATION_)?DATABASE_URL/, /^TIER_SIGNING_KEY/, /^(REMOTE_)?TEST_/];
+// STATES_FP_KEY (K_states) too: a developer shell value must never reach test processes.
+const STRIPPED_ENV_RE = [
+  /^(MIGRATION_)?DATABASE_URL/,
+  /^TIER_SIGNING_KEY/,
+  /^(REMOTE_)?TEST_/,
+  /^STATES_FP_KEY$/,
+];
 const HOST = '127.0.0.1';
 
 async function collectTestFiles(prefixes: readonly string[]): Promise<string[]> {

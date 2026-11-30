@@ -13,6 +13,9 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
+    "@simplewebauthn/browser": "14.0.0",
+    "@vs/identities": "*",
+    "@vs/shared": "*",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

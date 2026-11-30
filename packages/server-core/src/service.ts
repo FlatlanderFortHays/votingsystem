@@ -1,4 +1,5 @@
-// Starts one tier instance: config, identity, migrations, pool, binding, reconciler, HTTP.
+// Starts one tier instance: config, identity, migrations, pool, binding, reconciler, extensions,
+// HTTP.
 import type { AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import { getTier, peersForCounty, type TierKind } from '@vs/shared';
@@ -7,25 +8,40 @@ import { buildTierApp } from './app.js';
 import { createBoardStore } from './board.js';
 import { createPool, type Pool } from './db.js';
 import { parseServerEnv } from './env.js';
+import {
+  createTierContext,
+  type AfterMigrationsHook,
+  type ExtensionLog,
+  type TierExtension,
+  type TierExtensionFactory,
+} from './extension.js';
 import { loadTierIdentity } from './identity.js';
 import { runMigrations } from './migrations.js';
 import { Reconciler } from './reconcile/reconciler.js';
 import { bindDatabaseToTier } from './tier-binding.js';
 
+export interface RunTierServiceOptions {
+  migrationsDirs: readonly string[];
+  env?: NodeJS.ProcessEnv;
+  installSignalHandlers?: boolean;
+  /** Called in order once the app pool, board and reconciler exist; results are flattened. */
+  extensions?: readonly TierExtensionFactory[];
+  /** Runs with the owner pool right after migrations (e.g. the state DMV seed). */
+  afterMigrations?: AfterMigrationsHook;
+  now?: () => Date;
+}
+
 export interface TierServiceHandle {
   app: FastifyInstance;
   port: number;
   reconciler: Reconciler | null;
+  extensions: readonly TierExtension[];
   close(): Promise<void>;
 }
 
 export async function runTierService(
   kind: TierKind,
-  options: {
-    migrationsDirs: readonly string[];
-    env?: NodeJS.ProcessEnv;
-    installSignalHandlers?: boolean;
-  },
+  options: RunTierServiceOptions,
 ): Promise<TierServiceHandle> {
   const env = parseServerEnv(options.env ?? process.env);
   const cfg = loadJurisdictionsConfig(env.configPath);
@@ -64,14 +80,33 @@ export async function runTierService(
     const ownerPool = createPool(env.migrationDatabaseUrl, 1);
     try {
       await runMigrations(ownerPool, { dirs: options.migrationsDirs, log: early });
+      if (options.afterMigrations !== undefined) {
+        await options.afterMigrations(ownerPool, { tier, jurisdictions: cfg, log: early });
+      }
     } finally {
       await ownerPool.end();
     }
+  } else if (options.afterMigrations !== undefined) {
+    early('warning: no MIGRATION_DATABASE_URL; post-migration hook skipped');
   }
 
   let pool: Pool | null = null;
   let app: FastifyInstance | null = null;
   let reconciler: Reconciler | null = null;
+  const started: TierExtension[] = [];
+  // Reverse start order; every extension gets its stop() even if an earlier one throws.
+  const stopStarted = async (): Promise<void> => {
+    let firstError: unknown = null;
+    for (const ext of [...started].reverse()) {
+      try {
+        await ext.stop?.();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    started.length = 0;
+    if (firstError !== null) throw firstError;
+  };
   try {
     const appPool = createPool(env.databaseUrl, env.dbPoolMax, (err) =>
       app?.log.warn({ err }, 'idle database client error'),
@@ -97,6 +132,34 @@ export async function runTierService(
         log: (level, message, data) => app?.log[level](data ?? {}, message),
       });
     }
+    // Extension messages go to the app logger once it exists, to stderr before.
+    const log: ExtensionLog = (level, message, data) => {
+      if (app !== null) app.log[level](data ?? {}, message);
+      else early(`${level}: ${message}`);
+    };
+    const ctxInput: Parameters<typeof createTierContext>[0] = {
+      tier,
+      jurisdictions: cfg,
+      identity,
+      pool: appPool,
+      board,
+      env,
+      rawEnv: options.env ?? process.env,
+      peerBaseUrl: (id) => {
+        const url = peerUrls.get(id);
+        if (url === undefined) throw new Error(`no URL for peer ${id}`);
+        return url;
+      },
+      log,
+    };
+    if (options.now !== undefined) ctxInput.now = options.now;
+    const ctx = createTierContext(ctxInput);
+    const extensions: TierExtension[] = [];
+    for (const factory of options.extensions ?? []) {
+      const made = await factory(ctx);
+      if (Array.isArray(made)) extensions.push(...(made as readonly TierExtension[]));
+      else extensions.push(made as TierExtension);
+    }
     const tierApp = buildTierApp({
       tier,
       jurisdictions: cfg,
@@ -105,17 +168,24 @@ export async function runTierService(
       board,
       reconciler,
       logger: { level: env.logLevel },
+      webMode: env.webMode,
+      extensions,
     });
     app = tierApp;
     await tierApp.listen({ host: env.host, port: env.port ?? tier.devPort });
     const port = (tierApp.server.address() as AddressInfo).port;
     reconciler?.start();
+    for (const ext of extensions) {
+      started.push(ext);
+      ext.start?.();
+    }
     const shownHost = env.host.includes(':') ? `[${env.host}]` : env.host;
     tierApp.log.info(`listening on http://${shownHost}:${port} as ${kind}:${tier.id}`);
 
     let closing: Promise<void> | null = null;
     const close = (): Promise<void> => {
       closing ??= (async () => {
+        await stopStarted();
         await reconciler?.stop();
         await tierApp.close();
         await appPool.end();
@@ -137,8 +207,9 @@ export async function runTierService(
         });
       }
     }
-    return { app: tierApp, port, reconciler, close };
+    return { app: tierApp, port, reconciler, extensions, close };
   } catch (error) {
+    await stopStarted().catch(() => undefined);
     await reconciler?.stop().catch(() => undefined);
     await app?.close().catch(() => undefined);
     await pool?.end().catch(() => undefined);

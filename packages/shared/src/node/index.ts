@@ -3,7 +3,12 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConfigError, parseJurisdictionsConfig, type JurisdictionsConfig } from '../config.js';
-import { TierKeyFileSchema, type TierKeyFile } from '../keyfile.js';
+import {
+  StatesFpKeyFileSchema,
+  TierKeyFileSchema,
+  type StatesFpKeyFile,
+  type TierKeyFile,
+} from '../keyfile.js';
 import { TIER_ID_RE } from '../primitives.js';
 
 export const REPO_ROOT: string = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -46,6 +51,24 @@ export function readTierKeyFile(path: string): TierKeyFile {
     // Never echo the file contents: it holds a secret key.
     const fields = [...new Set(result.error.issues.map((i) => i.path.map(String).join('.')))];
     throw new ConfigError(`tier key file ${path} is invalid (fields: ${fields.join(', ')})`);
+  }
+  return result.data;
+}
+
+export const STATES_FP_KEY_FILE = 'states_fp.key'; // '_' keeps it from colliding with a tier id
+
+export function statesFpKeyPath(keysDir: string): string {
+  return join(keysDir, STATES_FP_KEY_FILE);
+}
+
+/** Same error style as readTierKeyFile: ConfigError naming fields only, never the contents. */
+export function readStatesFpKeyFile(path: string): StatesFpKeyFile {
+  const json = readJson(path, 'states key file');
+  const result = StatesFpKeyFileSchema.safeParse(json);
+  if (!result.success) {
+    // Never echo the file contents: it holds a secret key.
+    const fields = [...new Set(result.error.issues.map((i) => i.path.map(String).join('.')))];
+    throw new ConfigError(`states key file ${path} is invalid (fields: ${fields.join(', ')})`);
   }
   return result.data;
 }

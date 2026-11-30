@@ -20,7 +20,13 @@ export interface InstancePlan {
 }
 
 // Credentials of every instance live in the merged env; none of them may leak to a child.
-const STRIPPED_ENV_RE = [/^(MIGRATION_)?DATABASE_URL/, /^TIER_SIGNING_KEY/, /^(REMOTE_)?TEST_/];
+// STATES_FP_KEY (K_states) is stripped too and handed back to state tiers only.
+const STRIPPED_ENV_RE = [
+  /^(MIGRATION_)?DATABASE_URL/,
+  /^TIER_SIGNING_KEY/,
+  /^(REMOTE_)?TEST_/,
+  /^STATES_FP_KEY$/,
+];
 
 export function planInstances(
   cfg: JurisdictionsConfig,
@@ -68,6 +74,9 @@ export function planInstances(
     if (migrationUrl !== undefined) env.MIGRATION_DATABASE_URL = migrationUrl;
     const signingKey = get(`TIER_SIGNING_KEY_${suffix}`);
     if (signingKey !== undefined) env.TIER_SIGNING_KEY = signingKey;
+    // K_states belongs to the states only: federal and the counties must never hold it.
+    const statesKey = get('STATES_FP_KEY');
+    if (tier.kind === 'state' && statesKey !== undefined) env.STATES_FP_KEY = statesKey;
     if (env.VS_PEER_MODE === undefined || env.VS_PEER_MODE === '') env.VS_PEER_MODE = 'dev';
     instances.push({
       tierId: tier.id,
