@@ -33,7 +33,7 @@ All voter identities are generated fakes. No real personal data ever enters the 
 | Stack | TypeScript 7 everywhere. Node ≥ 22.12 (required by Vite 8), Fastify 5, `pg`, zod 4 and `node --test` + tsx on the servers. Vite + React 19 for the website. Dependency versions are pinned exactly. |
 | Ballot security | End-to-end verifiable (E2E-V) [R13]: ballots are encrypted in the browser, totals are added up while encrypted, the key is split among trustees, and voters get receipts and a public board. |
 | Vote recording | **Every vote goes to all 3 databases at once.** The voter's browser sends the same signed ballot to the county, state and federal servers, and each one verifies it independently. The voter sees three confirmations (§10.4). |
-| Live counts | Each tier updates its count **immediately** on every vote. Per-candidate totals stay **sealed (encrypted) until polls close**, and the number of ballots cast is public and live. Assumed: Patrick didn't pick an option, so revisit if wanted. |
+| Live counts | Each tier updates its count **immediately** on every vote. Per-candidate totals stay **sealed (encrypted) until polls close**, and the number of ballots cast is public and live. Confirmed by Patrick, 2026-11-30. (Unsealing after every vote would reveal each individual vote: subtract one total from the next.) |
 | Voter login | WebAuthn passkeys [R15]. A voter can have several, and synced passkeys are fine. Lost passkeys are recovered by re-verifying with the county registrar. |
 | Database | A Postgres server shared with other production services, reached over an SSH tunnel. The guardrails in §17 apply. Host-specific details are kept out of this public repo. |
 | Hosting | Website on **Cloudflare Pages** (static build of `web/`, deployed automatically from `main`). Tier servers run on the database host and are published through a **Cloudflare Tunnel**, with one public hostname per tier instance (§3). |
@@ -636,7 +636,7 @@ localhost. Host-specific details stay in a gitignored local file, never in this 
 
 ## 18. Build order
 
-Solo project, deadline not recorded yet. Build in this order, so the walkthrough works even if the Could items never happen.
+Solo project; Patrick manages the timeline. Build in this order, so the walkthrough works even if the Could items never happen.
 
 **Must (the walkthrough depends on it)**
 1. Workspace skeleton, config, key generation, bootstrap SQL, server-core, launcher, migrations, health checks. **Done (Phase 1)**, including the signed board and the reconciler from item 6.
