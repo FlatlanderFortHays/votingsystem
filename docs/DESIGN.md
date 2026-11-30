@@ -1,7 +1,12 @@
 # VotingSystem: design
 
-Status: Phase 0 design, 2026-11-30. Nothing here is implemented yet. This document is the source
-of truth for how the system works. When code and this document disagree, fix one of them on purpose.
+Status, 2026-11-30: §18 Must items 1–2 are built.
+- Built: the workspace skeleton, config and keys, bootstrap SQL, server-core, the signed board, the
+  reconciler, and the ballot cryptography package.
+- Not built yet: registration, passkeys, voting, tally and the simulator.
+
+This document is the source of truth for how the system works. When code and this document
+disagree, fix one of them on purpose.
 
 Companion docs: [THREAT_MODEL.md](THREAT_MODEL.md) (what we claim and how we test it) and
 [REFERENCES.md](REFERENCES.md) (sources, cited here as [R#]).
@@ -25,7 +30,7 @@ All voter identities are generated fakes. No real personal data ever enters the 
 
 | Topic | Decision |
 |---|---|
-| Stack | TypeScript everywhere. Node 22, Fastify, `pg`, zod and `node --test` + tsx on the servers. Vite + React for the website. |
+| Stack | TypeScript 7 everywhere. Node ≥ 22.12 (required by Vite 8), Fastify 5, `pg`, zod 4 and `node --test` + tsx on the servers. Vite + React 19 for the website. Dependency versions are pinned exactly. |
 | Ballot security | End-to-end verifiable (E2E-V) [R13]: ballots are encrypted in the browser, totals are added up while encrypted, the key is split among trustees, and voters get receipts and a public board. |
 | Vote recording | **Every vote goes to all 3 databases at once.** The voter's browser sends the same signed ballot to the county, state and federal servers, and each one verifies it independently. The voter sees three confirmations (§10.4). |
 | Live counts | Each tier updates its count **immediately** on every vote. Per-candidate totals stay **sealed (encrypted) until polls close**, and the number of ballots cast is public and live. Assumed: Patrick didn't pick an option, so revisit if wanted. |
@@ -51,6 +56,13 @@ The default `config/jurisdictions.json` uses made-up places:
 
 Two states are the minimum to demonstrate cross-state duplicate detection. Two counties in one
 state are the minimum to show a state adding up its counties.
+
+Tier ids are bare (`pine`, not `county:pine`): key files are named `keys/<tierId>.key`, and `:` is
+not allowed in Windows file names. The config also holds:
+- the tier public keys;
+- the dev and public origins;
+- the names of the 3 test databases;
+- `demoElection`, with fictional candidates and a Skip option in every contest.
 
 **Each tier instance is a separate service** with its own database, database roles and signing
 key. Tiers **only talk over HTTP APIs**, never by reading each other's databases. For development,
@@ -134,7 +146,7 @@ voter ──apply──▶ county ──(registrar approves)──▶ state ─�
   re-proves their identity to the registrar, all their passkeys are revoked, and a new enrollment code is
   issued. Each revoke or enroll is a board entry, and the per-county recovery count is public.
 - **Registrars and election admins** also use passkeys. The first admin enrolls with a one-time
-  code printed by a CLI (`npm run admin:bootstrap -- --tier county:pine`).
+  code printed by a CLI (`npm run admin:bootstrap -- --tier pine`).
 - Simulated voters use `tools/virtual-authenticator`: a software P-256 authenticator that produces
   real WebAuthn registration and assertion responses. The servers run the same verification code
   for simulated and real voters.
@@ -165,15 +177,29 @@ We **compose** standard constructions and never implement curve or hash primitiv
 Notation is additive: `G` is the ristretto255 base point, `ℓ` the group order, and scalars live in `Z_ℓ`.
 
 ### 8.1 Fiat–Shamir challenges
-`c = SHA-512(tag ‖ electionId ‖ K ‖ context ids ‖ statement ‖ commitments) mod ℓ`, with all inputs
-length-prefixed. **Every challenge includes the full statement and the election context.** Leaving
-the statement out is the "weak Fiat–Shamir" mistake that broke Helios's proofs [R7]. Each proof
-type uses its own tag: `vs/pok/v1`, `vs/01/v1`, `vs/sum/v1` and `vs/dec/v1`.
+```
+c = SHA-512( lp("vs/fs/v1") ‖ lp(tag) ‖ lp(electionId) ‖ K
+           ‖ u32(#context) ‖ lp(context ids…)
+           ‖ u32(#statement) ‖ statement points…
+           ‖ u32(#commitments) ‖ commitment points… )   read little-endian, mod ℓ
+```
+`lp(s)` is a length-prefixed UTF-8 string, and points are 32-byte ristretto encodings.
+**Every challenge includes the full statement and the election context.** Leaving the statement
+out is the "weak Fiat–Shamir" mistake that broke Helios's proofs [R7]. Each proof type uses its own
+tag: `vs/pok/v1`, `vs/01/v1`, `vs/sum/v1` and `vs/dec/v1`.
+
+**Encoding rules.**
+- Scalars must be `< ℓ`.
+- Every byte string has exactly one accepted base64url spelling.
+- Verifiers never throw: any malformed input simply fails.
+- The identity point is rejected as a ballot `α`, a trustee key or the joint key. It is allowed in
+  totals and decryption shares, where it occurs naturally.
 
 ### 8.2 Key ceremony (n-of-n in MVP)
 Trustee `i` picks a random `s_i` and publishes `K_i = s_i·G` with a Schnorr proof of knowledge:
-pick a random `w`, set `A = w·G`, `c = H(vs/pok, i, K_i, A)` and `z = w + c·s_i`. A verifier checks
-`z·G = A + c·K_i`. The **proof is required**: without it the last trustee could pick
+pick a random `w`, set `A = w·G`, `c = H(vs/pok, electionId, i, K_i, A)` and `z = w + c·s_i`. A verifier checks
+`z·G = A + c·K_i`. The joint key doesn't exist yet during the ceremony, so the transcript's `K`
+slot holds the identity point. The **proof is required**: without it the last trustee could pick
 `K_n = K' − ΣK_j` and control the whole key (a rogue-key attack). The joint key is `K = Σ K_i`.
 
 The demo has one trustee per office: federal, aurora, borealis, pine, cedar and harbor. All six
@@ -189,17 +215,23 @@ pick a random `r`, set `α = r·G` and `β = m·G + r·K`.
   - Real branch `b = m`: `A_b = w·G`, `B_b = w·K`.
   - Simulated branch `1−b`: pick random `c_{1−b}` and `z_{1−b}`, then set
     `A_{1−b} = z_{1−b}·G − c_{1−b}·α` and `B_{1−b} = z_{1−b}·K − c_{1−b}·(β − (1−b)·G)`.
-  - `c = H(vs/01, contest, option, α, β, A_0, B_0, A_1, B_1)`, `c_b = c − c_{1−b}`, `z_b = w + c_b·r`.
+  - `c = H(vs/01, countyId, alias, contest, option, α, β, A_0, B_0, A_1, B_1)`, `c_b = c − c_{1−b}`, `z_b = w + c_b·r`.
   - Verify: `c_0 + c_1 = c`, and for `j ∈ {0,1}`: `z_j·G = A_j + c_j·α` and `z_j·K = B_j + c_j·(β − j·G)`.
-- **Contest proof** shows exactly one selection: with `Σα = R·G` and `Σβ − 1·G = R·K`, where `R = Σr`.
-  - Chaum–Pedersen: `A = w·G`, `B = w·K`, `c = H(vs/sum, contest, Σα, Σβ, A, B)`, `z = w + c·R`.
-  - Verify: `z·G = A + c·Σα` and `z·K = B + c·(Σβ − G)`.
+- **Contest proof** shows the contest's selections add up to `L`: with `Σα = R·G` and `Σβ − L·G = R·K`, where `R = Σr`.
+  - Chaum–Pedersen: `A = w·G`, `B = w·K`, `c = H(vs/sum, countyId, alias, contest, L, Σα, Σβ, A, B)`, `z = w + c·R`.
+  - Verify: `z·G = A + c·Σα` and `z·K = B + c·(Σβ − L·G)`.
+  - `packages/crypto` supports any `L`. The config and manifest fix `L = 1`, with Skip as an option.
 - Together, the proofs stop a ballot from casting "5 votes" for one candidate, or from voting twice in one contest.
+- Binding `countyId` and `alias` into both challenges stops a voter from copying someone else's
+  ciphertexts and proofs into their own ballot. That copying is the Helios ballot-replay privacy
+  attack, which lets the copier learn the other voter's choice from the tally.
 
 ### 8.4 Tracking code
 `tc = SHA-256(JCS(body))`. `JCS` is JSON canonicalization [R21], and `body` is
 `{electionId, countyId, styleId, contests: [{contestId, selections: [{optionId, α, β, proof01}], sumProof}]}`.
-Points and scalars are base64url-encoded. The full `tc` is stored, and the UI shows it in groups (`7KQ2-M9XD-…`).
+Points and scalars are base64url-encoded. The full `tc` is stored. The UI shows it in Crockford
+base32: 52 characters in 13 groups of 4 (`7KQ2-M9XD-…`). The alphabet has no I, L, O or U, so the
+code is hard to misread. When a code is typed back in, `O` reads as `0` and `I`/`L` as `1`.
 
 ### 8.5 Benaloh "cast or audit" [R2][R3]
 The browser shows `tc` **before** it asks *Cast* or *Audit*. Because the device has committed first,
@@ -213,8 +245,13 @@ it can't tell which choice is coming.
 
 ### 8.6 Decryption
 For an aggregate ciphertext `(A, B)`, trustee `i` publishes `D_i = s_i·A`, with a Chaum–Pedersen
-proof that `log_G K_i = log_A D_i` (tag `vs/dec`). Then `M = B − ΣD_i = t·G`, and `t ∈ [0, N]`
-(N = the number of ballots) is found with a lookup table or baby-step giant-step.
+proof that `log_G K_i = log_A D_i` (tag `vs/dec`). The challenge context is
+`(trusteeId, countyId, contestId, optionId)`, and the statement is `(K_i, A, B, D_i)`. Then
+`M = B − ΣD_i = t·G`, and `t ∈ [0, N]` (N = the number of ballots) is found with a lookup table
+or baby-step giant-step. Combining refuses to run if:
+- the joint key isn't the sum of the trustee keys;
+- a trustee's share is missing or duplicated;
+- any share proof fails.
 
 ## 9. Keys
 
@@ -227,6 +264,23 @@ proof that `log_G K_i = log_A D_i` (tag `vs/dec`). Then `M = B − ΣD_i = t·G`
 | DB passwords | each tier | `.env` (dev), root-only env file on the server | Postgres |
 
 `npm run keys:generate` creates any missing tier keys and writes their public keys into the config.
+If a public key in the config doesn't match an existing key file, it stops without writing
+anything. Key files are JSON (`vs-tier-key/v1`). A service can instead read its key from
+`TIER_SIGNING_KEY_<ID>`.
+
+**Every tier signature is domain-separated:** Ed25519 over `lp(tag) ‖ payload`. A signature made for
+one purpose can never be replayed as another.
+
+| Tag | Signs |
+|---|---|
+| `vs/sig/board-entry/v1` | `entry_hash` (§13.2) |
+| `vs/sig/confirmation/v1` | `JCS(confirmation)` (§10.3) |
+| `vs/sig/manifest/v1` | `JCS(manifest)` (§7) |
+| `vs/sig/request/v1` | tier-to-tier requests: `lp(method) ‖ lp(path) ‖ lp(sender) ‖ lp(audience) ‖ u64(timestampMs) ‖ SHA-256(body)` |
+
+Tier-to-tier requests carry their signature in the `x-vs-tier`, `x-vs-timestamp` and
+`x-vs-signature` headers. Receivers keep a replay cache. A request that has a body but no raw body
+bytes to verify is refused (401).
 
 ## 10. Casting a vote
 
@@ -273,8 +327,9 @@ judge a ballot. Steps, in order:
    - append a board entry;
    - update the sealed totals (add the new ballot and subtract the one it supersedes, §11.1);
    - update the counters.
-8. Return the **signed confirmation**: `{tier, electionId, countyId, alias, seq, tc, boardSeq, receivedAt}`,
-   signed with Ed25519 over its JCS encoding.
+8. Return the **signed confirmation**:
+   `{confirmation: {tier, electionId, countyId, alias, seq, tc, boardSeq, receivedAt}, signature}`.
+   The signature is over `lp("vs/sig/confirmation/v1") ‖ JCS(confirmation)` (§9).
 
 ### 10.4 The confirmation screen
 The browser sends the cast request to its county, its state and federal **in parallel**. For each
@@ -317,17 +372,68 @@ Public and live, per county per tier: the **ballot count** (aliases with at leas
 ballot) and the number of cast submissions. Per-candidate totals stay sealed.
 
 ### 11.2 Reconciler
-Every tier runs the reconciler for every county in its scope, comparing itself with the other two
-tiers. `GET /reconcile?county=X` returns `{ballotCount, activeSetHash, totalsHash, asOf}`:
+Every tier runs the reconciler for every county in its scope. It compares itself with the other two
+tiers that hold that county, as two separate pairs.
 
-- `activeSetHash` = SHA-256 of the sorted active `tc` list;
-- `totalsHash` = SHA-256 of `JCS(totals)`.
+`GET /reconcile?election=E&county=X` returns this snapshot:
 
-The loop runs every 10 s. A difference that lasts longer than a **30-second grace period**
-(ballots in flight) becomes an **alert**. The tier then fetches the other tier's `tc` list for that
-county and records the exact diff: which ballots are missing or extra at which tier, or the same
-`(alias, seq)` with different `tc`s. The public dashboard shows all three tiers' numbers side by
-side, with alerts.
+`{tier, electionId, countyId, ballotCount, submissionCount, activeSetHash, submissionSetHash, totalsHash, asOf}`
+
+- `submissionSetHash` covers every stored ballot, including superseded ones. `activeSetHash` covers
+  the active ballots only.
+- Both set hashes cover the `(alias, seq, tc)` triples, sorted by alias bytes and then `seq` (in
+  TypeScript, never by a database collation), and each has its own domain tag.
+- `totalsHash = SHA-256(lp("vs/reconcile/totals/v1") ‖ JCS(totals))`.
+- An unknown election or an empty county gives a valid zero snapshot, so two empty tiers match.
+
+Comparison uses the five digest fields only, because `tier` and `asOf` legitimately differ.
+
+**The loop** runs every 10 s (`RECONCILE_INTERVAL_MS`). When a pair's snapshots differ, the tier
+fetches the peer's `GET /reconcile/tcs` list and diffs it, keyed by `(alias, seq)`. The diff can
+find a missing ballot, an extra ballot, or a conflicting ballot (same `(alias, seq)`, different `tc`).
+A difference that isn't visible in the ballot lists is still recorded:
+- `totals_mismatch`: the ballot sets match but the totals don't;
+- `snapshot_mismatch`: neither the ballot lists nor the totals explain the difference.
+
+**The grace period** (30 s, `RECONCILE_GRACE_MS`) applies to each diff item separately, timed on the
+reconciler's own clock and never on a peer-supplied timestamp. A dishonest peer therefore can't
+postpone an alert by claiming its ballots are fresh. An item that disappears from the diff (a
+ballot in flight) never alerts. Worst-case detection is about grace + 2 × interval ≈ **50 s**.
+
+**Alerts** are board entries at the observing tier, one per `(observer, peer, problem)`, and are
+never resolved automatically.
+- A ballot item is identified by its content.
+- Totals and snapshot mismatches are identified by their kind for as long as the pair stays out of
+  sync. A tampered total is recorded once, not again after every new vote, and is recorded again
+  only after the pair has matched in between.
+- At most 100 individual difference alerts are recorded per pair and mismatch episode, ordered
+  extra, then conflicting, then missing. Ballots this tier really holds come first, so a peer
+  inventing "missing" ballots can't push them out. Beyond the cap, one `diff_overflow` alert is
+  recorded.
+- A failed alert write is reported and retried on the next run. It doesn't stop other items.
+
+**Unreachable peers.** A timeout or error is first a status (`GET /reconcile/status`), and it
+clears the pair's pending items, so a returning peer gets a full grace period (THREAT_MODEL S05).
+The outage becomes a `peer_unreachable` alert after 5 minutes (`RECONCILE_UNREACHABLE_MS`), or after
+one grace period of invalid responses (an honest peer never sends those). An outage ends only after
+a full grace period of successful comparisons. A peer that fails now and then to keep resetting its
+discrepancies' timers therefore gets reported anyway.
+
+**Peer responses are bounded:**
+- redirects are not followed;
+- bodies are limited to 16 MiB;
+- a `tc` list holds at most 100,000 entries, unique by `(alias, seq)` and by `tc`.
+
+Our own rows are checked with the same schema. A row no wire message could carry (for example, one
+written after a superuser dropped a CHECK) is reported and left out of the diff.
+
+Known limits:
+- Episode state lives in memory, so after a restart an ongoing problem can be recorded once more.
+  Alert dedup keys still collapse identical bodies.
+- A tier learns which elections exist only from its own `election_state` and `ballots`. Phase 3
+  must therefore write `election_state` at every tier when the manifest is published.
+
+The public dashboard shows all three tiers' numbers side by side, with alerts.
 
 ### 11.3 Catch-up (Should)
 Each tier's `ballots` row is the accepted cast request word for word, WebAuthn assertion included. If
@@ -352,36 +458,68 @@ people to look into.
 ## 13. Storage
 
 ### 13.1 Roles per database
-Each `vote_*` database has two roles:
+Each `vote_*` database has two login roles:
 
-- `vote_<x>_owner` owns the schema and runs migrations;
-- `vote_<x>_app` is used at runtime. It has `SELECT, INSERT` on `ballots` and `board_entries`,
-  and `UPDATE` only on mutable tables such as `totals`, `counters`, `election_state`,
-  `applications` and `sessions`.
+- `vote_<x>_owner` owns the database and its schema, and runs migrations;
+- `vote_<x>_app` is used at runtime.
 
-`BEFORE UPDATE OR DELETE` triggers on `ballots` and `board_entries` raise an exception, so the app
-can't rewrite history even if it's compromised. A database superuser still can; that is the
-"insider edits SQL" attack (THREAT_MODEL S03), and it is **detected**, not prevented.
+Every app role is a member of one cluster-wide `NOLOGIN` group role, `vote_app`, so migrations grant
+privileges to a single name in every database. Only the database's own two roles may connect to it.
+
+Grants to `vote_app`:
+
+| Table | Privileges |
+|---|---|
+| `board_entries`, `ballots`, `tier_info` | `SELECT, INSERT` |
+| `board_head` | `SELECT, UPDATE` |
+| `totals`, `counters`, `election_state` | `SELECT, INSERT, UPDATE` |
+| `alerts` | `SELECT, INSERT`, and `UPDATE` on the `status` and `updated_at` columns only |
+
+Phase 2 adds `applications` and `sessions`.
+
+**Append-only.** `BEFORE UPDATE OR DELETE` row triggers and a `BEFORE TRUNCATE` statement trigger
+on `ballots` and `board_entries` raise SQLSTATE `VS001`. The app role has no privilege to drop or
+disable them, so a compromised app can't rewrite history. The triggers also fire for the owner
+role. However, the owner owns the tables and could disable them, so the owner credential is used
+only for migrations. A database superuser can also disable triggers. Both cases are the "insider
+edits SQL" attack (THREAT_MODEL S03), and it is **detected**, not prevented: `verifyChain`
+recomputes every hash and signature from the stored rows.
+
+`tier_info` binds a database to one tier. The first service to start claims it, and a different
+tier pointed at the same database later refuses to start.
 
 ### 13.2 Board entries (hash chain)
 Table `board_entries(seq, prev_hash, entry_type, body jsonb, entry_hash, sig, created_at)`:
 
-- `entry_hash = SHA-256(prev_hash ‖ seq ‖ entry_type ‖ JCS(body))`;
-- `sig = Ed25519(tier key, entry_hash)`;
+- `entry_hash = SHA-256(lp("vs/board/v1") ‖ prev_hash ‖ u64(seq) ‖ lp(entry_type) ‖ lp(JCS(body)))`;
+- `sig = Ed25519(tier key, lp("vs/sig/board-entry/v1") ‖ entry_hash)` (§9);
 - `prev_hash` of the first entry is 32 zero bytes.
 
-Entry types: `manifest`, `state_change`, `roster_entry`, `credential_enroll`, `credential_revoke`,
-`ballot_cast`, `ballot_spoiled`, `alert`, `decryption_share` and `result`.
+**Appends are serialized.** A single-row `board_head` table holds the latest `(seq, entry_hash)`.
+Each append locks it (`SELECT … FOR UPDATE`) inside the caller's transaction, so the entry commits
+atomically with what it records, and concurrent appends queue instead of forking the chain. A
+database trigger also refuses any row that doesn't extend the chain (SQLSTATE `VS002`), even if the
+application's lock were bypassed.
 
-A `ballot_cast` entry's body is `{alias, seq, tc, countyId}`. The ballot itself lives in `ballots`,
-and `tc` is its hash, so the chain still commits to it without storing every ballot twice. The board
-holds **no PII**: aliases appear, names don't. `GET /board?after=<seq>` is public.
+Entry types: `manifest`, `state_change`, `roster_entry`, `credential_enroll`, `credential_revoke`,
+`ballot_cast`, `ballot_spoiled`, `alert`, `decryption_share` and `result`. Each body is validated
+against its type's schema before it is appended.
+
+A `ballot_cast` entry's body is `{electionId, alias, seq, tc, countyId}`. The ballot itself lives in
+`ballots`, and `tc` is its hash, so the chain still commits to it without storing every ballot
+twice. The board holds **no PII**: aliases appear, names don't. `GET /board?after=<seq>` and
+`GET /board/head` are public.
 Countersigned checkpoints between tiers are Could (§18). The three-way ballot comparison already
 covers ballot custody.
 
 ### 13.3 Migrations
-An advisory-locked runner with a `schema_migrations` table and `NNNN_name.sql` files, taking one
-migrations directory per tier type.
+An advisory-locked runner applies `NNNN_name.sql` files from an ordered list of directories:
+1. the common set in `packages/server-core/migrations` (0001–0099);
+2. then the tier type's own directory, `services/<type>/migrations`: county 0100–0199, state
+   0200–0299, federal 0300–0399.
+
+`schema_migrations` stores each file's SHA-256, so editing a migration after it has run is refused
+instead of silently drifting.
 
 ## 14. API sketch
 
@@ -401,9 +539,12 @@ session (V), a registrar or admin session (R), or a valid tier signature (T). Th
 | all | `POST /ballots` | ballot signature | cast (§10.3) |
 | all | `POST /ballots/spoiled` | – | post an audited ballot |
 | all | `GET /ballots/:tc` | – | Check my vote |
-| all | `GET /reconcile?county=`, `GET /reconcile/tcs?county=` | – | reconciler |
+| all | `GET /reconcile?election=&county=`, `GET /reconcile/tcs?election=&county=` | – | reconciler (built, §11.2) |
 | all | `POST /alerts/mismatch` | evidence: the bad signed confirmation | browser-reported mismatch (§10.4), rate-limited |
-| all | `GET /board?after=`, `GET /counts`, `GET /alerts`, `GET /results` | – | public data |
+| all | `GET /health` | – | tier id and kind, database status, board seq; 503 if the database is down (built) |
+| all | `GET /board?after=&limit=`, `GET /board/head` | – | public board (built). Unknown query parameters are rejected with 400 |
+| all | `GET /reconcile/status`, `GET /alerts` | – | per-pair reconciler status and recorded alerts (built) |
+| all | `GET /counts`, `GET /results` | – | public data |
 | all | `POST /roster` | T (county) | roster entries |
 | federal | `POST /elections`, `POST /elections/:id/trustees`, `POST /elections/:id/{open,close}` | R | lifecycle |
 | all | `POST /elections/:id/shares` | trustee proof | decryption shares |
@@ -426,20 +567,25 @@ session (V), a registrar or admin session (R), or a valid tier signature (T). Th
 ## 16. Repo layout (npm workspaces)
 
 ```
-config/jurisdictions.json        states, counties, contests, ports, tier public keys
-packages/crypto/                 ElGamal, proofs, tracking code, hash chain, JCS. Pure TS, no I/O,
-                                 browser + Node
-packages/shared/                 zod schemas: API bodies, manifest, ballot, confirmation, board entries
-packages/server-core/            Fastify bootstrap, env config, pg pool, migrations, board store, intake,
-                                 reconciler, catch-up, WebAuthn helpers
-services/county/ services/state/ services/federal/   routes + db/migrations per tier type
-services/launcher/               starts every tier instance in config (dev)
-web/                             the SPA
+config/jurisdictions.json        states, counties, contests, ports, origins, tier public keys, demo election
+packages/crypto/                 pure TS, no I/O, browser + Node; tsconfig forbids Buffer/TextEncoder/WebCrypto
+  src/ledger/                    JCS, hashes, tagged Ed25519, board chain, tracking code, reconcile hashes
+  src/ballot/                    ElGamal, proofs, ballot encrypt/verify/audit, tally and decryption
+packages/shared/                 zod schemas: config, API bodies, manifest, ballot, confirmation, board
+                                 entries, alerts, reconcile; Node-only helpers under @vs/shared/node
+packages/server-core/            Fastify app, env config, pg pool, migrations (+ common SQL), board store,
+                                 tier identity/binding, tier request signing, reconciler; later intake,
+                                 catch-up, WebAuthn helpers
+services/county/ services/state/ services/federal/   entry points + per-type migrations
+services/launcher/               starts every tier instance in config (dev); only it reads .env
+web/                             the SPA (Phase 1: placeholder page)
+db/                              plan.ts + bootstrap.ts: emit bootstrap SQL (roles, databases, grants)
+tools/keys/                      keys:generate
+tools/test-harness/              npm test: embedded throwaway Postgres + every workspace's tests
 tools/trustee/                   keygen, decryption shares (keys stay off-server)
 tools/verifier/                  independent verifier (packages/crypto only)
 tools/simulator/                 fake identities, voters, turnout, attacks, scorecard
 tools/virtual-authenticator/     software WebAuthn authenticator
-db/bootstrap.ts                  emits bootstrap SQL (roles, databases, grants) from config
 docs/                            this file, THREAT_MODEL.md, REFERENCES.md
 ```
 
@@ -451,15 +597,34 @@ runner and Prettier setup) is adapted from the author's earlier Node + Postgres 
 The database host also runs **other live production services**, and its Postgres only listens on
 localhost. Host-specific details stay in a gitignored local file, never in this public repo.
 
-- **Bootstrap.** Patrick runs the emitted SQL on the host as the postgres superuser, once. It creates the
-  6 demo databases and 3 test databases (`vote_test_county`, `vote_test_state`, `vote_test_federal`),
-  and two roles per database:
-  - `NOSUPERUSER NOCREATEDB NOCREATEROLE`;
-  - app roles get `CONNECTION LIMIT 4` and owner roles 2;
-  - `ALTER ROLE … SET statement_timeout = '5s'`;
-  - `REVOKE CONNECT ON DATABASE vote_* FROM PUBLIC`, then each role may connect only to its own database.
+- **Bootstrap.** `npm run db:bootstrap-sql` writes two files, both gitignored:
+  - `db/bootstrap.local.sql`;
+  - `.env.bootstrap`, holding the generated passwords.
 
-  Generated passwords go into the gitignored `.env`. **Production databases and roles are not touched.**
+  Patrick runs the SQL once on the host as the postgres superuser
+  (`psql -X -v ON_ERROR_STOP=1 -f …`). It creates the 6 demo databases, the 3 test databases
+  (`vote_test_county`, `vote_test_state`, `vote_test_federal`), the `vote_app` group role and two
+  login roles per database:
+  - `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`;
+  - app roles get `CONNECTION LIMIT 4` and owner roles 2;
+  - `ALTER ROLE … SET statement_timeout = '5s'`, plus `idle_in_transaction_session_timeout = '60s'`
+    for app roles, so a stuck transaction can't hold the board lock;
+  - databases are created from `template0` with UTF-8 and C collation;
+  - `REVOKE ALL ON DATABASE vote_* FROM PUBLIC`, then only the database's own two roles may connect.
+
+  The SQL holds only SCRAM-SHA-256 verifiers, never plaintext passwords. It creates only `vote_*`
+  objects and stops at the first error. **Production databases and roles are not touched.**
+- **Known exposure on a shared cluster.** The bootstrap leaves other databases alone. So a `vote_*`
+  role can still connect to any database on the cluster that keeps the default `PUBLIC` `CONNECT`
+  (including `postgres` and `template1`), and use `TEMP` there. On clusters upgraded from before
+  PostgreSQL 15 it can also `CREATE` in their `public` schema. The fix belongs on the host, in
+  `pg_hba.conf`:
+  - allow each `vote_*` role only its own database;
+  - end with a line such as `host all +vote_app reject` (plus the owner roles).
+
+  That change touches production, so it needs Patrick's approval.
+- **Services never read `.env`.** The launcher (`npm run dev`) reads it and gives each tier
+  instance only its own two database URLs. `HOST` must be a loopback address.
 - **Dev connection:** an SSH tunnel, `ssh -N -L 15432:127.0.0.1:5432 <db-host>`. Pools use `max: 3`.
 - **Bandwidth:** one demo ballot (11 options with proofs, plus the assertion) is about 6–7 KB,
   written once per tier, so about 20 KB per vote. The dev machine's uplink is slow, so demo and
@@ -474,8 +639,8 @@ localhost. Host-specific details stay in a gitignored local file, never in this 
 Solo project, deadline not recorded yet. Build in this order, so the walkthrough works even if the Could items never happen.
 
 **Must (the walkthrough depends on it)**
-1. Workspace skeleton, config, key generation, bootstrap SQL, server-core, launcher, migrations, health checks.
-2. `packages/crypto`: ElGamal, both proofs, tracking code, decryption shares, PoK, tests (§19).
+1. Workspace skeleton, config, key generation, bootstrap SQL, server-core, launcher, migrations, health checks. **Done (Phase 1)**, including the signed board and the reconciler from item 6.
+2. `packages/crypto`: ElGamal, both proofs, tracking code, decryption shares, PoK, tests (§19). **Done (Phase 1).**
 3. Registration: DMV seed, apply → approve → state registry → federal fingerprints; enrollment code; passkeys (voter and registrar).
 4. Election lifecycle and manifest, trustee keygen CLI.
 5. Voting: roster, shared intake, **three-way cast, the 3-line confirmation screen**, Check my vote, Benaloh audit.
@@ -503,17 +668,37 @@ Solo project, deadline not recorded yet. Build in this order, so the walkthrough
 
 ## 19. Testing
 
-- **Crypto** (`node --test`):
+`npm test` runs every workspace's tests with `node --test`. Phase 1 has 407 tests; one is skipped on
+Windows (the POSIX key-file permission check).
+
+- **Crypto:**
   - encrypt/decrypt round trip, and every proof verifies;
   - flipping any byte of any proof, ciphertext or challenge input is rejected;
   - a ballot encrypting 2 for one option, or two selections in a contest, fails;
   - homomorphic sums equal plaintext sums, and shuffled ballot order gives byte-identical totals;
-  - a rogue trustee key without a valid PoK is rejected.
-- **Services** (integration, `vote_test_*` databases over the tunnel):
-  - the intake rules in §10.3 one by one;
-  - the triggers block UPDATE and DELETE;
-  - hash-chain verification catches an edited entry;
-  - the reconciler finds missing, extra and conflicting ballots.
+  - a rogue trustee key without a valid PoK is rejected;
+  - **known-answer vectors** fix the byte layouts. Vectors computed by an independent reference
+    implementation cover JCS, `entry_hash`, tagged signatures, the tracking code, the reconcile
+    hashes and the Fiat–Shamir transcript. Every challenge is recomputed from its full transcript
+    input;
+  - **forgery tests:** the weak Fiat–Shamir 0-or-1 forgery, a decryption share with `D` left out of
+    the transcript, a share proven with the wrong secret, identity-point keys and non-canonical
+    Ed25519 keys are all rejected. A mutation run on the review copy confirmed that each guard is
+    exercised by at least one test.
+- **Services** (integration): `npm test` starts an **embedded throwaway PostgreSQL 18** on a free
+  local port, applies the real bootstrap plan, and removes it afterwards. The host's `vote_test_*`
+  databases exist, but local tests don't need the tunnel. Coverage:
+  - the intake rules in §10.3 one by one (Phase 3);
+  - UPDATE, DELETE, TRUNCATE and `DISABLE TRIGGER` are refused for the app role (no privilege,
+    42501). For the owner role, UPDATE, DELETE and TRUNCATE are refused by the triggers (VS001);
+  - a role can't connect to another `vote_*` database;
+  - hash-chain verification catches an entry edited by a superuser with triggers disabled;
+  - the reconciler finds missing, extra and conflicting ballots and tampered totals. It also handles
+    lying, flapping and unreachable peers;
+  - a dropped database connection doesn't crash the process;
+  - the launcher starts all six tiers, which answer `/health`, and stops them cleanly;
+  - a repo-hygiene test fails if tracked files contain host details, IP or e-mail addresses, private
+    keys or `/etc` paths.
 - **End to end:**
   - the simulator casts about 200 ballots across all counties;
   - county, state and federal results equal each other **and** the simulator's ground truth;

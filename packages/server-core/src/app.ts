@@ -1,0 +1,146 @@
+// The Fastify app every tier runs. Phase 1 serves only public, read-only routes.
+import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
+import { bytesToB64u, GENESIS_HASH } from '@vs/crypto/ledger';
+import {
+  AlertQuerySchema,
+  BoardQuerySchema,
+  ReconcileQuerySchema,
+  type AlertList,
+  type BoardHead as BoardHeadWire,
+  type BoardPage,
+  type Health,
+  type JurisdictionsConfig,
+  type ReconcileStatus,
+  type TierInfo,
+} from '@vs/shared';
+import { listAlerts } from './alerts.js';
+import { boardEntryToWire, type BoardStore } from './board.js';
+import { withTransaction, type Pool } from './db.js';
+import { HttpError, installErrorHandlers, parseOrBadRequest } from './http.js';
+import type { TierIdentity } from './identity.js';
+import type { Reconciler } from './reconcile/reconciler.js';
+import { computeReconcileSnapshot, computeReconcileTcList } from './reconcile/snapshot.js';
+import { registerRawBody } from './request-signing.js';
+
+export interface TierAppDeps {
+  tier: TierInfo;
+  jurisdictions: JurisdictionsConfig;
+  identity: TierIdentity;
+  pool: Pool;
+  board: BoardStore;
+  reconciler: Reconciler | null;
+  now?: () => Date;
+  logger?: FastifyServerOptions['logger']; // tests: false
+}
+
+const READ_ONLY = { isolation: 'repeatable read', readOnly: true } as const;
+
+export function buildTierApp(deps: TierAppDeps): FastifyInstance {
+  const { tier, pool, board } = deps;
+  const app: FastifyInstance = Fastify({
+    logger: deps.logger ?? false,
+    bodyLimit: 262_144,
+    // Idle keep-alive sockets (from peers' reconcilers) must not hold close() open.
+    forceCloseConnections: 'idle',
+  });
+  registerRawBody(app);
+  installErrorHandlers(app);
+
+  const reconcileQuery = (query: unknown): { electionId: string; countyId: string } => {
+    const q = parseOrBadRequest(ReconcileQuerySchema, query);
+    if (!tier.scope.includes(q.county)) {
+      throw new HttpError(
+        404,
+        'county_not_in_scope',
+        `${tier.id} does not hold county ${q.county}`,
+      );
+    }
+    return { electionId: q.election, countyId: q.county };
+  };
+
+  app.get('/health', async (_request, reply) => {
+    try {
+      const head = await board.head(pool);
+      const body: Health = {
+        status: 'ok',
+        tier: tier.id,
+        kind: tier.kind,
+        db: 'ok',
+        boardSeq: head.seq,
+      };
+      return body;
+    } catch (error) {
+      app.log.warn({ err: error }, 'health check: database unavailable');
+      const body: Health = {
+        status: 'error',
+        tier: tier.id,
+        kind: tier.kind,
+        db: 'error',
+        boardSeq: null,
+      };
+      return reply.code(503).send(body);
+    }
+  });
+
+  app.get('/board', async (request) => {
+    const q = parseOrBadRequest(BoardQuerySchema, request.query);
+    // Entries and head from one snapshot, so the page and its head are consistent.
+    return withTransaction(
+      pool,
+      async (client): Promise<BoardPage> => {
+        const rows = await board.list(client, q.after, q.limit);
+        const head = await board.head(client);
+        return {
+          tier: tier.id,
+          entries: rows.map(boardEntryToWire),
+          head: { seq: head.seq, entryHash: bytesToB64u(head.entryHash) },
+        };
+      },
+      READ_ONLY,
+    );
+  });
+
+  app.get('/board/head', async () => {
+    return withTransaction(
+      pool,
+      async (client): Promise<BoardHeadWire> => {
+        const head = await board.head(client);
+        if (head.seq === 0) {
+          return { tier: tier.id, seq: 0, entryHash: bytesToB64u(GENESIS_HASH), sig: null };
+        }
+        const entry = await board.get(client, head.seq);
+        return {
+          tier: tier.id,
+          seq: head.seq,
+          entryHash: bytesToB64u(head.entryHash),
+          sig: entry ? bytesToB64u(entry.sig) : null,
+        };
+      },
+      READ_ONLY,
+    );
+  });
+
+  app.get('/reconcile', async (request) => {
+    const { electionId, countyId } = reconcileQuery(request.query);
+    return computeReconcileSnapshot(pool, tier.id, electionId, countyId);
+  });
+
+  app.get('/reconcile/tcs', async (request) => {
+    const { electionId, countyId } = reconcileQuery(request.query);
+    return computeReconcileTcList(pool, tier.id, electionId, countyId);
+  });
+
+  app.get('/reconcile/status', async (): Promise<ReconcileStatus> => {
+    return { tier: tier.id, pairs: deps.reconciler?.status() ?? [] };
+  });
+
+  app.get('/alerts', async (request): Promise<AlertList> => {
+    const q = parseOrBadRequest(AlertQuerySchema, request.query);
+    const filter: { electionId?: string; countyId?: string; limit: number } = { limit: q.limit };
+    if (q.election !== undefined) filter.electionId = q.election;
+    if (q.county !== undefined) filter.countyId = q.county;
+    return { tier: tier.id, alerts: await listAlerts(pool, filter) };
+  });
+
+  return app;
+}

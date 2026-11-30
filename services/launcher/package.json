@@ -1,0 +1,19 @@
+{
+  "name": "@vs/launcher",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@vs/shared": "*"
+  },
+  "devDependencies": {
+    "@vs/keys": "*",
+    "@vs/test-harness": "*"
+  }
+}

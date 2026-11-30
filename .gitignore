@@ -18,3 +18,9 @@ keys/
 
 # Course materials (instructor's documents)
 Final Project*.pdf
+
+# Bootstrap SQL output (SCRAM verifiers, run once on the database host)
+*.local.sql
+
+# The keys/ rule above is meant for the root key directory; tools/keys is source code
+!/tools/keys/

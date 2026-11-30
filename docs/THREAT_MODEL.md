@@ -76,11 +76,11 @@ regresses. **Must** scenarios are needed for the walkthrough (DESIGN §18).
 
 | Id | Pri | Attack | Expected outcome | Caught by | Pass when |
 |---|---|---|---|---|---|
-| S01 | Must | A tier inserts a ballot with no valid passkey signature (DB superuser) | **Detected**, tally blocked | reconciler (extra at one tier), verifier | alert names the county and `tc` within 40 s; certification refused |
-| S02 | Must | A tier confirms a ballot, then deletes it (trigger disabled) | **Detected** | reconciler; the voter's receipt holds that tier's signed confirmation | alert within 40 s; Check my vote shows the tier as missing |
+| S01 | Must | A tier inserts a ballot with no valid passkey signature (DB superuser) | **Detected**, tally blocked | reconciler (extra at one tier), verifier | alert names the county and `tc` within about 50 s (30 s grace + 2 × 10 s interval, DESIGN §11.2); certification refused |
+| S02 | Must | A tier confirms a ballot, then deletes it (trigger disabled) | **Detected** | reconciler; the voter's receipt holds that tier's signed confirmation | alert within about 50 s; Check my vote shows the tier as missing |
 | S03 | Must | Insider edits a stored ballot's ciphertext in SQL | **Detected** | `tc` recompute fails; reconciler hash mismatch; board chain check | alert names the `tc`; chain verification fails at that tier |
 | S04 | Must | A tier returns a confirmation with a different `tc` | **Detected at cast time** | browser check (DESIGN §10.4) | that line shows red Mismatch; no "confirmed across all 3" |
-| S05 | Must | One tier is down during casting | **No loss** | browser retry (and catch-up, Should) | Retrying… until restart, then all 3 Confirmed; counts match |
+| S05 | Must | One tier is down during casting | **No loss** | browser retry (and catch-up, Should) | Retrying… until restart, then all 3 Confirmed; counts match; no ballot alert (a returning tier gets a full grace period), but an outage over 5 min is recorded as `peer_unreachable` |
 | S06 | Must | Malformed ballot: 2 for one option, or two selections in a contest | **Blocked** at all 3 | 0-or-1 and contest proofs | 400 from every tier; counts unchanged |
 | S07 | Must | Replay of an accepted cast request | **No effect** | idempotent intake | same confirmation returned; count unchanged |
 | S08 | Must | Cast request re-pointed at another county, election or alias | **Blocked** | the passkey challenge binds election, alias, seq and `tc` | WebAuthn verification fails at every tier |

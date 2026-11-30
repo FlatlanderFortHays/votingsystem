@@ -1,0 +1,4 @@
+package-lock.json
+*.md
+*.pdf
+web/dist

@@ -12,4 +12,28 @@ The goal is to show, with a threat scorecard and a simulator of real attacks, wh
 - [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md): claims, scorecard, attack scenarios, residual risks
 - [docs/REFERENCES.md](docs/REFERENCES.md): sources
 
-Status: design phase (2026-11-30). No code yet.
+## Status (2026-11-30)
+
+Phase 1 is built:
+- the workspace and config;
+- tier signing keys;
+- database bootstrap SQL;
+- the three tier services with signed, hash-chained public boards;
+- the cross-tier reconciler;
+- the ballot cryptography package (ElGamal on ristretto255 with zero-knowledge proofs);
+- a placeholder website.
+
+Registration, passkeys, voting and the tally come next.
+
+## Running it
+
+Requires Node 22.12 or newer.
+
+```
+npm install
+npm test               # all tests; starts a throwaway local Postgres, no setup needed
+npm run typecheck
+npm run keys:generate  # creates tier signing keys in keys/ (gitignored)
+npm run dev            # starts all six tier servers (needs a database and .env, see .env.example)
+npm run build          # builds the website into web/dist
+```

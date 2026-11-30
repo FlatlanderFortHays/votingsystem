@@ -1,0 +1,33 @@
+{
+  "name": "votingsystem",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Simulated online voting system for a CSCI 625 class project. Not for real elections.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "services/*",
+    "tools/*",
+    "db",
+    "web"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "node --import tsx tools/test-harness/src/run.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "dev": "node --import tsx services/launcher/src/main.ts",
+    "keys:generate": "node --import tsx tools/keys/src/generate.ts",
+    "db:bootstrap-sql": "node --import tsx db/bootstrap.ts",
+    "build": "npm run build --workspace web"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "prettier": "3.10.1",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2"
+  }
+}
