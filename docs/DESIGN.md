@@ -10,6 +10,22 @@ Status, 2026-12-01: §18 Must items 1–4 are built.
   `/election` pages.
 - Not built yet: voting, the tally and the simulator.
 
+**Redesign, 2026-12-01 (Patrick).** The demo moves to real places and a simpler election, and the
+rest of the build follows it (§18):
+- 3 real states and 15 real counties around Dallas, so 19 tier databases (§3), shown on a county
+  map (§15);
+- one contest per election, Team A, Team B and sometimes Team C, created by a **Randomize
+  election** test button (§7, §20);
+- four named trustees instead of one per office (§8.2);
+- a separate voting passkey per election, and the county forgets which alias is whose when polls
+  close (§10.1);
+- test controls (randomize, simulate registration and voting, close, count, simulate cheating)
+  served by a local simulator that uses only the public APIs (§20);
+- two cheating flags on the map: more votes than registered voters, and county, state and federal
+  disagreeing (§11.4).
+
+Sections describe the redesigned system. Where something is not built yet, the section says so.
+
 This document is the source of truth for how the system works. When code and this document
 disagree, fix one of them on purpose.
 
@@ -20,11 +36,18 @@ Companion docs: [THREAT_MODEL.md](THREAT_MODEL.md) (what we claim and how we tes
 
 ## 1. Purpose and scope
 
-This is a **simulated** online voting system built as a CSCI 625 (Security and Privacy) final project. It covers:
+This is a **simulated** online voting system built as a CSCI 625 (Security and Privacy) final
+project. It is a **digital mail-in ballot**: its goal is to replace postal mail-in voting. Using
+the same databases for in-person voting (for example, as live poll books) is future work, not
+part of this project. It covers:
 
 1. simulated voter registration;
 2. simulated voting in counties;
 3. county, state and federal databases that **each record every vote** and cross-check each other.
+
+Votes are anonymous in the same sense as today's elections: the county may know **that** a voter
+voted, but no office, and no group of government offices, can learn **how** they voted (§8.2,
+§10.1).
 
 The project's claim is narrow and testable: on the properties listed in THREAT_MODEL.md, this
 design is **more secure than mail-in voting**. It does not claim to match in-person voting, and it
@@ -40,39 +63,62 @@ All voter identities are generated fakes. No real personal data ever enters the 
 | Vote recording | **Every vote goes to all 3 databases at once.** The voter's browser sends the same signed ballot to the county, state and federal servers, and each one verifies it independently. The voter sees three confirmations (§10.4). |
 | Live counts | Each tier updates its count **immediately** on every vote. Per-candidate totals stay **sealed (encrypted) until polls close**, and the number of ballots cast is public and live. Confirmed by Patrick, 2026-11-30. (Unsealing after every vote would reveal each individual vote: subtract one total from the next.) |
 | Voter login | WebAuthn passkeys [R15]. A voter can have several, and synced passkeys are fine. Lost passkeys are recovered by re-verifying with the county registrar. |
-| Database | A Postgres server shared with other production services, reached over an SSH tunnel. The guardrails in §17 apply. Host-specific details are kept out of this public repo. |
+| Database | Tests and the local demo use a **local embedded Postgres** (§17), so the 19 demo databases never touch the shared host. A public deployment would use a Postgres server shared with other production services, reached over an SSH tunnel; the guardrails in §17 apply. Host-specific details are kept out of this public repo. |
 | Hosting | Website on **Cloudflare Pages** (static build of `web/`, deployed automatically from `main`). Tier servers run on the database host and are published through a **Cloudflare Tunnel**, with one public hostname per tier instance (§3). |
 | Repo | Public on GitHub. Secrets, keys and host details are never committed. |
-| Scale | Jurisdictions come from `config/jurisdictions.json`; the default is 2 states and 3 counties (§3). |
+| Scale | Jurisdictions come from `config/jurisdictions.json`. Since 2026-12-01 the default is 3 real states and 15 real counties around Dallas: 19 tier databases (§3). Tests keep a small fictional six-tier topology as a fixture. |
+| Framing (2026-12-01) | A **digital mail-in ballot**. The scorecard compares it with mail-in voting; in-person voting is out of scope. |
+| Demo election (2026-12-01) | One contest: Team A, Team B and sometimes Team C, created by the Randomize election test button with US-style popularity (§7, §20). |
+| Trustees (2026-12-01) | Four: the federal election office, a Team A observer, a Team B observer and an independent auditor. All four are needed to decrypt (§8.2). |
+| Anonymity (2026-12-01) | Ballots are signed with a per-election **voting passkey**, not the login passkey, and the county deletes the alias→voter link when polls close (§10.1). |
+| Test controls (2026-12-01) | A local simulator acts as voters, registrars, the admin and the trustees through the **public APIs only**. Its buttons appear on the website only when it is running (§20). |
 | Team | Solo (Patrick). |
 
 ## 3. Jurisdictions and topology
 
-The default `config/jurisdictions.json` uses made-up places:
+Since 2026-12-01 the default `config/jurisdictions.json` uses **real places around Dallas**, with
+generated fake voters only. Three states, five counties each, plus federal: 19 tiers, each with its
+own database.
 
-| Tier | Id | Database | Dev port | Scope (whose ballots it holds) |
-|---|---|---|---|---|
-| Federal | `federal` | `vote_federal` | 8600 | every county |
-| State | `aurora` | `vote_state_aurora` | 8610 | pine, cedar |
-| State | `borealis` | `vote_state_borealis` | 8620 | harbor |
-| County | `pine` (Aurora) | `vote_county_pine` | 8611 | pine |
-| County | `cedar` (Aurora) | `vote_county_cedar` | 8612 | cedar |
-| County | `harbor` (Borealis) | `vote_county_harbor` | 8621 | harbor |
+| State (id, database, dev port) | Counties (id, dev port, FIPS) |
+|---|---|
+| Texas (`texas`, `vote_state_texas`, 8610) | Dallas (`dallas`, 8611, 48113), Tarrant (`tarrant`, 8612, 48439), Collin (`collin`, 8613, 48085), Denton (`denton`, 8614, 48121), Rockwall (`rockwall`, 8615, 48397) |
+| Oklahoma (`oklahoma`, `vote_state_oklahoma`, 8620) | Love (`love`, 8621, 40085), Carter (`carter`, 8622, 40019), Marshall (`marshall`, 8623, 40095), Bryan (`bryan`, 8624, 40013), Choctaw (`choctaw`, 8625, 40023) |
+| Arkansas (`arkansas`, `vote_state_arkansas`, 8630) | Miller (`miller`, 8631, 05091), Little River (`little-river`, 8632, 05081), Sevier (`sevier`, 8633, 05133), Hempstead (`hempstead`, 8634, 05057), Lafayette (`lafayette`, 8635, 05073) |
 
-Two states are the minimum to demonstrate cross-state duplicate detection. Two counties in one
-state are the minimum to show a state adding up its counties.
+Federal is `federal`, `vote_federal`, port 8600, and holds every county. A county's database is
+`vote_county_<id>` with `-` written as `_` (`vote_county_little_river`). The Texas counties are
+the Dallas–Fort Worth core; the Oklahoma counties sit along the Red River north of Dallas; the
+Arkansas counties surround Texarkana. Louisiana was left out because it has parishes, not counties.
 
-Tier ids are bare (`pine`, not `county:pine`): key files are named `keys/<tierId>.key`, and `:` is
-not allowed in Windows file names. The config also holds:
+Each county entry also carries its **FIPS code** (to find its shape on the map, §15) and an
+approximate 2020 population, used only to scale the number of simulated voters (§20). The FIPS
+codes above are to be checked against the county names in the map source data when the map is
+built.
+
+**Tests keep the old fictional topology.** The six-tier config (federal; Aurora with Pine and
+Cedar; Borealis with Harbor) moves to a fixture file that every test loads, so the test suite
+stays as fast as before and its fixtures stay valid. Only the default config, the launcher, the
+website and the simulator use the 19-tier map.
+
+Tier ids are bare (`dallas`, not `county:dallas`): key files are named `keys/<tierId>.key`, and
+`:` is not allowed in Windows file names. The config also holds:
 - the tier public keys;
 - the dev and public origins;
 - the names of the 3 test databases;
-- `demoElection`, with fictional candidates and a Skip option in every contest.
+- the **trustees** (§8.2);
+- the **ballot template** for the demo election (§7).
 
 **Each tier instance is a separate service** with its own database, database roles and signing
 key. Tiers **only talk over HTTP APIs**, never by reading each other's databases. For development,
-one launcher (`npm run dev`) starts all six instances on their own ports. That's a convenience
-only: no instance shares state with another.
+one launcher (`npm run dev`) starts all 19 instances on their own ports, each as its own Node
+process (about 2 GB of memory in total). That's a convenience only: no instance shares state with
+another.
+
+More databases don't make the checks harder. A vote always goes to exactly three tiers (its
+county, its state and federal), and the cross-checks run per county (§11.2), so 15 counties are 15
+independent three-way comparisons. The costs are operational: 19 processes, databases and signing
+keys, and federal handling every county's ballots.
 
 **Dev: one origin.** In dev the browser reaches every tier through the Vite dev server
 (`localhost:5173`), which proxies:
@@ -81,6 +127,7 @@ only: no instance shares state with another.
 /api/federal           -> :8600
 /api/state/<stateId>   -> :86x0
 /api/county/<countyId> -> :86xy
+/sim                   -> :8700   (the local simulator, §20; dev only)
 ```
 
 `localhost` counts as a secure context, so WebAuthn works without TLS, and the RP ID is `localhost`.
@@ -108,7 +155,7 @@ only: no instance shares state with another.
 | Simulated DMV records | – | yes (seeded) | – |
 | Passkeys, sessions, enrollment codes (§6) | own voters and registrars | – (tables exist, unused) | election admins only |
 | Election lifecycle (§7) | federal's signed records and manifest, verified and applied | same | the records and manifest it signs, trustee public keys, admin actions |
-| Alias roster (alias + passkey public keys) | own county (and the private alias→voter link) | its counties | all counties |
+| Alias roster (alias + voting passkey public key) | own county (and the private alias→voter link, **deleted when polls close**, §10.1) | its counties | all counties |
 | Ballots (full encrypted ballot, every contest) | own county | its counties | all counties |
 | Sealed running totals, per county | own county | each of its counties | each county |
 | Public board (hash-chained, signed) | yes | yes | yes |
@@ -193,7 +240,7 @@ retried by the same loops.
   Issuing a new code supersedes any unused one, and the registrar can re-issue an expired code.
   Enrolling doesn't log the voter in.
 - **Login** is discoverable: no username. The WebAuthn `user.name` is a random non-PII label such as
-  `pine-voter-7kq2m9xd`, and the user handle is 32 random bytes, checked again at login.
+  `dallas-voter-7kq2m9xd`, and the user handle is 32 random bytes, checked again at login.
 - **Sessions** are opaque 32-byte bearer tokens. The browser keeps them in `sessionStorage`, never
   in cookies or `localStorage`, and the server stores only a tagged hash. They expire after
   30 minutes idle or 8 hours in total. Every request checks the session's role and county.
@@ -207,7 +254,7 @@ retried by the same loops.
   the per-county recovery count is public. The registrar who issued a code or ran a recovery is
   recorded in `application_events` (THREAT_MODEL R-1).
 - **Registrars and election admins** also use passkeys. A county's first registrar enrolls with a
-  one-time code printed by a CLI (`npm run admin:bootstrap -- --tier pine`). An election admin
+  one-time code printed by a CLI (`npm run admin:bootstrap -- --tier dallas`). An election admin
   enrolls at federal the same way (`npm run admin:bootstrap -- --tier federal`), choosing "Federal
   election office" on `/enroll`. The tier must have started once, and running the CLI again adds
   another registrar or admin. State tiers have neither. Each tier's database fixes the roles it
@@ -237,40 +284,47 @@ transaction. Finalize writes the signed manifest and its board entry instead. A 
 `prevRecordHash` is the hash of record *n−1*, so one election's records form a hash chain. Records
 from OPEN on carry the manifest's hash.
 
-1. **DRAFT.** The admin creates the election. The id defaults to the config's demo election
-   (`demo-2026`) but can be changed, so the demo can be re-run. An id is never reused (409
-   `election_exists`), and old elections stay listed. The title and contests come from config.
-   Contests belong to a jurisdiction. In the demo there is one federal contest (President), one
-   state contest each (Governor) and one county contest each (Sheriff). Every contest has a
-   **Skip** option and **exactly one** selection (§8.3).
+1. **DRAFT.** The admin creates the election. An id is never reused (409 `election_exists`), and
+   old elections stay listed; the website shows the newest one by default. The title and contest
+   come from the config's **ballot template**: one federal contest, *President*, with the options
+   Team A, Team B and Team C. Team C is marked optional, and the create request says whether it
+   runs this time. There is no Skip option, and every ballot makes **exactly one** selection
+   (§8.3). (Before the 2026-12-01 redesign the demo had six contests with Skip options; the
+   six-tier test fixture keeps that shape.)
 2. **KEY_CEREMONY.** Each trustee runs `trustee:keygen` (§8.2) and gives the admin their public key
-   file, which the admin uploads. Federal accepts one key per configured trustee (the six tier ids),
-   and only with a valid proof of knowledge bound to this election and trustee. It refuses an
-   unknown trustee, a second key for the same trustee, and a public key another trustee already
+   file, which the admin uploads. Federal accepts one key per configured trustee (the four in
+   §8.2), and only with a valid proof of knowledge bound to this election and trustee. It refuses
+   an unknown trustee, a second key for the same trustee, and a public key another trustee already
    uploaded.
 3. **Manifest** (still KEY_CEREMONY). The admin sets the open and close times and finalizes. That
-   needs all six keys and a close time in the future. Federal computes `K = ΣK_i`, which re-checks
-   every proof, then builds the manifest from config and signs it under `vs/sig/manifest/v1`. The
-   manifest holds the election id, title, open and close times, contests, one ballot style per
-   county, the trustee keys and proofs in config order, the joint key `K`, and the tier public
-   keys. It is stored append-only and published as a `manifest` board entry. It can't be
-   finalized twice, and no key can be uploaded after it.
+   needs every trustee's key and a close time in the future. Federal computes `K = ΣK_i`, which
+   re-checks every proof, then builds the manifest from the ballot template and the create request
+   and signs it under `vs/sig/manifest/v1`. The manifest holds the election id, title, open and
+   close times, the contest, one ballot style per county, the trustee keys and proofs in config
+   order, the joint key `K`, and the tier public keys. It is stored append-only and published as a
+   `manifest` board entry. It can't be finalized twice, and no key can be uploaded after it.
 4. **OPEN.** Record 3 binds the manifest's hash. Open doesn't check the clock: intake enforces the
-   manifest window (voting phase). When voting is built, each county publishes its alias roster
-   here (§10.1), and each tier accepts ballots only inside the window and while its own state is
-   OPEN.
-5. **CLOSED.** The admin closes the election by hand, behind a confirm dialog. Tiers then reject
-   new ballots. The final reconciliation (§11) must show every county matching at all three tiers
-   **before** tallying can start.
+   manifest window (§10.3), and each tier accepts ballots only inside the window and while its own
+   state is OPEN. Counties hand out aliases from now on (§10.1).
+5. **CLOSED.** The admin closes the election by hand, behind a confirm dialog (the **Close
+   voting** test button does the same through the admin API, §20). Tiers then reject new ballots.
+   When a county applies CLOSED, it **deletes its alias→voter links for that election in the same
+   transaction** (§10.1). The final reconciliation (§11) must show every county matching at all
+   three tiers **before** tallying can start.
 6. **TALLYING → CERTIFIED** (§12).
+
+The **Randomize election** test button (§20) runs steps 1–4 in one click: it creates the
+election (adding Team C about one time in three), generates and uploads all four trustee keys,
+finalizes, and opens it.
 
 **Every other tier follows by pull and verifies everything itself.** Every state and county runs a
 follow loop. Every `ELECTION_SYNC_INTERVAL_MS` (default 5 s) it reads federal's public
 `GET /elections` and `GET /elections/:id`, and trusts nothing it hasn't checked against the
 **federal key pinned in its own config**:
 - **The manifest** must be signed by that key and must equal what config says, field by field:
-  the title, every contest, every county's ballot style, every tier public key, and the trustee
-  ids in config order. Every trustee proof must verify, and the joint key must be the sum of the
+  the title and contest from the ballot template (with Team C either present or absent, nothing
+  else optional), every county's ballot style, every tier public key, and the trustee ids in
+  config order. Every trustee proof must verify, and the joint key must be the sum of the
   trustee keys. The browser and the trustee CLI run the same check (`@vs/crypto/election`).
 - **New records** apply only as the valid next link after the tier's own head: the next `seq`, the
   right previous hash, an allowed transition, and from OPEN on, the hash of the manifest this tier
@@ -288,7 +342,7 @@ follow loop. Every `ELECTION_SYNC_INTERVAL_MS` (default 5 s) it reads federal's 
   refuses to act on either: a 500 at federal, an "apply failed" error in the loop.
 
 Every tier answers `GET /election-status/:id` with its own view: its state, the manifest hash it
-stored, and the last federal record it applied. The public `/election` page fetches all six,
+stored, and the last federal record it applied. The public `/election` page fetches all 19,
 checks each tier's record against the pinned key, and shows whether they match federal.
 
 Neither Open nor the `/admin` page waits for the followers or for the trustees' checks (§8.2).
@@ -326,13 +380,30 @@ pick a random `w`, set `A = w·G`, `c = H(vs/pok, electionId, i, K_i, A)` and `z
 slot holds the identity point. The **proof is required**: without it the last trustee could pick
 `K_n = K' − ΣK_j` and control the whole key (a rogue-key attack). The joint key is `K = Σ K_i`.
 
-The demo has one trustee per office. In config order (the order the manifest lists them) they are
-federal, aurora, pine, cedar, borealis and harbor. All six are needed to decrypt (n-of-n), and in
-the demo Patrick holds every key file. k-of-n with Pedersen DKG [R16] is Could (§18).
+**Four trustees** (config `trustees`, in this order, which is the manifest's order):
+
+| Trustee id | Who |
+|---|---|
+| `federal` | the federal election office |
+| `team-a-observer` | an observer appointed by Team A |
+| `team-b-observer` | an observer appointed by Team B |
+| `auditor` | an independent auditor (in real life, for example, a court or a university) |
+
+All four are needed to decrypt (n-of-n). The set is deliberately **not** one per office: the
+government offices together hold only one share, so reading an individual ballot would need the
+government, both rival teams and the auditor to cooperate. That mirrors how US elections put
+observers from both parties in the counting room. Adding counties never adds trustees, so the
+count doesn't get more fragile as the map grows. (Before 2026-12-01 every office was a trustee; the
+six-tier test fixture still uses its six tier ids as trustees, which the code allows: trustee ids
+are their own list, not tier ids.)
+
+In test mode the local simulator (§20) generates and holds all four share files, as Patrick's
+stand-in for four separate people; the federal server never holds any. k-of-n with Pedersen DKG
+[R16] is Could (§18).
 
 **The trustee CLI** (`tools/trustee`, built in Phase 3) runs on the trustee's machine, never on a
 server.
-- `npm run trustee:keygen -- --election <id> --trustee <tierId>` (or `--all` for the demo) writes
+- `npm run trustee:keygen -- --election <id> --trustee <trusteeId>` (or `--all` for the demo) writes
   two files to `trustees/<electionId>/` (gitignored; `--out` picks another folder):
   - `<trustee>.share.json` holds the secret `s_i` (format `vs-trustee-share/v1`). It is created
     with mode 0600 in a 0700 folder, is never overwritten, and its contents are never printed;
@@ -368,7 +439,8 @@ pick a random `r`, set `α = r·G` and `β = m·G + r·K`.
 - **Contest proof** shows the contest's selections add up to `L`: with `Σα = R·G` and `Σβ − L·G = R·K`, where `R = Σr`.
   - Chaum–Pedersen: `A = w·G`, `B = w·K`, `c = H(vs/sum, countyId, alias, contest, L, Σα, Σβ, A, B)`, `z = w + c·R`.
   - Verify: `z·G = A + c·Σα` and `z·K = B + c·(Σβ − L·G)`.
-  - `packages/crypto` supports any `L`. The config and manifest fix `L = 1`, with Skip as an option.
+  - `packages/crypto` supports any `L`. The config and manifest fix `L = 1`. The demo ballot has
+    no Skip option, so every ballot chooses exactly one team.
 - Together, the proofs stop a ballot from casting "5 votes" for one candidate, or from voting twice in one contest.
 - Binding `countyId` and `alias` into both challenges stops a voter from copying someone else's
   ciphertexts and proofs into their own ballot. That copying is the Helios ballot-replay privacy
@@ -407,7 +479,9 @@ or baby-step giant-step. Combining refuses to run if:
 |---|---|---|---|
 | Tier signing key (Ed25519), one per tier instance | that tier | `keys/<tier>.key` (gitignored); root-only env file on the server | board entries, confirmations, registry records, manifests (federal) |
 | Tier public keys | everyone | `config/jurisdictions.json` → pinned in the SPA build | verifying all of the above |
-| Trustee share `s_i` | trustee (Patrick, in the demo) | `trustees/<electionId>/<trustee>.share.json` (gitignored), **never on a server** | key ceremony, `trustee:check`, partial decryption |
+| Trustee share `s_i` | trustee (the local simulator, in test mode) | `trustees/<electionId>/<trustee>.share.json` (gitignored), **never on a server** | key ceremony, `trustee:check`, partial decryption |
+| Voting passkey, one per voter per election | the voter's authenticator | public key in the county's roster under the alias; **never stored with the login passkeys** | signs ballots (§10.2) |
+| Simulator state: simulated voters' software passkeys, the simulator's registrar and admin passkeys, popularity settings | the local simulator | `sim-data/` (gitignored), never printed | test controls (§20) |
 | `K_states` (HMAC, 32 bytes) | state tiers only | `keys/states_fp.key` (gitignored), or `STATES_FP_KEY`, which wins | cross-state fingerprints (§5) |
 | DB passwords | each tier | `.env` (dev), root-only env file on the server | Postgres |
 
@@ -442,17 +516,43 @@ bytes to verify is refused (401).
 
 ## 10. Casting a vote
 
-### 10.1 Aliases and the roster
-When the election opens, the county gives each eligible voter a random 128-bit **alias** for that
-election. Only the county's database links an alias to a voter. The county publishes a signed
-**roster**: each alias with the public keys of its active passkeys. State and federal store it, so
-each can verify voter signatures **on its own**. Roster changes (a new passkey, a revocation) are
-signed roster entries too.
+### 10.1 Aliases, the voting passkey and the roster
+Revised 2026-12-01 so that, once polls close, nothing links a ballot to a voter.
+
+1. **Alias.** While the election is OPEN, the first time a `registered` voter (signed in with their
+   login passkey) opens their ballot (`GET /me/ballot`), the county gives them a random 128-bit
+   **alias** for that election. A voter gets at most one alias per election (a unique constraint).
+   Aliases are handed out on demand rather than all at Open, so voters who register during the
+   election can still vote.
+2. **Voting passkey.** The browser then creates a **separate passkey just for this election**
+   (`POST /me/voting-key/{options,verify}`): a fresh random user handle, a `user.name` such as
+   `Vote key · <election title>`, and the same RP ID and verification rules as §6. The county
+   stores its public key **only in the roster, under the alias**, never in the login `passkeys`
+   table, so the login records can't be matched against the roster later. If the voter loses it
+   while polls are open, they sign in and make a new one; the old one is revoked.
+3. **Roster.** Each change (a voting key added or revoked) is a signed `roster_entry` on the
+   county's board, pushed to its state and federal with a tier-signed `POST /roster`. The voting-key
+   call succeeds only once both have stored it (503 otherwise, with a retry loop as backup), so all
+   three tiers can verify the voter's ballot signature **on their own** as soon as the key exists.
+   Roster entries carry the alias and the key, never a name.
+4. **The link.** Only the county's database links an alias to a voter, in one table that is the
+   only deletable data in the system. Ballots, roster entries and board entries carry the alias
+   only, and request logs leave out aliases and voting keys.
+5. **Forgetting.** When a county applies CLOSED (§7), it deletes every alias→voter link for that
+   election in the same transaction, and records the number deleted on its board. From then on no
+   table at any tier ties a ballot to a person. Re-voting (§10.6) is why the link lives until
+   close rather than being deleted right after the confirmation.
+
+What the county still knows is **that** a voter took part (they have an alias), the same as a
+poll book today. It never knows **how**: the ballot is encrypted, and only totals are ever
+decrypted (§8.2, §12).
 
 The state checks that the number of aliases in a county's roster is no more than the number of
-active registered voters it holds for that county (Should; THREAT_MODEL S14).
+active registered voters it holds for that county (THREAT_MODEL S14; shown as a cheating flag,
+§11.4).
 
 ### 10.2 What the passkey signs
+The ballot is signed by the voter's **voting passkey** (§10.1), not their login passkey.
 `challenge = SHA-256("vs/cast/v1" ‖ electionId ‖ alias ‖ seq ‖ tc)`
 
 The browser calls `navigator.credentials.get` with this challenge. The resulting assertion **is the
@@ -469,7 +569,7 @@ judge a ballot. Steps, in order:
 
 1. The election is OPEN at this tier and inside the manifest window.
 2. `countyId` is in this tier's scope.
-3. `alias` is in the roster for `countyId`, and `credentialId` is one of its **active** passkeys.
+3. `alias` is in the roster for `countyId`, and `credentialId` is one of its **active** voting passkeys.
 4. Recompute `tc` from `ballot`, and the challenge from §10.2, then verify the WebAuthn assertion:
    origin, RP ID hash, UP+UV flags, and the signature against the stored public key.
 5. Check that the ballot style exactly matches the manifest's style for the county, and that every
@@ -492,20 +592,28 @@ judge a ballot. Steps, in order:
 ### 10.4 The confirmation screen
 The browser sends the cast request to its county, its state and federal **in parallel**. For each
 reply it checks the signature against that tier's **pinned** key, and that the reply's `tc` equals
-the `tc` it computed itself. The screen updates line by line:
+the `tc` it computed itself. The screen updates line by line, and each line names the voter's
+choice:
 
 ```
-County Vote  - Confirmed          ✓  (Pine County, board #1042)
-State Vote   - Confirmed          ✓  (State of Aurora, board #2210)
-Federal Vote - Retrying…          ⟳
+County Vote  (Dallas County)   - Team A - Confirmed   ✓  board #1042
+State Vote   (State of Texas)  - Team A - Confirmed   ✓  board #2210
+Federal Vote                   - Team A - Retrying…   ⟳
 ```
 
+- **The choice on each line** is the browser's own record of what it just encrypted. The tiers
+  can't read it. A ✓ means that tier returned a signed confirmation for **exactly this encrypted
+  ballot** (the same `tc`), so all three hold the voter's sealed Team A ballot. Whether the sealed
+  ballot really says Team A is what the Benaloh audit checks (§8.5). The choice lives only in the
+  page's memory: it is never written to browser storage or into the receipt, and leaving the page
+  forgets it.
 - **Confirmed:** the signature is valid and the `tc` matches.
 - **Retrying…:** no answer, or a 5xx. The browser retries with backoff while the tab is open.
 - **Mismatch:** the reply has a different `tc`, or the signature is bad. Shown in red, and reported
   to the other two tiers' alert endpoint.
 - "**Your vote has been confirmed across all 3 databases.**" appears **only** when all three lines are Confirmed.
-- The voter can download the receipt: `tc` plus the three signed confirmations.
+- The voter can download the receipt: `tc` plus the three signed confirmations. It doesn't say
+  how they voted, so it can't be used to prove that to a vote buyer.
 - Re-voting is allowed only after the previous ballot is confirmed at all three tiers.
 
 ### 10.5 Check my vote
@@ -527,7 +635,9 @@ result in any order, and ristretto encodings are canonical, so **two tiers holdi
 ballots have byte-identical totals**. They can be compared without unsealing anything.
 
 Public and live, per county per tier: the **ballot count** (aliases with at least one active
-ballot) and the number of cast submissions. Per-candidate totals stay sealed.
+ballot), the number of cast submissions, and the number of **registered voters** (the county's own
+count, and the state's registry count for that county). The map shows turnout from these (§15).
+Per-candidate totals stay sealed.
 
 ### 11.2 Reconciler
 Every tier runs the reconciler for every county in its scope. It compares itself with the other two
@@ -590,9 +700,10 @@ Known limits:
   Alert dedup keys still collapse identical bodies.
 - A tier learns which elections exist only from its own `election_state` and `ballots`. Every
   tier writes `election_state` as it applies federal's lifecycle records (§7), so the reconciler
-  sees a new election at all six tiers, and a new election raises no alert (tested in e2e).
+  sees a new election at every tier, and a new election raises no alert (tested in e2e).
 
-The public dashboard shows all three tiers' numbers side by side, with alerts.
+The public map page shows all three tiers' numbers side by side for each county, with alerts
+(§11.4, §15).
 
 ### 11.3 Catch-up (Should)
 Each tier's `ballots` row is the accepted cast request word for word, WebAuthn assertion included. If
@@ -600,6 +711,20 @@ the diff shows tier X is missing a ballot that tier Y holds, Y forwards the orig
 X's normal cast endpoint. X runs the full intake (§10.3), so forwarding confers **no extra trust**.
 A *different* ballot for the same `(alias, seq)` is never fixed automatically; it is an alert for
 people to look into.
+
+### 11.4 Cheating flags (Phase 5)
+The map marks a county **flagged for cheating** (red outline, with the reason and evidence) when
+either check fails. Both use only public data, so anyone can recompute them.
+
+1. **More votes than registered voters.** At any tier, the county's ballot count is higher than
+   its registered voters (the state's registry count is the reference), or the county's roster
+   has more aliases than that (S14). THREAT_MODEL S23.
+2. **County, state and federal don't match.** Any reconciler alert for that county (§11.2): a
+   missing, extra or conflicting ballot, or a totals or snapshot mismatch (S01–S03). When two tiers
+   agree and the third differs, the flag names the odd one out.
+
+The **Simulate cheating** test buttons (§20) trigger both, for example a county inserting ballots
+straight into its own database, or a state database changing a stored ballot.
 
 ## 12. Tally
 
@@ -613,6 +738,10 @@ people to look into.
    county, state and federal results side by side.
 5. The independent verifier (`tools/verifier`, Should) rebuilds everything from the public boards
    alone and checks it: every ballot signature and proof, the totals, and the decryption proofs.
+
+The **Count votes** test button (Phase 5, §20) runs steps 2–4 with the simulator acting as all four
+trustees. The map then colours each county by its winner, and the state and federal totals are
+the sums.
 
 ## 13. Storage
 
@@ -670,6 +799,14 @@ Phase 3 tables (all append-only, so the app role gets no `UPDATE`):
 `election_records` also has a CHECK that pins the linear lifecycle (record *n* moves into the
 *n*-th state) and ties the stored record's fields to its columns. A link trigger refuses a record
 whose predecessor is missing (SQLSTATE `VS003`).
+
+Voting tables (Phase 4b; the exact DDL is fixed when they are built):
+- every tier: the **roster** (alias, voting-key credential id and public key, status) and the
+  **ballots** and spoiled tracking codes, append-only except for a roster key's revocation fields;
+- county only: the **alias→voter link** `(election, alias, voter)`, unique per voter and election.
+  It is the one table where the app role gets `DELETE`, and a trigger refuses the delete unless
+  this tier's `election_state` for that election is CLOSED or later. No other table holds both a
+  voter id and an alias or voting key.
 
 **Append-only.** `BEFORE UPDATE OR DELETE` row triggers and a `BEFORE TRUNCATE` statement trigger
 on `ballots`, `board_entries` and the append-only tables above raise SQLSTATE `VS001`. The app role has no privilege to drop or
@@ -746,7 +883,8 @@ signature (T). The rest are public.
 | county | `POST /passkeys/register/{options,verify}` | enrollment code or V | enroll a passkey (built) |
 | county | `POST /login/{options,verify}` | – (rate-limited) | discoverable passkey login → session token (built) |
 | county | `GET /session`, `POST /logout`, `GET /passkeys` | V or R | session view, logout, own passkeys (built) |
-| county | `GET /me/ballot` | V | alias, next `seq`, ballot style, manifest |
+| county | `GET /me/ballot` | V | while OPEN: the voter's alias (issued on first call, §10.1), their active voting-key credential ids, next `seq`, ballot style, manifest |
+| county | `POST /me/voting-key/{options,verify}` | V | create (or replace) this election's voting passkey; stored under the alias and pushed to state and federal before it answers |
 | state | `POST /dmv/verify` | T (county) | DMV match; per-county `no_match` budget (built) |
 | state | `POST /registry` | T (county) | submit an approved registration (built) |
 | state | `GET /registry/events?after=&limit=` | T (county) | status changes for that county's applications, by cursor (built) |
@@ -768,27 +906,41 @@ signature (T). The rest are public.
 | all | `GET /health` | – | tier id and kind, database status, board seq; 503 if the database is down (built) |
 | all | `GET /board?after=&limit=`, `GET /board/head` | – | public board (built). Unknown query parameters are rejected with 400 |
 | all | `GET /reconcile/status`, `GET /alerts` | – | per-pair reconciler status and recorded alerts (built) |
-| all | `GET /counts`, `GET /results` | – | public data |
-| all | `POST /roster` | T (county) | roster entries |
+| all | `GET /counts`, `GET /results` | – | public data: per county, ballot count, submissions, registered voters (§11.1); results after the tally |
+| state, federal | `POST /roster` | T (county) | roster entries for that county |
+| all | `GET /roster?election=&county=` | – | the county's roster: aliases and voting keys, no names |
 | all | `POST /elections/:id/shares` | trustee proof | decryption shares |
 
 ## 15. Website (Vite + React SPA)
 
+Every page carries a fixed **"SIMULATION – not a real election"** banner. The counties are real
+places, so the site must never look like official election infrastructure.
+
 | Page | Who | Notes |
 |---|---|---|
-| `/` | anyone | home page with links (built) |
+| `/` | anyone | home page: the **county map** for the newest election, plus links (map from Phase 4a) |
 | `/register` | voter | apply with a generated sample identity, see status (built) |
 | `/enroll` | voter, registrar, election admin | enrollment code → passkey; "Federal election office" for an admin (built) |
 | `/login` | voter, registrar | passkey sign-in, session status, extra passkeys (built) |
-| `/election` | public | the election at all six tiers side by side: state, manifest hash, last record, Match / Catching up / Mismatch. The browser verifies federal's manifest and records against the pinned key and re-checks each tier's record itself (built) |
-| `/vote` | voter | ballot → tracking code → Cast or Audit → **3-line confirmation** |
+| `/election` | public | the election at every tier: state, manifest hash, last record, Match / Catching up / Mismatch. The browser verifies federal's manifest and records against the pinned key and re-checks each tier's record itself (built for six tiers; Phase 4a lays it out as the map plus a list grouped by state) |
+| `/vote` | voter | ballot → tracking code → Cast or Audit → **3-line confirmation naming the choice** (§10.4). Creates the voting passkey on first use (§10.1) |
 | `/check` | anyone with a receipt | 3-line status from `tc` |
 | `/audit` | voter | shows the audited ballot's selections (§8.5) |
 | `/registrar` | registrar | queue, approve, reject, enrollment codes, recovery (built) |
 | `/admin` | election admin | passkey sign-in at federal; create, start the key ceremony, upload trustee `.pub.json` files (checked in the browser first), finalize with the voting window, open, close behind a confirm dialog (built). Tally later |
-| `/dashboard` | public | live ballot counts per county **at all 3 tiers side by side**, sealed-total match ✓/✗, alerts |
-| `/results` | public | county / state / federal results side by side |
+| `/dashboard` | public | folded into the map: clicking a county shows its ballot counts **at all 3 tiers side by side**, registered voters, sealed-total match ✓/✗, alerts and cheating flags (§11.4) |
+| `/results` | public | folded into the map after the count: county winners as colours, county / state / federal results side by side |
+| `/secured` | public | **How it's secured** (Phase 5): one plain-language section per part of the system, each tagged with its course concept (confidentiality, integrity, availability, authentication, access control, privacy, separation of duties, auditing) and linked to the test button that demonstrates it |
+| test controls | Patrick, locally | a panel shown only when the local simulator answers (§20): Randomize election, Simulate registration, Approve pending registrations, Simulate voting, Close voting, Count votes, Simulate cheating |
 | `/outbox` | dev | simulated email: vote notices, enrollment letters (Should) |
+
+**The map** shows the three states' outlines, the 15 counties in colour and their neighbours in
+grey for context, drawn as inline SVG from US Census Bureau county shapes (public domain). The
+shapes are converted once by a script and committed as a generated file, so the site loads nothing
+from other origins and the CSP stays as it is. While polls are open a county's colour is its
+**turnout** (ballots ÷ registered voters), because per-team counts stay sealed until the count;
+after the count it is the winning team. Each county is keyboard-focusable and labelled, and a
+table lists the same numbers for screen readers.
 
 `web/public/_headers` sets the Cloudflare Pages response headers: a Content-Security-Policy with
 `frame-ancestors 'none'`, `script-src 'self'`, `object-src 'none'`, `base-uri 'none'` and
@@ -799,7 +951,8 @@ could reach.
 ## 16. Repo layout (npm workspaces)
 
 ```
-config/jurisdictions.json        states, counties, contests, ports, origins, tier public keys, demo election
+config/jurisdictions.json        states, counties (FIPS, population), ports, origins, tier public keys,
+                                 trustees, ballot template; the six-tier test fixture lives beside it
 packages/crypto/                 pure TS, no I/O, browser + Node; tsconfig forbids Buffer/TextEncoder/WebCrypto
   src/ledger/                    JCS, hashes, tagged Ed25519, board chain, tracking code, reconcile hashes
   src/ballot/                    ElGamal, proofs, ballot encrypt/verify/audit, tally and decryption
@@ -817,7 +970,8 @@ services/county/                 applications, registrar routes, sync with the s
 services/state/                  DMV seed and check, registry, fingerprints, sync with federal
 services/federal/                fingerprints and flags; elections/ (lifecycle admin routes)
 services/launcher/               starts every tier instance in config (dev); only it reads .env
-web/                             the SPA: register, enroll, login, registrar, admin, election pages
+web/                             the SPA: register, enroll, login, registrar, admin, election pages;
+                                 the county map (generated SVG shapes) and the test-controls panel
 db/                              plan.ts + bootstrap.ts: emit bootstrap SQL (roles, databases, grants)
 tools/keys/                      keys:generate (tier keys and K_states)
 tools/admin/                     admin:bootstrap (first registrar's or election admin's code)
@@ -826,7 +980,10 @@ tools/test-harness/              npm test: embedded throwaway Postgres + every w
 tools/trustee/                   trustee:keygen and trustee:check (built); decryption shares later
                                  (keys stay off-server)
 tools/verifier/                  independent verifier (packages/crypto only)
-tools/simulator/                 voters, turnout, attacks, scorecard
+tools/simulator/                 local test-controls service (127.0.0.1:8700): randomize, simulated
+                                 registration and voting, close, count, cheating, scorecard (§20)
+tools/map/                       one-off script: Census county shapes → web's generated SVG paths
+tools/demo/                      npm run demo: local embedded Postgres + all tiers + simulator (§17)
 tools/virtual-authenticator/     software WebAuthn authenticator (built)
 docs/                            this file, THREAT_MODEL.md, REFERENCES.md
 ```
@@ -836,6 +993,17 @@ runner and Prettier setup) is adapted from the author's earlier Node + Postgres 
 
 ## 17. Dev environment and database-host guardrails
 
+**The local demo (2026-12-01).** `npm run demo` runs everything on Patrick's PC: it starts a local
+embedded Postgres (the same one `npm test` uses, with its data kept in a gitignored folder between
+runs), applies the real bootstrap plan for the 19 databases, creates any missing tier keys, and
+starts all 19 tiers and the simulator. It never connects to the shared database host. Reasons:
+- 19 databases with the bootstrap's connection limits (4 app + 2 owner each) could take about 114
+  connections, too many to add next to the host's live services;
+- the dev machine's uplink is slow;
+- Patrick needs no host setup to record the walkthrough.
+
+The rest of this section applies to the shared host, which only a public deployment would use.
+
 The database host also runs **other live production services**, and its Postgres only listens on
 localhost. Host-specific details stay in a gitignored local file, never in this public repo.
 
@@ -844,7 +1012,7 @@ localhost. Host-specific details stay in a gitignored local file, never in this 
   - `.env.bootstrap`, holding the generated passwords.
 
   Patrick runs the SQL once on the host as the postgres superuser
-  (`psql -X -v ON_ERROR_STOP=1 -f …`). It creates the 6 demo databases, the 3 test databases
+  (`psql -X -v ON_ERROR_STOP=1 -f …`). It creates the demo databases (19 since 2026-12-01), the 3 test databases
   (`vote_test_county`, `vote_test_state`, `vote_test_federal`), the `vote_app` group role and two
   login roles per database:
   - `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`;
@@ -868,10 +1036,9 @@ localhost. Host-specific details stay in a gitignored local file, never in this 
 - **Services never read `.env`.** The launcher (`npm run dev`) reads it and gives each tier
   instance only its own two database URLs. `HOST` must be a loopback address.
 - **Dev connection:** an SSH tunnel, `ssh -N -L 15432:127.0.0.1:5432 <db-host>`. Pools use `max: 3`.
-- **Bandwidth:** one demo ballot (11 options with proofs, plus the assertion) is about 6–7 KB,
-  written once per tier, so about 20 KB per vote. The dev machine's uplink is slow, so demo and
-  test runs go over the tunnel, but large simulator runs execute **on the database host** with a
-  rate cap, at quiet hours.
+- **Bandwidth:** the redesigned ballot (one contest, 2 or 3 options with proofs, plus the
+  assertion) is about 2 KB, written once per tier. Simulator runs use the local demo database, not
+  the host.
 - **Backups:** the `vote_*` databases are left out of the host's nightly backups (dummy data).
 - **Public deployment** (tunnel hostnames, service units): every production change needs Patrick's
   explicit approval first.
@@ -886,17 +1053,38 @@ Solo project; Patrick manages the timeline. Build in this order, so the walkthro
 3. Registration: DMV seed, apply → approve → state registry → federal fingerprints; enrollment code; passkeys (voter and registrar). **Done (Phase 2)**, including passkey recovery from the Should list.
 4. Election lifecycle and manifest, trustee keygen CLI. **Done (Phase 3)**, with the trustee's
    manifest check, election admins at federal, and the `/admin` and `/election` pages.
-5. Voting: roster, shared intake, **three-way cast, the 3-line confirmation screen**, Check my vote, Benaloh audit.
-6. Sealed running totals, reconciler and alerts, dashboard.
-7. Tally: trustee decryption CLI, results at all three tiers, certification check.
-8. Simulator (≈200 voters) plus the attack scenarios marked Must in THREAT_MODEL, and the scorecard report.
+Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at the top):
+
+5. **Phase 4a — the Dallas map and test controls.**
+   - the 19-tier config and keys, with the six-tier fixture for tests (§3);
+   - `npm run demo` on a local embedded Postgres (§17);
+   - trustees as their own list of four (§8.2) and the ballot template with optional Team C (§7);
+   - the simulator service with Randomize election, Simulate registration and Approve pending
+     registrations, and the test-controls panel (§20);
+   - the county map (registered voters per county) and the `/election` page for 19 tiers (§15);
+   - the SIMULATION banner.
+6. **Phase 4b — voting.**
+   - aliases, the per-election voting passkey and the roster, and the link deleted at close (§10.1);
+   - the shared intake with sealed running totals (§10.3, §11.1);
+   - the three-way cast and the 3-line confirmation naming the choice (§10.4);
+   - Check my vote, the Benaloh audit and re-voting (§8.5, §10.5, §10.6);
+   - Simulate voting and Close voting, and turnout on the map.
+7. **Phase 5 — count, flags and the scorecard.**
+   - Count votes: decryption shares from the simulator acting as the four trustees, results at all
+     three tiers, the certification check (§12);
+   - results on the map;
+   - the two cheating flags (§11.4), with the roster-size check, and the Simulate cheating buttons;
+   - the attack scenarios marked Must in THREAT_MODEL, and the scorecard against mail-in with real
+     sources;
+   - the How it's secured page (§15).
+8. (Merged into 5–7: the simulator, the dashboard and the tally.)
 
 **Should**
-- Re-voting.
+- Re-voting. **Moved into Phase 4b.**
 - Catch-up forwarder.
 - Vote notices (outbox).
 - Passkey recovery. **Done (Phase 2).**
-- Roster-size check.
+- Roster-size check. **Moved into Phase 5** (cheating flag 1).
 - Independent verifier CLI.
 - The remaining attack scenarios.
 - Public deployment: website on Cloudflare Pages, tier servers behind the Cloudflare Tunnel (§3, §17).
@@ -908,6 +1096,7 @@ Solo project; Patrick manages the timeline. Build in this order, so the walkthro
 - Countersigned checkpoints.
 - Recovery anomaly alerts.
 - Coercion-resistance research notes (JCJ [R8]).
+- Future work, report only: the same three databases backing in-person poll books.
 
 ## 19. Testing
 
@@ -978,10 +1167,48 @@ trustee CLI's file-mode checks are skipped on Windows too.
   up; a stub federal serving forged, mismatched and equivocating manifests and records, which every
   follower refuses; no reconciler alert for the new election; close, with every tier ending
   CLOSED under the same manifest and every board chain valid.
-- **End to end (voting):**
-  - the simulator casts about 200 ballots across all counties;
-  - county, state and federal results equal each other **and** the simulator's ground truth;
-  - all attack scenarios produce their expected outcome; `npm run scorecard` exits non-zero on any regression.
+- **End to end (voting and the simulator):** tests run the simulator against the six-tier fixture
+  in-process; the 19-tier map is exercised by the manual demo.
+  - Randomize election, Simulate registration and Simulate voting work through the public APIs only;
+  - every county's ballot count and sealed totals match at all three tiers;
+  - after Close, no table at any tier links an alias or voting key to a voter (S24), and voting keys
+    never appear in the login `passkeys` table;
+  - (Phase 5) county, state and federal results equal each other **and** the simulator's ground
+    truth; all attack scenarios produce their expected outcome; `npm run scorecard` exits non-zero
+    on any regression.
 - **Manual:**
+  - `npm run demo`, then the full button sequence on the 19-tier map;
   - real passkeys on a phone and a laptop, including QR cross-device sign-in;
   - the 3-line screen with one tier stopped (Retrying… until it's restarted).
+
+## 20. Simulator and test controls
+
+Added 2026-12-01. The simulator is a **local service** (`tools/simulator`, `127.0.0.1:8700`) that
+stands in for many separate people: thousands of voters, each county's registrar, the federal
+election admin and the four trustees. It is what the test-controls panel on the website talks to.
+
+**It has no back door.** After first-run setup it only uses the same public HTTP APIs real users
+use, so every simulated registration and ballot passes the full checks, and the cheating checks are
+tested for real. First-run setup uses the same one-time bootstrap codes a real office would
+(`admin:bootstrap`, §6) to enroll the simulator's own software passkeys as the federal admin and as
+a registrar in each county. Its state (§9) lives in the gitignored `sim-data/` and is never printed.
+
+**It is local only.** It listens on loopback, refuses requests whose `Origin` isn't the dev web
+origin, and accepts only JSON. The website shows the panel only when `/sim/status` answers, so the
+public Pages site never shows it.
+
+| Button | What the simulator does |
+|---|---|
+| Randomize election | Picks the teams (Team C about one time in three) and a national popularity close to a real US race (Team A and Team B each about 44–52%, Team C 1–6% when it runs), then gives each county a random lean of up to 15 points between A and B. Runs create, key ceremony (generating all four trustee keys), finalize and open (§7). The popularity numbers stay in the simulator; no tier ever sees them |
+| Simulate registration | Registers fake voters in every county through `/applications`, approves them as that county's registrar, and enrolls their software passkeys. The number per county scales with population: `clamp(round(population / 20 000), 20, 130)` |
+| Approve pending registrations | Approves anything else waiting, such as Patrick's own application from `/register`, and shows the enrollment code for any voter it didn't create, so Patrick can enroll a real passkey on `/enroll` |
+| Simulate voting | Each simulated voter signs in, gets an alias, creates a voting passkey and casts one ballot to all three tiers, checking all three confirmations, exactly as the website does. Turnout per county is random (55–85%); each voter's choice is drawn from the county's popularity, so Team A usually wins but not always |
+| Close voting | Closes the election through the admin API (§7) |
+| Count votes (Phase 5) | Acts as the four trustees: downloads the agreed totals, posts decryption shares with proofs (§12) |
+| Simulate cheating (Phase 5) | Plays a dishonest insider by writing straight into one tier's database, the attack the checks exist for: for example, stuffing ballots at a county, or changing a stored ballot at a state (§11.4, THREAT_MODEL S01, S03, S23) |
+
+Patrick can also register and vote himself at any point while the election is open, alongside the
+simulated voters.
+
+In test mode one machine holds every trustee share and every simulated voter's keys. That is a
+demonstration of the mechanisms, not a real separation of power (THREAT_MODEL R-11).
