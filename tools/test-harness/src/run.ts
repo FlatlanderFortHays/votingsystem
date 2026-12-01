@@ -4,11 +4,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import EmbeddedPostgres from 'embedded-postgres';
-import pg from 'pg';
 import {
   buildBootstrapPlan,
   connectionUrl,
@@ -17,7 +14,15 @@ import {
   type DatabaseSpec,
 } from '@vs/db/plan';
 import { envSuffix } from '@vs/shared';
-import { loadJurisdictionsConfig, REPO_ROOT } from '@vs/shared/node';
+import { loadJurisdictionsConfig, REPO_ROOT, TEST_CONFIG_PATH } from '@vs/shared/node';
+import {
+  applyBootstrapPlan,
+  freePort,
+  LocalPostgresError,
+  LOOPBACK,
+  startLocalPostgres,
+  type LocalPostgres,
+} from './postgres.js';
 
 const SEARCH_ROOTS = ['packages', 'services', 'tools', 'db', 'web'];
 const TEST_FILE_RE = /(^|\/)test\/.*\.test\.ts$/;
@@ -28,7 +33,7 @@ const STRIPPED_ENV_RE = [
   /^(REMOTE_)?TEST_/,
   /^STATES_FP_KEY$/,
 ];
-const HOST = '127.0.0.1';
+const HOST = LOOPBACK;
 
 async function collectTestFiles(prefixes: readonly string[]): Promise<string[]> {
   const files: string[] = [];
@@ -51,29 +56,6 @@ async function collectTestFiles(prefixes: readonly string[]): Promise<string[]> 
   return files.sort();
 }
 
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, HOST, () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address !== null ? address.port : 0;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-async function runStatement(url: string, statements: readonly string[]): Promise<void> {
-  const client = new pg.Client({ connectionString: url });
-  await client.connect();
-  try {
-    // One statement per query: CREATE DATABASE cannot run inside a transaction block.
-    for (const sql of statements) await client.query(sql);
-  } finally {
-    await client.end();
-  }
-}
-
 function normalisePrefix(p: string): string {
   return p.split('\\').join('/').replace(/^\.\//, '');
 }
@@ -88,42 +70,15 @@ async function main(): Promise<number> {
     return 1;
   }
 
-  const cfg = loadJurisdictionsConfig();
+  // Every test loads the six-tier fixture (DESIGN 3), never the default config.
+  const cfg = loadJurisdictionsConfig(TEST_CONFIG_PATH);
   const tmp = await mkdtemp(join(tmpdir(), 'vs-pgtest-'));
   const port = await freePort();
   const superPassword = randomBytes(24).toString('base64url');
-  const logBuffer: string[] = [];
-  const buffer = (m: string): void => {
-    logBuffer.push(m);
-    if (logBuffer.length > 500) logBuffer.shift();
-  };
-  const cluster = new EmbeddedPostgres({
-    databaseDir: join(tmp, 'data'),
-    port,
-    user: 'postgres',
-    password: superPassword,
-    authMethod: 'scram-sha-256',
-    persistent: false,
-    initdbFlags: ['--encoding=UTF8', '--locale=C', '--no-sync'],
-    postgresFlags: [
-      '-c',
-      `listen_addresses=${HOST}`,
-      '-c',
-      'fsync=off',
-      '-c',
-      'synchronous_commit=off',
-      '-c',
-      'full_page_writes=off',
-      '-c',
-      'max_connections=100',
-    ],
-    onLog: (m) => buffer(m),
-    onError: (m) => buffer(String(m)),
-  });
 
   let child: ChildProcess | null = null;
   let signalled = false;
-  let started = false;
+  let cluster: LocalPostgres | null = null;
   const onSignal = (): void => {
     signalled = true;
     child?.kill();
@@ -133,29 +88,28 @@ async function main(): Promise<number> {
 
   try {
     try {
-      await cluster.initialise();
-      await cluster.start();
-      started = true;
+      cluster = await startLocalPostgres({
+        dataDir: join(tmp, 'data'),
+        port,
+        superuserPassword: superPassword,
+        persistent: false,
+        maxConnections: 100,
+      });
     } catch (error) {
       console.error('[test] could not start the embedded PostgreSQL:');
-      console.error(logBuffer.join('\n'));
-      console.error(error);
+      console.error((error instanceof LocalPostgresError ? error.log : []).join('\n'));
+      console.error(error instanceof LocalPostgresError ? (error.cause ?? error) : error);
       return 1;
     }
 
-    const superUrl = connectionUrl('postgres', superPassword, HOST, port, 'postgres');
+    const superUrl = cluster.superuserUrl('postgres');
     const specs = listDatabaseSpecs(cfg, 'all');
     const passwords = new Map<string, string>();
     for (const s of specs) {
       passwords.set(s.ownerRole, generatePassword());
       passwords.set(s.appRole, generatePassword());
     }
-    const plan = buildBootstrapPlan(cfg, 'all', passwords);
-    await runStatement(superUrl, plan.cluster);
-    for (const group of plan.perDatabase) {
-      const url = connectionUrl('postgres', superPassword, HOST, port, group.database);
-      await runStatement(url, group.statements);
-    }
+    await applyBootstrapPlan(cluster, buildBootstrapPlan(cfg, 'all', passwords));
 
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
@@ -174,6 +128,8 @@ async function main(): Promise<number> {
       ),
     });
     env.VS_TEST = '1';
+    // Second line of defence: code that loads the config without a path gets the fixture too.
+    env.VS_CONFIG_PATH = TEST_CONFIG_PATH;
     env.NODE_ENV = 'test';
     env.TEST_PG_SUPERUSER_URL = superUrl;
     for (const s of specs) {
@@ -210,7 +166,7 @@ async function main(): Promise<number> {
     });
     return signalled ? 130 : code;
   } finally {
-    if (started) {
+    if (cluster !== null) {
       try {
         await cluster.stop();
       } catch (error) {

@@ -6,6 +6,9 @@
 // manifest not finalized yet. A broken share file is never echoed; federal down is exit 1.
 // The tier cross-check: a dishonest federal that shows this CLI one manifest and the tiers another
 // it also signed (manifest_equivocation, exit 2); a tier that is down or not synced yet (exit 1).
+// Phase 4a: the contests must be the ballot template with some subset of the optional options
+// removed (vale included or omitted: both OK; an extra, relabelled, reordered or missing required
+// option: contests_mismatch), and the trustees are config.trustees, not the tiers.
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -32,6 +35,7 @@ import {
 import { bytesToB64u, ed25519Keygen } from '@vs/crypto/ledger';
 import {
   listTiers,
+  listTrustees,
   TrusteePublicKeySchema,
   TrusteeShareFileSchema,
   type ElectionDetail,
@@ -43,7 +47,7 @@ import {
   type TrusteePublicKeyWire,
   type TrusteeShareFile,
 } from '@vs/shared';
-import { DEFAULT_CONFIG_PATH, loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { runCheckManifest, runKeygen, type TrusteeCliOptions } from '../src/cli.js';
 
 const ELECTION = 'e2e-phase3';
@@ -66,7 +70,7 @@ interface RawEndpoint {
 async function writeTestConfig(
   path: string,
 ): Promise<{ cfg: JurisdictionsConfig; signers: Map<string, TaggedSigner> }> {
-  const raw = JSON.parse(await readFile(DEFAULT_CONFIG_PATH, 'utf8')) as {
+  const raw = JSON.parse(await readFile(TEST_CONFIG_PATH, 'utf8')) as {
     federal: RawEndpoint;
     states: (RawEndpoint & { counties: RawEndpoint[] })[];
   };
@@ -189,7 +193,8 @@ describe('trustee:check', () => {
     const r2 = buildElectionRecord({ electionId: ELECTION, prev: r1, at: AT, manifestHash: null });
     return {
       electionId: ELECTION,
-      title: cfg.demoElection.title,
+      title: cfg.ballotTemplate.title,
+      includeOptional: [],
       state: 'KEY_CEREMONY',
       createdAt: AT,
       updatedAt: AT,
@@ -240,7 +245,7 @@ describe('trustee:check', () => {
     cfg = written.cfg;
     federal = written.signers.get('federal') as TaggedSigner;
     aurora = written.signers.get('aurora') as TaggedSigner;
-    trusteeIds = listTiers(cfg).map((t) => t.id);
+    trusteeIds = listTrustees(cfg).map((t) => t.id);
     followerIds = listTiers(cfg)
       .filter((t) => t.kind !== 'federal')
       .map((t) => t.id);
@@ -780,5 +785,129 @@ describe('trustee:check', () => {
       () => undefined,
     );
     assert.equal(badConfig, 1);
+  });
+  // ---- the ballot template (Phase 4a): optional options may be included or not, nothing else ----
+
+  it('contests: the template with vale included or omitted both pass', async () => {
+    assert.ok(!manifest.contests[0]!.options.some((o) => o.optionId === 'vale'));
+    const withVale = signManifest(
+      buildManifest(cfg, {
+        electionId: ELECTION,
+        opensAt: OPENS,
+        closesAt: CLOSES,
+        trustees: keys,
+        includeOptional: [{ contestId: 'president', optionId: 'vale' }],
+      }),
+      federal,
+    );
+    assert.deepEqual(
+      withVale.manifest.contests[0]!.options.map((o) => o.optionId),
+      ['rivers', 'summit', 'meadow', 'skip', 'vale'],
+    );
+    for (const m of [signed, withVale]) {
+      const path = await writeJson('template-ok.json', m);
+      const r = await check(['--share', sharePath('pine'), '--manifest', path]);
+      assert.equal(r.code, 0, r.err.join('\n'));
+      assert.equal(r.out[1], `  manifest hash: ${manifestHash(m.manifest)}`);
+    }
+  });
+
+  it('contests_mismatch: an extra, relabelled, reordered or missing required option (re-signed by federal)', async () => {
+    const president = (m: ElectionManifest) => {
+      const c = m.contests.find((x) => x.contestId === 'president');
+      if (c === undefined) throw new Error('fixture');
+      return c;
+    };
+    const cases: [string, (m: ElectionManifest) => void][] = [
+      ['extra', (m) => void president(m).options.push({ optionId: 'mallory', label: 'Mallory' })],
+      ['relabelled', (m) => void (president(m).options[0]!.label = 'Someone Else')],
+      ['renamed id', (m) => void (president(m).options[0]!.optionId = 'riverz')],
+      ['reordered', (m) => void president(m).options.reverse()],
+      ['missing', (m) => void president(m).options.splice(1, 1)],
+      [
+        'vale out of order',
+        (m) => void president(m).options.unshift({ optionId: 'vale', label: 'Robin Vale' }),
+      ],
+      [
+        'vale relabelled',
+        (m) => void president(m).options.push({ optionId: 'vale', label: 'Robin Vail' }),
+      ],
+      ['contest retitled', (m) => void (president(m).title = 'Supreme Leader')],
+    ];
+    for (const [what, mutate] of cases) {
+      const path = await writeJson(`contests-${what.replace(/ /g, '-')}.json`, resigned(mutate));
+      const r = await check(['--share', sharePath('pine'), '--manifest', path]);
+      assert.equal(r.code, 2, `${what}: ${r.err.join('\n')}`);
+      expectFailed(r, 'contests_mismatch');
+    }
+  });
+
+  it('trustees are config.trustees: a four-trustee config checks its own manifest and refuses one listing the tiers', async () => {
+    const four = [
+      { id: 'federal', name: 'Federal election office' },
+      { id: 'team-a-observer', name: 'Team A observer' },
+      { id: 'team-b-observer', name: 'Team B observer' },
+      { id: 'auditor', name: 'Independent auditor' },
+    ];
+    const fourPath = join(tmp, 'four-trustees.json');
+    await writeFile(fourPath, JSON.stringify({ ...structuredClone(cfg), trustees: four }));
+    const fourCfg = loadJurisdictionsConfig(fourPath);
+    const dir = join(tmp, 'four-shares');
+    const errs: string[] = [];
+    const code = await runKeygen(
+      ['--election', ELECTION, '--all', '--out', dir, '--config', fourPath],
+      () => undefined,
+      (l) => errs.push(l),
+    );
+    assert.equal(code, 0, errs.join('\n'));
+    const fourKeys: TrusteePublicKeyWire[] = [];
+    for (const t of four) {
+      fourKeys.push(
+        TrusteePublicKeySchema.parse(
+          JSON.parse(await readFile(join(dir, `${t.id}.pub.json`), 'utf8')),
+        ),
+      );
+      secrets.push(
+        TrusteeShareFileSchema.parse(JSON.parse(await readFile(sharePath(t.id, dir), 'utf8')))
+          .secretScalar,
+      );
+    }
+    const fourSigned = signManifest(
+      buildManifest(fourCfg, {
+        electionId: ELECTION,
+        opensAt: OPENS,
+        closesAt: CLOSES,
+        trustees: fourKeys,
+      }),
+      federal,
+    );
+    assert.deepEqual(
+      fourSigned.manifest.trustees.map((t) => t.trusteeId),
+      four.map((t) => t.id),
+    );
+    const fourManifest = await writeJson('four-manifest.json', fourSigned);
+    const run = async (args: string[]): Promise<Run> => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const c = await runCheckManifest(
+        [...args, '--config', fourPath],
+        (l) => out.push(l),
+        (l) => err.push(l),
+      );
+      const r = { code: c, out, err };
+      runs.push(r);
+      return r;
+    };
+    const ok = await run(['--share', sharePath('auditor', dir), '--manifest', fourManifest]);
+    assert.equal(ok.code, 0, ok.err.join('\n'));
+    assert.equal(
+      ok.out[2],
+      '  your key (auditor) is trustee 4 of 4 and matches your secret share.',
+    );
+    // The six-tier-trustee manifest (validly signed by federal) is not what this config expects.
+    expectFailed(
+      await run(['--share', sharePath('federal', dir), '--manifest', manifestPath]),
+      'trustees_mismatch',
+    );
   });
 });

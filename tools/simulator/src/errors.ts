@@ -1,0 +1,55 @@
+// Job failure codes (Phase 4a spec 4.11). A job ends failed with exactly one SimError; its message
+// names tiers, files, fields and error codes only, never a body, a code, a token or PII.
+
+export type SimErrorCode =
+  | 'setup_failed'
+  | 'bootstrap_unavailable'
+  | 'sim_data_mismatch'
+  | 'sim_data_invalid'
+  | 'tier_unreachable'
+  | 'tier_error'
+  | 'trustee_keygen_failed'
+  | 'manifest_refused'
+  | 'interrupted'
+  | 'internal';
+
+export class SimJobError extends Error {
+  readonly code: SimErrorCode;
+
+  constructor(code: SimErrorCode, message: string) {
+    super(message);
+    this.code = code;
+    this.name = 'SimJobError';
+  }
+}
+
+/** The job was aborted (the simulator is closing). */
+export class InterruptedError extends SimJobError {
+  constructor() {
+    super('interrupted', 'the simulator stopped while the job was running');
+    this.name = 'InterruptedError';
+  }
+}
+
+export function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw new InterruptedError();
+}
+
+/** setTimeout as a promise that rejects with InterruptedError when `signal` aborts. */
+export function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new InterruptedError());
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new InterruptedError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}

@@ -15,7 +15,7 @@ import {
   parseServerEnv,
 } from '@vs/server-core';
 import { getTier } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { createFederalFingerprintExtension } from '../src/extension.js';
 
 const SRC = fileURLToPath(new URL('../src/', import.meta.url));
@@ -41,7 +41,7 @@ describe('federal has no states key', () => {
 
   it('the federal extension starts without any key in the env or keys dir', async () => {
     const empty = await mkdtemp(join(tmpdir(), 'vs-federal-nokey-'));
-    const cfg = loadJurisdictionsConfig();
+    const cfg = loadJurisdictionsConfig(TEST_CONFIG_PATH);
     const identity = identityFromSecretKey('federal', 'federal', ed25519Keygen().secretKey);
     const env = parseServerEnv({
       TIER_ID: 'federal',

@@ -1,18 +1,21 @@
-// @vs/crypto/election manifest (Phase 3 spec 4.6, 16.1): build from config + six trustee keys, sign
-// with the federal key, and the full verification every follower, the browser and the trustee CLI
-// run. Every reject reason is reached; S15 (rogue trustee key) is refused.
+// @vs/crypto/election manifest (Phase 3 spec 4.6, 16.1; Phase 4a 4.2): build from config (the
+// ballot template with optional options, config.trustees) + the trustee keys, sign with the federal
+// key, and the full verification every follower, the browser and the trustee CLI run. Every reject
+// reason is reached; S15 (rogue trustee key) is refused.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import {
   ConfigError,
   listTiers,
+  listTrustees,
+  matchTemplateContests,
   type ElectionManifest,
   type JurisdictionsConfig,
   type SignedManifest,
   type TrusteePublicKeyWire,
 } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import {
   decodePoint,
   encodePoint,
@@ -39,9 +42,9 @@ const ELECTION = 'e2e-phase3';
 const OPENS = '2026-12-01T00:00:00.000Z';
 const CLOSES = '2026-12-08T00:00:00.000Z';
 
-/** The repo config with a fresh Ed25519 key for every tier (secrets kept here, never on disk). */
+/** The fixture config with a fresh Ed25519 key for every tier (secrets kept here, never on disk). */
 function testConfig(): { cfg: JurisdictionsConfig; secrets: Map<string, Uint8Array> } {
-  const cfg = structuredClone(loadJurisdictionsConfig());
+  const cfg = structuredClone(loadJurisdictionsConfig(TEST_CONFIG_PATH));
   const secrets = new Map<string, Uint8Array>();
   const fresh = (endpoint: { id: string; publicKey: string | null }): void => {
     const kp = ed25519Keygen();
@@ -58,7 +61,7 @@ function testConfig(): { cfg: JurisdictionsConfig; secrets: Map<string, Uint8Arr
 
 const { cfg, secrets } = testConfig();
 const federal = signerFromSecretKey(secrets.get('federal')!);
-const trusteeIds = listTiers(cfg).map((t) => t.id);
+const trusteeIds = listTrustees(cfg).map((t) => t.id);
 const keys = trusteeIds.map((id) => generateTrusteeKey(ELECTION, id));
 const trustees: TrusteePublicKeyWire[] = keys.map((k) => k.json);
 const expected: ManifestExpectations = manifestExpectations(cfg, ELECTION);
@@ -96,13 +99,19 @@ describe('manifestExpectations', () => {
   it('derives everything from config', () => {
     assert.equal(expected.electionId, ELECTION);
     assert.equal(expected.federalPublicKey, cfg.federal.publicKey);
-    assert.equal(expected.title, cfg.demoElection.title);
+    assert.equal(expected.title, cfg.ballotTemplate.title);
     assert.deepEqual(expected.trusteeIds, trusteeIds);
+    // The fixture's trustees are its six tier ids (in listTiers order).
+    assert.deepEqual(
+      trusteeIds,
+      listTiers(cfg).map((t) => t.id),
+    );
     assert.deepEqual(
       expected.tierPublicKeys,
       listTiers(cfg).map((t) => ({ tierId: t.id, publicKey: t.publicKey })),
     );
-    assert.equal(expected.contests.length, cfg.demoElection.contests.length);
+    assert.deepEqual(expected.template, cfg.ballotTemplate.contests);
+    assert.notEqual(expected.template, cfg.ballotTemplate.contests); // a copy
     for (const s of expected.ballotStyles) {
       assert.equal(s.styleId, s.countyId);
       assert.equal(s.contestIds.length, 3); // federal, state, county
@@ -134,8 +143,99 @@ describe('buildManifest', () => {
       built.trustees.map((t) => t.trusteeId),
       trusteeIds,
     );
-    assert.equal(built.title, cfg.demoElection.title);
+    assert.equal(built.title, cfg.ballotTemplate.title);
     assert.equal(built.opensAt, OPENS);
+    // No optional option without includeOptional; no `optional` field anywhere.
+    assert.deepEqual(
+      built.contests[0]!.options.map((o) => o.optionId),
+      ['rivers', 'summit', 'meadow', 'skip'],
+    );
+    assert.equal(JSON.stringify(built).includes('optional'), false);
+  });
+
+  it('includeOptional keeps exactly the named optional options, and verifies', () => {
+    const withVale = buildManifest(cfg, {
+      electionId: ELECTION,
+      opensAt: OPENS,
+      closesAt: CLOSES,
+      trustees,
+      includeOptional: [{ contestId: 'president', optionId: 'vale' }],
+    });
+    assert.deepEqual(
+      withVale.contests[0]!.options.map((o) => o.optionId),
+      ['rivers', 'summit', 'meadow', 'skip', 'vale'],
+    );
+    const check = verifySignedManifest(signManifest(withVale, federal), expected);
+    assert.equal(check.ok, true, check.ok ? '' : `${check.reason}: ${check.detail}`);
+    assert.deepEqual(matchTemplateContests(expected.template, withVale.contests), {
+      ok: true,
+      includeOptional: [{ contestId: 'president', optionId: 'vale' }],
+    });
+    const empty = buildManifest(cfg, {
+      electionId: ELECTION,
+      opensAt: OPENS,
+      closesAt: CLOSES,
+      trustees,
+      includeOptional: [],
+    });
+    assert.equal(canonicalize(empty), canonicalize(built));
+  });
+
+  it('unknown_optional_option for a ref the template cannot include', () => {
+    const run = (ref: { contestId: string; optionId: string }[]) => () =>
+      buildManifest(cfg, {
+        electionId: ELECTION,
+        opensAt: OPENS,
+        closesAt: CLOSES,
+        trustees,
+        includeOptional: ref,
+      });
+    expectManifestError(
+      run([{ contestId: 'president', optionId: 'zed' }]),
+      'unknown_optional_option',
+    );
+    expectManifestError(run([{ contestId: 'mayor', optionId: 'vale' }]), 'unknown_optional_option');
+    expectManifestError(
+      run([{ contestId: 'president', optionId: 'rivers' }]),
+      'unknown_optional_option',
+    );
+    expectManifestError(
+      run([
+        { contestId: 'president', optionId: 'vale' },
+        { contestId: 'president', optionId: 'vale' },
+      ]),
+      'unknown_optional_option',
+    );
+  });
+
+  it('trustees come from config.trustees, not the tiers', () => {
+    const four = structuredClone(cfg);
+    four.trustees = [
+      { id: 'federal', name: 'Federal election office' },
+      { id: 'team-a-observer', name: 'Team A observer' },
+      { id: 'team-b-observer', name: 'Team B observer' },
+      { id: 'auditor', name: 'Independent auditor' },
+    ];
+    const fourKeys = four.trustees.map((t) => generateTrusteeKey(ELECTION, t.id).json);
+    const m = buildManifest(four, {
+      electionId: ELECTION,
+      opensAt: OPENS,
+      closesAt: CLOSES,
+      trustees: [...fourKeys].reverse(),
+    });
+    assert.deepEqual(
+      m.trustees.map((t) => t.trusteeId),
+      ['federal', 'team-a-observer', 'team-b-observer', 'auditor'],
+    );
+    const exp4 = manifestExpectations(four, ELECTION);
+    assert.equal(verifySignedManifest(signManifest(m, federal), exp4).ok, true);
+    // The tier trustees are refused under the four-trustee config, and vice versa.
+    expectManifestError(
+      () =>
+        buildManifest(four, { electionId: ELECTION, opensAt: OPENS, closesAt: CLOSES, trustees }),
+      'trustees_mismatch',
+    );
+    expectReject(signed, 'trustees_mismatch', exp4);
   });
 
   it('lists trustees in config order whatever the input order', () => {
@@ -254,6 +354,24 @@ describe('verifySignedManifest reject reasons', () => {
     expectReject(
       resigned((m) => {
         m.contests[0]!.options[0]!.label = 'Someone Else';
+      }),
+      'contests_mismatch',
+    );
+    expectReject(
+      resigned((m) => {
+        m.contests[0]!.options.push({ optionId: 'mallory', label: 'Mallory' });
+      }),
+      'contests_mismatch',
+    );
+    expectReject(
+      resigned((m) => {
+        m.contests[0]!.options = m.contests[0]!.options.filter((o) => o.optionId !== 'summit');
+      }),
+      'contests_mismatch',
+    );
+    expectReject(
+      resigned((m) => {
+        m.contests[0]!.options.reverse();
       }),
       'contests_mismatch',
     );

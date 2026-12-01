@@ -1,7 +1,28 @@
-import { PageTitle } from '../components.js';
+// Home (DESIGN 15): the county map for the newest election, coloured by registered voters (the
+// state's registry count, DESIGN 11.4), the test-controls panel next to `npm run demo`, then the
+// page links. On the public site (tier servers not deployed) the map shows "no data" and no tier
+// or simulator request is made.
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ElectionSummary, TierCounts } from '@vs/shared';
+import { useApp } from '../app-context.js';
+import { NotDeployedNotice, PageTitle, useTierDeployed } from '../components.js';
+import { MapView } from '../components/MapView.js';
+import { TestControls } from '../components/TestControls.js';
+import { STATE_LABELS } from '../lib/election.js';
+import {
+  noDataColouring,
+  registeredColouring,
+  registeredCounts,
+  type MapColouring,
+} from '../lib/map.js';
 import { Link } from '../router.js';
 
+const MAP_POLL_MS = 5000;
+
 export function HomePage() {
+  const { cfg } = useApp();
+  const deployed = useTierDeployed(cfg.federal.id);
+  const [refreshKey, setRefreshKey] = useState(0);
   return (
     <>
       <PageTitle>VotingSystem</PageTitle>
@@ -9,6 +30,17 @@ export function HomePage() {
         A simulated online voting system for a CSCI 625 Security and Privacy class project.{' '}
         <strong>It is not for real elections</strong>, and every identity in it is made up.
       </p>
+
+      {deployed ? (
+        <HomeMap refreshKey={refreshKey} />
+      ) : (
+        <section aria-labelledby="map-title">
+          <h2 id="map-title">{cfg.ballotTemplate.title}</h2>
+          <MapView colouring={noDataColouring('Registered voters')} caption="Registered voters" />
+          <NotDeployedNotice />
+        </section>
+      )}
+      {deployed && <TestControls onJobFinished={() => setRefreshKey((k) => k + 1)} />}
 
       <ul className="card-grid" aria-label="Pages">
         <li className="card">
@@ -40,7 +72,7 @@ export function HomePage() {
             <Link to="/election">Election status</Link>
           </h2>
           <p>
-            Public: all six tiers side by side, with federal's signed manifest verified in your
+            Public: every tier side by side, with federal's signed manifest verified in your
             browser.
           </p>
         </li>
@@ -66,6 +98,87 @@ export function HomePage() {
         </p>
       </section>
     </>
+  );
+}
+
+/** The map for the newest election, refreshed every 5 s and after each simulator job. */
+function HomeMap({ refreshKey }: { refreshKey: number }) {
+  const { cfg, api } = useApp();
+  const [election, setElection] = useState<ElectionSummary | null | undefined>(undefined);
+  const [colouring, setColouring] = useState<MapColouring>(() =>
+    noDataColouring('Registered voters'),
+  );
+  const [reachable, setReachable] = useState<number | null>(null);
+  const generation = useRef(0);
+
+  const refresh = useCallback(async () => {
+    const mine = ++generation.current;
+    const tierIds = cfg.states.flatMap((s) => [s.id, ...s.counties.map((c) => c.id)]);
+    const [list, ...counts] = await Promise.allSettled([
+      api.listElections(),
+      ...tierIds.map((id) => api.tierCounts(id)),
+    ]);
+    if (mine !== generation.current) return;
+    setElection(list?.status === 'fulfilled' ? (list.value.elections[0] ?? null) : undefined);
+    const answers = new Map<string, TierCounts>();
+    counts.forEach((r, i) => {
+      if (r.status === 'fulfilled') answers.set(tierIds[i] as string, r.value);
+    });
+    setReachable(answers.size);
+    setColouring(
+      answers.size === 0
+        ? noDataColouring('Registered voters')
+        : registeredColouring(registeredCounts(cfg, answers)),
+    );
+  }, [api, cfg]);
+
+  useEffect(() => {
+    void refresh();
+    const t = window.setInterval(() => void refresh(), MAP_POLL_MS);
+    return () => {
+      generation.current++;
+      window.clearInterval(t);
+    };
+  }, [refresh, refreshKey]);
+
+  const tierCount = cfg.states.reduce((n, s) => n + 1 + s.counties.length, 0);
+  return (
+    <section aria-labelledby="map-title">
+      <h2 id="map-title">
+        {cfg.ballotTemplate.title}
+        {election !== undefined && election !== null && (
+          <>
+            {' '}
+            <span className={`badge badge-state-${election.state}`}>
+              {STATE_LABELS[election.state]}
+            </span>
+          </>
+        )}
+      </h2>
+      <p className="hint">
+        {election === undefined ? (
+          'Asking the federal tier for the newest election…'
+        ) : election === null ? (
+          'No election has been created yet.'
+        ) : (
+          <>
+            Newest election:{' '}
+            <Link to={`/election?election=${encodeURIComponent(election.electionId)}`}>
+              <span className="mono">{election.electionId}</span>
+            </Link>
+            .
+          </>
+        )}{' '}
+        Each county is coloured by its registered voters as the state's registry counts them.
+        {reachable !== null && reachable < tierCount && (
+          <>
+            {' '}
+            {tierCount - reachable} of {tierCount} state and county servers did not answer.
+          </>
+        )}
+      </p>
+      <MapView colouring={colouring} caption="Registered voters per county" />
+    </section>
   );
 }
 

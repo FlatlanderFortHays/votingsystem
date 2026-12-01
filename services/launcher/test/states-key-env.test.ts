@@ -3,10 +3,10 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { envSuffix, listTiers } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { planInstances } from '../src/launcher.js';
 
-const cfg = loadJurisdictionsConfig();
+const cfg = loadJurisdictionsConfig(TEST_CONFIG_PATH);
 const OPTIONS = { configPath: '/tmp/vs/jurisdictions.json', keysDir: '/tmp/vs/keys' };
 const STATES_KEY = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8';
 

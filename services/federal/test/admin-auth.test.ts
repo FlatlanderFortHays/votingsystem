@@ -34,7 +34,7 @@ import {
   type LoginVerifyResponse,
   type TierKind,
 } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { testDb, underHarness, type TestDbKind } from '@vs/test-harness/env';
 import { VirtualAuthenticator } from '@vs/virtual-authenticator';
 import { FEDERAL_MIGRATION_DIRS } from '../src/migrations.js';
@@ -141,7 +141,7 @@ describe(
   'federal election admins',
   { skip: underHarness() ? false : 'run through npm test' },
   () => {
-    const cfg: JurisdictionsConfig = loadJurisdictionsConfig();
+    const cfg: JurisdictionsConfig = loadJurisdictionsConfig(TEST_CONFIG_PATH);
     let clockMs = T0;
     const now = (): Date => new Date(clockMs);
     const apps: FastifyInstance[] = [];

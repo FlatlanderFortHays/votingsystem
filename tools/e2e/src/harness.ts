@@ -1,7 +1,9 @@
 // Cross-tier end-to-end harness (Phase 2 spec 13.3, Phase 3 spec 15.2): the six demo tiers (federal, aurora, borealis,
 // pine, cedar, harbor) run in this process through runTierService with their real service options,
 // on the `npm test` cluster's demo databases. One controllable clock drives every tier; background
-// work runs only when a test calls runOnce. Only ever used against the throwaway test cluster.
+// work runs only when a test calls runOnce (or, with startCluster({ backgroundSync: true }), on each
+// tier's own sync timers, as the simulator e2e needs). Uses the six-tier test fixture
+// (config/jurisdictions.test.json). Only ever used against the throwaway test cluster.
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -30,10 +32,10 @@ import {
   type TierKind,
 } from '@vs/shared';
 import {
-  DEFAULT_CONFIG_PATH,
   loadJurisdictionsConfig,
   readStatesFpKeyFile,
   statesFpKeyPath,
+  TEST_CONFIG_PATH,
   tierKeyPath,
 } from '@vs/shared/node';
 import { stateServiceOptions } from '@vs/state/service-options';
@@ -106,7 +108,16 @@ export interface E2eCluster {
     path: string,
     options?: { body?: unknown; audience?: string; tamper?: (text: string) => string },
   ): Promise<HttpResult<T> & { replay(): Promise<HttpResult<T>> }>;
+  /** http://127.0.0.1:<port> of a tier (whether running or not). */
+  baseUrl(tierId: string): string;
   close(): Promise<void>;
+}
+
+export interface StartClusterOptions {
+  /** true: every tier runs its registration and election sync loops on its own every
+   *  syncIntervalMs (the simulator e2e); false (default): only runOnce() drives them. */
+  backgroundSync?: boolean;
+  syncIntervalMs?: number; // default 200; only used with backgroundSync
 }
 
 const START_ORDER = ['federal', 'aurora', 'borealis', 'pine', 'cedar', 'harbor'] as const;
@@ -162,14 +173,16 @@ async function readBody(res: Response): Promise<unknown> {
   }
 }
 
-export async function startCluster(): Promise<E2eCluster> {
+export async function startCluster(options: StartClusterOptions = {}): Promise<E2eCluster> {
+  const backgroundSync = options.backgroundSync ?? false;
+  const syncIntervalMs = String(options.syncIntervalMs ?? 200);
   const tmp = await mkdtemp(join(tmpdir(), 'vs-e2e-'));
   const clock = new E2eClock();
   const tiers = new Map<string, E2eTier>();
   try {
     // Temp config: the repo config with free ports and null public keys; generateMissingKeys then
     // writes fresh tier keys (and keys/states_fp.key) and the matching public keys.
-    const raw = JSON.parse(await readFile(DEFAULT_CONFIG_PATH, 'utf8')) as {
+    const raw = JSON.parse(await readFile(TEST_CONFIG_PATH, 'utf8')) as {
       federal: { devPort: number; publicKey: string | null };
       states: {
         devPort: number;
@@ -207,8 +220,14 @@ export async function startCluster(): Promise<E2eCluster> {
         VS_CONFIG_PATH: configPath,
         VS_KEYS_DIR: info.kind === 'federal' ? federalKeysDir : keysDir,
         RECONCILE_ENABLED: 'false',
-        REGISTRATION_SYNC_ENABLED: 'false',
-        ELECTION_SYNC_ENABLED: 'false',
+        REGISTRATION_SYNC_ENABLED: backgroundSync ? 'true' : 'false',
+        ELECTION_SYNC_ENABLED: backgroundSync ? 'true' : 'false',
+        ...(backgroundSync
+          ? {
+              REGISTRATION_SYNC_INTERVAL_MS: syncIntervalMs,
+              ELECTION_SYNC_INTERVAL_MS: syncIntervalMs,
+            }
+          : {}),
         RATE_LIMIT_MULTIPLIER: '100',
         LOG_LEVEL: 'silent',
         VS_WEB_MODE: 'dev',
@@ -332,6 +351,9 @@ export async function startCluster(): Promise<E2eCluster> {
         }
       },
       request,
+      baseUrl(tierId) {
+        return `http://127.0.0.1:${getTierOrThrow(tierId).port}`;
+      },
       async signedRequest<T>(
         signer: TierIdentity | null,
         tierId: string,

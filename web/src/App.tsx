@@ -33,6 +33,12 @@ export function App() {
   const page = ROUTES[path];
   return (
     <>
+      {/* DESIGN 15: on every page, fixed above the header; the body is padded so it hides nothing. */}
+      <div className="sim-banner">
+        <p>
+          <strong>SIMULATION</strong> – not a real election
+        </p>
+      </div>
       <a className="skip-link" href="#main">
         Skip to content
       </a>

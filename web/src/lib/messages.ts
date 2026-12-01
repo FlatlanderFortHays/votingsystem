@@ -49,6 +49,14 @@ const API_MESSAGES: Record<string, string> = {
   bad_window: 'The closing time must be in the future.',
   config_incomplete:
     "The federal tier's config is missing a tier public key, so the manifest cannot be built.",
+  unknown_optional_option:
+    'The federal tier does not know one of the chosen optional ballot options. Reload the page.',
+  // the local simulator (test controls)
+  job_running: 'The simulator is already running a job. Wait for it to finish.',
+  forbidden_origin:
+    'The simulator only accepts requests from the local website. Open the site at ' +
+    'http://localhost:5173.',
+  forbidden_host: 'The simulator refused this request. Open the site at http://localhost:5173.',
 };
 
 /** Codes whose server message carries the useful detail (it is shown, escaped, as text). */

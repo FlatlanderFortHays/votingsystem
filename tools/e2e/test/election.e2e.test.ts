@@ -6,7 +6,9 @@
 // THREAT_MODEL S15 (rogue, duplicate, unknown and identity trustee keys), a dishonest federal
 // (forged, tampered, regressed, replayed and equivocated records and manifests, a key substituted
 // in a trustee's name) and sessions from the wrong role or tier. Tests run in order and build on
-// each other's state.
+// each other's state. Phase 4a: trustees are config.trustees (the fixture's are its six tier ids),
+// the create request names its election id, and a second election includes the fixture's optional
+// option (vale): every state and county verifies and stores a manifest containing it.
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
@@ -57,8 +59,9 @@ import {
   ElectionListSchema,
   getTier,
   IDENTITY_FIELDS,
-  listTiers,
+  listTrustees,
   LoginOptionsResponseSchema,
+  matchTemplateContests,
   LoginVerifyResponseSchema,
   PasskeyRegisterOptionsResponseSchema,
   PasskeyRegisterVerifyResponseSchema,
@@ -94,6 +97,9 @@ type RequestOptions = Parameters<VirtualAuthenticator['getAssertion']>[0];
 const ELECTION = 'e2e-phase3';
 // A second election, used only for manifests that do not match config (spec 15.3 step 9 extras).
 const MISMATCH = 'e2e-mismatch';
+// An election whose ballot includes the fixture's optional option (DESIGN 7 step 1).
+const WITH_VALE = 'e2e-vale';
+const VALE_REF = { contestId: 'president', optionId: 'vale' };
 const ALL_TIERS = ['federal', 'aurora', 'borealis', 'pine', 'cedar', 'harbor'] as const;
 const FOLLOWERS = ['aurora', 'borealis', 'pine', 'cedar', 'harbor'] as const;
 const DAY = 86_400_000;
@@ -402,7 +408,7 @@ describe(
     before(
       async () => {
         c = await startCluster();
-        trusteeIds = listTiers(c.cfg).map((t) => t.id);
+        trusteeIds = listTrustees(c.cfg).map((t) => t.id);
         trusteeDir = await mkdtemp(join(tmpdir(), 'vs-e2e-trustees-'));
         substituteDir = await mkdtemp(join(tmpdir(), 'vs-e2e-substitute-'));
       },
@@ -531,10 +537,21 @@ describe(
     });
 
     test('3. create the election and start the key ceremony', async () => {
+      // The id is required (no default election id since 4a); a bad optional ref is refused.
+      expectError(await admin('/elections', {}), 400, 'bad_request');
+      expectError(
+        await admin('/elections', {
+          electionId: ELECTION,
+          includeOptional: [{ contestId: 'president', optionId: 'rivers' }],
+        }),
+        400,
+        'unknown_optional_option',
+      );
       const created = await adminOk('/elections', { electionId: ELECTION }, 201);
       assert.equal(created.electionId, ELECTION);
       assert.equal(created.state, 'DRAFT');
-      assert.equal(created.title, c.cfg.demoElection.title);
+      assert.equal(created.title, c.cfg.ballotTemplate.title);
+      assert.deepEqual(created.includeOptional, []);
       assert.equal(created.manifest, null);
       assert.equal(created.records.length, 1);
       assert.deepEqual(
@@ -1287,6 +1304,104 @@ describe(
       assert.ok(actions.every((a) => a.principal_id === adminPrincipalId));
       // The pine registrar session still works at pine (nothing above touched county auth).
       expectOk(await c.request('pine', 'GET', '/session', { token: pineRegistrarToken }));
+      // The first election's ballot has no optional option.
+      const president = closed.manifest?.manifest.contests.find((x) => x.contestId === 'president');
+      assert.deepEqual(
+        president?.options.map((o) => o.optionId),
+        ['rivers', 'summit', 'meadow', 'skip'],
+      );
+    });
+
+    test('12. an election that includes an optional option: every state and county stores its manifest', async () => {
+      const created = await adminOk(
+        '/elections',
+        { electionId: WITH_VALE, includeOptional: [VALE_REF] },
+        201,
+      );
+      assert.deepEqual(created.includeOptional, [VALE_REF]);
+      await adminOk(`/elections/${WITH_VALE}/start-ceremony`);
+      const dir = await mkdtemp(join(tmpdir(), 'vs-e2e-vale-trustees-'));
+      try {
+        const keygen = await captureCli(runKeygen, [
+          '--election',
+          WITH_VALE,
+          '--all',
+          '--out',
+          dir,
+          '--config',
+          c.configPath,
+        ]);
+        assert.equal(keygen.code, 0, keygen.err.join('\n'));
+        for (const id of trusteeIds) {
+          await adminOk(`/elections/${WITH_VALE}/trustees`, await readPub(id, dir), 201);
+        }
+        const finalized = await adminOk(
+          `/elections/${WITH_VALE}/finalize`,
+          {
+            opensAt: c.clock.now().toISOString(),
+            closesAt: new Date(c.clock.now().getTime() + DAY).toISOString(),
+          },
+          201,
+        );
+        assert.ok(finalized.manifest && finalized.manifestHash);
+        assert.deepEqual(finalized.includeOptional, [VALE_REF]);
+        const check = verifySignedManifest(
+          finalized.manifest,
+          manifestExpectations(c.cfg, WITH_VALE),
+        );
+        assert.ok(check.ok, JSON.stringify(check));
+        assert.deepEqual(
+          matchTemplateContests(c.cfg.ballotTemplate.contests, check.manifest.contests),
+          {
+            ok: true,
+            includeOptional: [VALE_REF],
+          },
+        );
+        assert.deepEqual(
+          check.manifest.trustees.map((t) => t.trusteeId),
+          trusteeIds,
+        );
+
+        await runFollowers();
+        for (const id of FOLLOWERS) {
+          const status = await tierStatus(id, WITH_VALE);
+          assert.equal(status.state, 'KEY_CEREMONY', id);
+          assert.equal(status.manifestHash, finalized.manifestHash, id);
+          const stored = (await boardEntries(id)).filter(
+            (e) => e.entryType === 'manifest' && entryElectionId(e) === WITH_VALE,
+          );
+          assert.equal(stored.length, 1, id);
+          assert.deepEqual(stored[0]?.body, finalized.manifest, id);
+          const president = (stored[0]?.body as SignedManifest).manifest.contests.find(
+            (x) => x.contestId === 'president',
+          );
+          assert.ok(
+            president?.options.some((o) => o.optionId === 'vale' && o.label === 'Robin Vale'),
+            `${id} stores a manifest containing vale`,
+          );
+        }
+
+        // Every tier holds it: a trustee's check passes, cross-checked at all five followers.
+        const run = await captureCli(runCheckManifest, [
+          '--share',
+          sharePath('harbor', dir),
+          '--federal',
+          `http://127.0.0.1:${c.tier('federal').port}`,
+          '--config',
+          c.configPath,
+        ]);
+        assert.equal(run.code, 0, run.err.join('\n'));
+
+        const opened = await adminOk(`/elections/${WITH_VALE}/open`);
+        await runFollowers();
+        for (const id of ALL_TIERS) {
+          const status = await tierStatus(id, WITH_VALE);
+          assert.equal(status.state, 'OPEN', id);
+          assert.equal(status.manifestHash, opened.manifestHash, id);
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   },
 );

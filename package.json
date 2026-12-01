@@ -20,11 +20,13 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "dev": "node --import tsx services/launcher/src/main.ts",
+    "demo": "node --import tsx tools/demo/src/main.ts",
     "keys:generate": "node --import tsx tools/keys/src/generate.ts",
     "admin:bootstrap": "node --import tsx tools/admin/src/bootstrap.ts",
     "trustee:keygen": "node --import tsx tools/trustee/src/keygen-main.ts",
     "trustee:check": "node --import tsx tools/trustee/src/check-main.ts",
     "db:bootstrap-sql": "node --import tsx db/bootstrap.ts",
+    "map:generate": "node --import tsx tools/map/src/generate.ts",
     "build": "npm run build --workspace web"
   },
   "devDependencies": {

@@ -503,9 +503,10 @@ describe('ElectionManifestSchema refinements', () => {
       bad((m) => (m.contests[0]!.options[0]!.optionId = 'skip')),
       false,
     );
+    // Skip is an ordinary option since Phase 4a: a contest without one is fine.
     assert.equal(
       bad((m) => (m.contests[0]!.options[1]!.optionId = 'none')),
-      false,
+      true,
     );
     assert.equal(
       bad((m) => m.ballotStyles.push({ styleId: 'pine', countyId: 'cedar', contestIds: ['x'] })),

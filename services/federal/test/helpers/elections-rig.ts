@@ -31,7 +31,7 @@ import {
   type JurisdictionsConfig,
   type PrincipalRole,
 } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { superuserUrlFor, testDb } from '@vs/test-harness/env';
 import { createFederalElectionExtension, type ElectionAdminAuth } from '../../src/extension.js';
 import { FEDERAL_MIGRATION_DIRS } from '../../src/migrations.js';
@@ -40,7 +40,7 @@ export const T0 = Date.parse('2026-12-01T12:00:00.000Z');
 
 /** A random signing identity for every tier, and the repo config with those public keys. */
 export function testIdentities(
-  base: JurisdictionsConfig = loadJurisdictionsConfig(),
+  base: JurisdictionsConfig = loadJurisdictionsConfig(TEST_CONFIG_PATH),
   withoutKey: readonly string[] = [],
 ): { cfg: JurisdictionsConfig; identities: Map<string, TierIdentity> } {
   const identities = new Map<string, TierIdentity>();
@@ -114,11 +114,22 @@ export interface ElectionsRig {
   close(): Promise<void>;
 }
 
-/** Resets the federal test database, migrates it (common + federal) and starts the app. */
+/**
+ * Resets the federal test database, migrates it (common + federal) and starts the app. `configure`
+ * changes a copy of the fixture config first (e.g. other trustees or optional options); the result
+ * is parsed again, so it must still be a valid config.
+ */
 export async function startElectionsRig(
-  options: { withoutKey?: readonly string[] } = {},
+  options: {
+    withoutKey?: readonly string[];
+    configure?: (cfg: JurisdictionsConfig) => JurisdictionsConfig;
+  } = {},
 ): Promise<ElectionsRig> {
-  const { cfg, identities } = testIdentities(loadJurisdictionsConfig(), options.withoutKey);
+  const fixture = loadJurisdictionsConfig(TEST_CONFIG_PATH);
+  const { cfg, identities } = testIdentities(
+    options.configure ? options.configure(structuredClone(fixture)) : fixture,
+    options.withoutKey,
+  );
   const federal = identities.get('federal')!;
 
   const owner = new pg.Client({ connectionString: testDb('federal').owner });

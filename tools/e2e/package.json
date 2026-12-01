@@ -6,6 +6,9 @@
   "engines": {
     "node": ">=22.12.0"
   },
+  "exports": {
+    "./harness": "./src/harness.ts"
+  },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json"
   },

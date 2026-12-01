@@ -3,9 +3,10 @@ import {
   B64u32Schema,
   ContestIdSchema,
   DATABASE_RE,
-  ElectionIdSchema,
+  FipsSchema,
   OptionIdSchema,
   TierIdSchema,
+  TrusteeIdSchema,
 } from './primitives.js';
 
 export class ConfigError extends Error {
@@ -24,22 +25,47 @@ export const TierEndpointSchema = z.strictObject({
   publicKey: B64u32Schema.nullable(),
 });
 
+// A county tier (DESIGN 3). fips and population are optional: the six-tier test fixture has neither.
+export const CountyConfigSchema = z.strictObject({
+  ...TierEndpointSchema.shape,
+  fips: FipsSchema.optional(), // the map (DESIGN 15); every default-config county has one
+  population: z.int().min(1).max(50_000_000).optional(), // simulated-voter scaling only (DESIGN 20)
+});
+
 export const StateConfigSchema = z.strictObject({
   ...TierEndpointSchema.shape,
-  counties: z.array(TierEndpointSchema).min(1).max(64),
+  counties: z.array(CountyConfigSchema).min(1).max(64),
 });
 
-export const DemoOptionSchema = z.strictObject({
+export const MAX_TRUSTEES = 16;
+export const MAX_CONTESTS_PER_STYLE = 16;
+
+// The election's trustees (DESIGN 8.2): their own list, independent of the tiers. The id becomes a
+// file name (trustees/<electionId>/<trusteeId>.share.json). Manifest trustee order = this order.
+export const TrusteeConfigSchema = z.strictObject({
+  id: TrusteeIdSchema,
+  name: z.string().min(1).max(80),
+});
+
+// The ballot template (DESIGN 7 step 1): every election's contests come from it. An option marked
+// optional is on the ballot only when the create request includes it (e.g. Team C).
+export const BallotTemplateOptionSchema = z.strictObject({
   optionId: OptionIdSchema,
   label: z.string().min(1).max(120),
+  optional: z.boolean().optional(), // true: on the ballot only when the create request includes it
 });
 
-export const DemoContestSchema = z.strictObject({
+export const BallotTemplateContestSchema = z.strictObject({
   contestId: ContestIdSchema,
   jurisdiction: TierIdSchema,
   title: z.string().min(1).max(120),
   selections: z.literal(1),
-  options: z.array(DemoOptionSchema).min(2).max(32),
+  options: z.array(BallotTemplateOptionSchema).min(2).max(32),
+});
+
+export const BallotTemplateSchema = z.strictObject({
+  title: z.string().min(1).max(120),
+  contests: z.array(BallotTemplateContestSchema).min(1).max(256),
 });
 
 // Postgres truncates identifiers longer than 63 bytes; `<database>_owner` is the longest role name.
@@ -47,7 +73,7 @@ const MAX_IDENTIFIER = 63;
 
 export const JurisdictionsConfigSchema = z
   .strictObject({
-    version: z.literal(1),
+    version: z.literal(2),
     web: z.strictObject({
       dev: z.strictObject({ origin: z.url(), rpId: z.string().min(1) }),
       production: z.strictObject({
@@ -62,11 +88,8 @@ export const JurisdictionsConfigSchema = z
       state: z.string().regex(DATABASE_RE),
       federal: z.string().regex(DATABASE_RE),
     }),
-    demoElection: z.strictObject({
-      electionId: ElectionIdSchema,
-      title: z.string().min(1).max(120),
-      contests: z.array(DemoContestSchema).min(1).max(256),
-    }),
+    trustees: z.array(TrusteeConfigSchema).min(1).max(MAX_TRUSTEES),
+    ballotTemplate: BallotTemplateSchema,
   })
   .superRefine((cfg, ctx) => {
     const issue = (path: PropertyKey[], message: string): void => {
@@ -123,10 +146,18 @@ export const JurisdictionsConfigSchema = z
       }
     }
 
-    // 6. Demo contests: known jurisdiction, unique ids, exactly one 'skip' option.
+    // 6. Trustee ids unique.
+    const trusteeIds = new Set<string>();
+    cfg.trustees.forEach((t, i) => {
+      if (trusteeIds.has(t.id)) issue(['trustees', i, 'id'], `duplicate trustee id "${t.id}"`);
+      trusteeIds.add(t.id);
+    });
+
+    // 7. Ballot template: known jurisdiction, unique contest ids, unique option ids within a
+    //    contest, at least two options that are always on the ballot.
     const contestIds = new Set<string>();
-    cfg.demoElection.contests.forEach((contest, i) => {
-      const path = ['demoElection', 'contests', i];
+    cfg.ballotTemplate.contests.forEach((contest, i) => {
+      const path = ['ballotTemplate', 'contests', i];
       if (!ids.has(contest.jurisdiction)) {
         issue([...path, 'jurisdiction'], `unknown jurisdiction "${contest.jurisdiction}"`);
       }
@@ -141,31 +172,49 @@ export const JurisdictionsConfigSchema = z
         }
         optionIds.add(option.optionId);
       });
-      const skips = contest.options.filter((o) => o.optionId === 'skip').length;
-      if (skips !== 1) issue([...path, 'options'], 'contest must have exactly one "skip" option');
+      if (contest.options.filter((o) => o.optional !== true).length < 2) {
+        issue(
+          [...path, 'options'],
+          `contest "${contest.contestId}" needs at least two options that are not optional`,
+        );
+      }
     });
 
-    // 7. Each county's ballot style has one contest per level (federal, its state, itself).
-    const contestsFor = (tierId: string): number =>
-      cfg.demoElection.contests.filter((c) => c.jurisdiction === tierId).length;
+    // 8. Each county's ballot (contests of federal, its state and itself) has 1 to
+    //    MAX_CONTESTS_PER_STYLE contests.
     cfg.states.forEach((state, si) => {
       state.counties.forEach((county, ci) => {
-        const path = ['states', si, 'counties', ci];
-        for (const [level, tierId] of [
-          ['federal', cfg.federal.id],
-          ['state', state.id],
-          ['county', county.id],
-        ] as const) {
-          const n = contestsFor(tierId);
-          if (n !== 1) {
-            issue(path, `county "${county.id}" needs exactly one ${level} contest, found ${n}`);
-          }
+        const levels = new Set([cfg.federal.id, state.id, county.id]);
+        const n = cfg.ballotTemplate.contests.filter((c) => levels.has(c.jurisdiction)).length;
+        if (n < 1 || n > MAX_CONTESTS_PER_STYLE) {
+          issue(
+            ['states', si, 'counties', ci],
+            `county "${county.id}" has ${n} contests on its ballot (1 to ${MAX_CONTESTS_PER_STYLE} allowed)`,
+          );
         }
+      });
+    });
+
+    // 9. County FIPS codes unique where present.
+    const fipsCodes = new Set<string>();
+    cfg.states.forEach((state, si) => {
+      state.counties.forEach((county, ci) => {
+        if (county.fips === undefined) return;
+        if (fipsCodes.has(county.fips)) {
+          issue(['states', si, 'counties', ci, 'fips'], `duplicate fips "${county.fips}"`);
+        }
+        fipsCodes.add(county.fips);
       });
     });
   });
 
 export type JurisdictionsConfig = z.infer<typeof JurisdictionsConfigSchema>;
+export type CountyConfig = z.infer<typeof CountyConfigSchema>;
+export type StateConfig = z.infer<typeof StateConfigSchema>;
+export type TrusteeConfig = z.infer<typeof TrusteeConfigSchema>;
+export type BallotTemplateOption = z.infer<typeof BallotTemplateOptionSchema>;
+export type BallotTemplateContest = z.infer<typeof BallotTemplateContestSchema>;
+export type BallotTemplate = z.infer<typeof BallotTemplateSchema>;
 
 export function parseJurisdictionsConfig(json: unknown): JurisdictionsConfig {
   const result = JurisdictionsConfigSchema.safeParse(json);

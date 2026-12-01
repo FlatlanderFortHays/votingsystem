@@ -1,22 +1,44 @@
 // Federal's public election reads (spec 9.2): GET /elections and GET /elections/:electionId, also
 // the body of every admin action's answer. Built from the same tables the followers verify: the
 // signed manifest and signed records are the evidence; state and manifestHash are convenience
-// copies nobody has to trust.
+// copies nobody has to trust. includeOptional (the create request's choice of optional ballot
+// options, 0303) is unsigned too: verifiers read the choice off the signed manifest instead
+// (matchTemplateContests).
+import { z } from 'zod';
 import { listElectionRecords, readElectionHead } from '@vs/server-core/lifecycle';
 import type { Queryable } from '@vs/server-core';
 import {
-  listTiers,
+  listTrustees,
   MAX_ELECTION_LIST,
+  MAX_OPTION_REFS,
+  OptionRefSchema,
   TrusteePublicKeySchema,
   type ElectionDetail,
   type ElectionState,
   type ElectionSummary,
   type JurisdictionsConfig,
+  type OptionRef,
   type TrusteeSlot,
 } from '@vs/shared';
 import { bytesToB64u } from '@vs/crypto/ledger';
 
 export const ELECTION_LIST_LIMIT = MAX_ELECTION_LIST;
+
+const StoredIncludeOptionalSchema = z.array(OptionRefSchema).max(MAX_OPTION_REFS);
+
+/**
+ * The optional ballot options an election's create request included (template order, as stored).
+ * [] for an election with no election_ballot_options row (created before 0303). A row that does not
+ * parse throws (a 500): federal never builds or reports a ballot from a value it cannot read.
+ */
+export async function readIncludeOptional(q: Queryable, electionId: string): Promise<OptionRef[]> {
+  const { rows } = await q.query<{ include_optional: unknown }>(
+    'SELECT include_optional FROM election_ballot_options WHERE election_id = $1',
+    [electionId],
+  );
+  const row = rows[0];
+  return row === undefined ? [] : StoredIncludeOptionalSchema.parse(row.include_optional);
+}
 
 /** null: no record 1 here (an unknown election). */
 export async function readElectionDetail(
@@ -34,7 +56,8 @@ export async function readElectionDetail(
     [electionId],
   );
   const uploaded = new Map(rows.map((r) => [r.trustee_id, r]));
-  const trustees = listTiers(cfg).map((t): TrusteeSlot => {
+  // One slot per configured trustee (config.trustees order), uploaded or not.
+  const trustees = listTrustees(cfg).map((t): TrusteeSlot => {
     const row = uploaded.get(t.id);
     return row === undefined
       ? { trusteeId: t.id, key: null, uploadedAt: null }
@@ -46,7 +69,8 @@ export async function readElectionDetail(
   });
   return {
     electionId,
-    title: cfg.demoElection.title,
+    title: cfg.ballotTemplate.title,
+    includeOptional: await readIncludeOptional(q, electionId),
     state: head.state,
     createdAt: first.signed.record.at,
     updatedAt: head.updatedAt.toISOString(),

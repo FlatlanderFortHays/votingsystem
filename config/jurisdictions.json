@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "web": {
     "dev": {
       "origin": "http://localhost:5173",
@@ -20,46 +20,182 @@
   },
   "states": [
     {
-      "id": "aurora",
-      "name": "State of Aurora",
-      "database": "vote_state_aurora",
+      "id": "texas",
+      "name": "State of Texas",
+      "database": "vote_state_texas",
       "devPort": 8610,
       "publicUrl": null,
-      "publicKey": "GpnJcPuZLQelbaA5ZuGYpTv1jvKfFZQm2uzDK4BVRgc",
+      "publicKey": "sBdrLn6yFqLn5WKpJGuhLy8olWrymmLAJ9s8x1TKsII",
       "counties": [
         {
-          "id": "pine",
-          "name": "Pine County",
-          "database": "vote_county_pine",
+          "id": "dallas",
+          "name": "Dallas County",
+          "database": "vote_county_dallas",
           "devPort": 8611,
           "publicUrl": null,
-          "publicKey": "GrtXBzkXB6Vzi8swjBvtBO2ThiJUOUb4qKsINWx1HIY"
+          "publicKey": "9JBqG-J2fYJS1rEtX0N0eyiyTFJiLMhTDRreK35rzAg",
+          "fips": "48113",
+          "population": 2614000
         },
         {
-          "id": "cedar",
-          "name": "Cedar County",
-          "database": "vote_county_cedar",
+          "id": "tarrant",
+          "name": "Tarrant County",
+          "database": "vote_county_tarrant",
           "devPort": 8612,
           "publicUrl": null,
-          "publicKey": "9fgaK1HjBZvdCgncDMRx-9EqIWkLsJp2ZW9iY9-xTpY"
+          "publicKey": "PQSS4DmRdquYfWrOrLMJiMuHA-r4VbzhCYxyFAK1PjM",
+          "fips": "48439",
+          "population": 2111000
+        },
+        {
+          "id": "collin",
+          "name": "Collin County",
+          "database": "vote_county_collin",
+          "devPort": 8613,
+          "publicUrl": null,
+          "publicKey": "1XnsE-kjtUnTVOZ5LuhIJEgqfSekGByXBs_gVgxc2uc",
+          "fips": "48085",
+          "population": 1064000
+        },
+        {
+          "id": "denton",
+          "name": "Denton County",
+          "database": "vote_county_denton",
+          "devPort": 8614,
+          "publicUrl": null,
+          "publicKey": "9XBbDpTJWQXIV26j9KyCxaVGAK3n6csjaw4WT9mPBAI",
+          "fips": "48121",
+          "population": 906000
+        },
+        {
+          "id": "rockwall",
+          "name": "Rockwall County",
+          "database": "vote_county_rockwall",
+          "devPort": 8615,
+          "publicUrl": null,
+          "publicKey": "2K1mOiz3jtvtP05pa4c7th_qkaljfuZUZCjYd1Sm3tU",
+          "fips": "48397",
+          "population": 108000
         }
       ]
     },
     {
-      "id": "borealis",
-      "name": "State of Borealis",
-      "database": "vote_state_borealis",
+      "id": "oklahoma",
+      "name": "State of Oklahoma",
+      "database": "vote_state_oklahoma",
       "devPort": 8620,
       "publicUrl": null,
-      "publicKey": "NgDEPRN50YlsBTuMuTilwmW6EqkWfRSgMibCugM68KU",
+      "publicKey": "CN6XqdWOqQG9Z9L0MK5-sVPd0RTHIMDUKFJAINGgnP0",
       "counties": [
         {
-          "id": "harbor",
-          "name": "Harbor County",
-          "database": "vote_county_harbor",
+          "id": "love",
+          "name": "Love County",
+          "database": "vote_county_love",
           "devPort": 8621,
           "publicUrl": null,
-          "publicKey": "RFFEDpTEoaB1LVW_ntCCfGUU-5KoAXAg0iEFYa2Qv04"
+          "publicKey": "ul60cZ16zj4_1GO7fK25vsytQ_OWajwGQLYtQqGt8Mo",
+          "fips": "40085",
+          "population": 10000
+        },
+        {
+          "id": "carter",
+          "name": "Carter County",
+          "database": "vote_county_carter",
+          "devPort": 8622,
+          "publicUrl": null,
+          "publicKey": "WI5sgpaXNzl-HztVcOGYYyNvOgtLxSDEEbvZhMAZO_I",
+          "fips": "40019",
+          "population": 48000
+        },
+        {
+          "id": "marshall",
+          "name": "Marshall County",
+          "database": "vote_county_marshall",
+          "devPort": 8623,
+          "publicUrl": null,
+          "publicKey": "BO_OQMVXZ2PwfCn-B75J2UCxhCm90XcJU-edufV3WvA",
+          "fips": "40095",
+          "population": 15000
+        },
+        {
+          "id": "bryan",
+          "name": "Bryan County",
+          "database": "vote_county_bryan",
+          "devPort": 8624,
+          "publicUrl": null,
+          "publicKey": "EkCCoC9sWYCAhQYkMCf_FkWXIzzEBkKMOvF5z_2YHNY",
+          "fips": "40013",
+          "population": 46000
+        },
+        {
+          "id": "choctaw",
+          "name": "Choctaw County",
+          "database": "vote_county_choctaw",
+          "devPort": 8625,
+          "publicUrl": null,
+          "publicKey": "DEB-E2IYm8RkIUGsTyMqn0RQ54U0T-OYNIPYf_YRCf4",
+          "fips": "40023",
+          "population": 14000
+        }
+      ]
+    },
+    {
+      "id": "arkansas",
+      "name": "State of Arkansas",
+      "database": "vote_state_arkansas",
+      "devPort": 8630,
+      "publicUrl": null,
+      "publicKey": "9HACf-NsH_fa_rMBZtrzkyWy8ZnQ72UQABcZmK7LPR8",
+      "counties": [
+        {
+          "id": "miller",
+          "name": "Miller County",
+          "database": "vote_county_miller",
+          "devPort": 8631,
+          "publicUrl": null,
+          "publicKey": "O77JUenik05aFk4GRyz4onoj3JNm0qItHZiUu4cO88E",
+          "fips": "05091",
+          "population": 43000
+        },
+        {
+          "id": "little-river",
+          "name": "Little River County",
+          "database": "vote_county_little_river",
+          "devPort": 8632,
+          "publicUrl": null,
+          "publicKey": "vsNZRObBCjkIuqShDxpVMt2VuqNlB1y9YVvY1g_LfJw",
+          "fips": "05081",
+          "population": 12000
+        },
+        {
+          "id": "sevier",
+          "name": "Sevier County",
+          "database": "vote_county_sevier",
+          "devPort": 8633,
+          "publicUrl": null,
+          "publicKey": "u4LM47fiaU7ieKUyypYC5CYgUlt4V1_shktL8wPy-N0",
+          "fips": "05133",
+          "population": 16000
+        },
+        {
+          "id": "hempstead",
+          "name": "Hempstead County",
+          "database": "vote_county_hempstead",
+          "devPort": 8634,
+          "publicUrl": null,
+          "publicKey": "CeCwaGLzdEViJBu6HNBFXyl9bDakIGXnnSNxCkOHKQ8",
+          "fips": "05057",
+          "population": 20000
+        },
+        {
+          "id": "lafayette",
+          "name": "Lafayette County",
+          "database": "vote_county_lafayette",
+          "devPort": 8635,
+          "publicUrl": null,
+          "publicKey": "78o-NSnwVZ5Y8Q_3ZnQHcC2hy5H4arwh2gMdvEPag3Y",
+          "fips": "05073",
+          "population": 6000
         }
       ]
     }
@@ -69,9 +205,26 @@
     "state": "vote_test_state",
     "federal": "vote_test_federal"
   },
-  "demoElection": {
-    "electionId": "demo-2026",
-    "title": "Demo General Election 2026",
+  "trustees": [
+    {
+      "id": "federal",
+      "name": "Federal election office"
+    },
+    {
+      "id": "team-a-observer",
+      "name": "Team A observer"
+    },
+    {
+      "id": "team-b-observer",
+      "name": "Team B observer"
+    },
+    {
+      "id": "auditor",
+      "name": "Independent auditor"
+    }
+  ],
+  "ballotTemplate": {
+    "title": "Simulated General Election",
     "contests": [
       {
         "contestId": "president",
@@ -80,132 +233,17 @@
         "selections": 1,
         "options": [
           {
-            "optionId": "rivers",
-            "label": "Alex Rivers"
+            "optionId": "team-a",
+            "label": "Team A"
           },
           {
-            "optionId": "summit",
-            "label": "Blair Summit"
+            "optionId": "team-b",
+            "label": "Team B"
           },
           {
-            "optionId": "meadow",
-            "label": "Casey Meadow"
-          },
-          {
-            "optionId": "skip",
-            "label": "Skip this contest"
-          }
-        ]
-      },
-      {
-        "contestId": "governor-aurora",
-        "jurisdiction": "aurora",
-        "title": "Governor of Aurora",
-        "selections": 1,
-        "options": [
-          {
-            "optionId": "frost",
-            "label": "Dana Frost"
-          },
-          {
-            "optionId": "glacier",
-            "label": "Ellis Glacier"
-          },
-          {
-            "optionId": "skip",
-            "label": "Skip this contest"
-          }
-        ]
-      },
-      {
-        "contestId": "governor-borealis",
-        "jurisdiction": "borealis",
-        "title": "Governor of Borealis",
-        "selections": 1,
-        "options": [
-          {
-            "optionId": "tundra",
-            "label": "Gray Tundra"
-          },
-          {
-            "optionId": "fjord",
-            "label": "Harper Fjord"
-          },
-          {
-            "optionId": "skip",
-            "label": "Skip this contest"
-          }
-        ]
-      },
-      {
-        "contestId": "sheriff-pine",
-        "jurisdiction": "pine",
-        "title": "Sheriff of Pine County",
-        "selections": 1,
-        "options": [
-          {
-            "optionId": "spruce",
-            "label": "Indy Spruce"
-          },
-          {
-            "optionId": "bark",
-            "label": "Jules Bark"
-          },
-          {
-            "optionId": "needle",
-            "label": "Kit Needle"
-          },
-          {
-            "optionId": "skip",
-            "label": "Skip this contest"
-          }
-        ]
-      },
-      {
-        "contestId": "sheriff-cedar",
-        "jurisdiction": "cedar",
-        "title": "Sheriff of Cedar County",
-        "selections": 1,
-        "options": [
-          {
-            "optionId": "timber",
-            "label": "Lane Timber"
-          },
-          {
-            "optionId": "grove",
-            "label": "Morgan Grove"
-          },
-          {
-            "optionId": "ridge",
-            "label": "Noel Ridge"
-          },
-          {
-            "optionId": "skip",
-            "label": "Skip this contest"
-          }
-        ]
-      },
-      {
-        "contestId": "sheriff-harbor",
-        "jurisdiction": "harbor",
-        "title": "Sheriff of Harbor County",
-        "selections": 1,
-        "options": [
-          {
-            "optionId": "pier",
-            "label": "Oakley Pier"
-          },
-          {
-            "optionId": "tide",
-            "label": "Parker Tide"
-          },
-          {
-            "optionId": "anchor",
-            "label": "Quinn Anchor"
-          },
-          {
-            "optionId": "skip",
-            "label": "Skip this contest"
+            "optionId": "team-c",
+            "label": "Team C",
+            "optional": true
           }
         ]
       }

@@ -240,6 +240,7 @@ describe('election api client', () => {
   const detail = {
     electionId: ELECTION,
     title: 'Demo election',
+    includeOptional: [],
     state: 'DRAFT',
     createdAt: AT,
     updatedAt: AT,
@@ -274,16 +275,22 @@ describe('election api client', () => {
   it('sends each admin action to the right path with the body and Bearer token', async () => {
     const { fetch, calls } = mockFetch(() => json(200, detail));
     const api = createApiClient({ cfg, mode: 'dev', fetch });
-    await api.createElection(TOKEN);
-    await api.createElection(TOKEN, ELECTION);
+    await api.createElection(TOKEN, { electionId: ELECTION });
+    await api.createElection(TOKEN, {
+      electionId: ELECTION,
+      includeOptional: [{ contestId: 'president', optionId: 'vale' }],
+    });
     await api.startCeremony(TOKEN, ELECTION);
     await api.uploadTrusteeKey(TOKEN, ELECTION, key);
     await api.finalizeManifest(TOKEN, ELECTION, { opensAt: AT, closesAt: AT });
     await api.openElection(TOKEN, ELECTION);
     await api.closeElection(TOKEN, ELECTION);
     const expected: [string, unknown][] = [
-      ['/api/federal/elections', {}],
       ['/api/federal/elections', { electionId: ELECTION }],
+      [
+        '/api/federal/elections',
+        { electionId: ELECTION, includeOptional: [{ contestId: 'president', optionId: 'vale' }] },
+      ],
       [`/api/federal/elections/${ELECTION}/start-ceremony`, {}],
       [`/api/federal/elections/${ELECTION}/trustees`, key],
       [`/api/federal/elections/${ELECTION}/finalize`, { opensAt: AT, closesAt: AT }],
@@ -325,6 +332,44 @@ describe('election api client', () => {
       ],
     );
     assert.equal(calls[0]?.init.method, 'GET');
+  });
+
+  it("reads each tier's public counts, with and without ?election=", async () => {
+    const counts = {
+      format: 'vs-counts/v1',
+      tier: 'aurora',
+      kind: 'state',
+      electionId: null,
+      asOf: AT,
+      counties: [
+        { countyId: 'pine', registeredVoters: 3, ballotCount: null, submissionCount: null },
+        { countyId: 'cedar', registeredVoters: 0, ballotCount: null, submissionCount: null },
+      ],
+    };
+    const { fetch, calls } = mockFetch(() => json(200, counts));
+    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    assert.deepEqual(await api.tierCounts('aurora'), counts);
+    await api.tierCounts('pine', 'a b').catch(() => undefined);
+    await api.tierCounts('federal').catch(() => undefined);
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/state/aurora/counts', '/api/county/pine/counts?election=a%20b', '/api/federal/counts'],
+    );
+    assert.equal(calls[0]?.init.method, 'GET');
+    const { fetch: bad } = mockFetch(() => json(200, { ...counts, electionId: ELECTION }));
+    await rejectsWith(createApiClient({ cfg, mode: 'dev', fetch: bad }).tierCounts('aurora'), (e) =>
+      assert.equal(e.code, 'bad_response'),
+    );
+    const { fetch: f3, calls: c3 } = mockFetch(() => json(200, counts));
+    await assert.rejects(
+      createApiClient({
+        cfg: deployedConfig(['aurora']),
+        mode: 'production',
+        fetch: f3,
+      }).tierCounts('aurora'),
+      TierNotDeployedError,
+    );
+    assert.equal(c3.length, 0);
   });
 
   it('rejects schema-invalid election answers as bad_response', async () => {
@@ -369,6 +414,9 @@ describe('election api client', () => {
       ['manifest_finalized', /can no longer change/],
       ['bad_window', /closing time/],
       ['config_incomplete', /missing a tier public key/],
+      ['unknown_optional_option', /optional ballot options/],
+      ['job_running', /already running a job/],
+      ['forbidden_origin', /local website/],
     ];
     for (const [code, re] of codes) {
       assert.match(describeError(new ApiError(409, code, 'server text')), re, code);

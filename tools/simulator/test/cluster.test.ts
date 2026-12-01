@@ -1,0 +1,373 @@
+// The simulator against the six real fixture tiers (Phase 4a spec 7.7): first-run setup from
+// bootstrap codes, Simulate registration with perCounty 2 and a top-up to 3, Approve pending
+// for an application the simulator did not create, and the repair of what a stopped run leaves
+// behind (a simulated application whose answer was lost; a passkey the county holds but sim-data
+// never saved), all over the tiers' public HTTP APIs with their own background sync loops. The randomize flow is in randomize.test.ts (a stub federal)
+// and the integrator's simulator.e2e.test.ts. Only ever runs on the throwaway `npm test` cluster.
+import assert from 'node:assert/strict';
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { startCluster, type E2eCluster } from '@vs/e2e/harness';
+import { layoutOfCounty, regularIdentity, simulatedVoterIdentity } from '@vs/identities';
+import {
+  ApplicationCreatedSchema,
+  IDENTITY_FIELDS,
+  listCountyIds,
+  SimJobViewSchema,
+  SimStatusSchema,
+  type IdentityInput,
+  type SimJobView,
+  type SimRegisterResult,
+} from '@vs/shared';
+import { underHarness } from '@vs/test-harness/env';
+import { VirtualAuthenticator } from '@vs/virtual-authenticator';
+import { enrollWithCode, loginWith } from '../src/actors.js';
+import { createTierClient } from '../src/tiers.js';
+import { createSimulator, SimVotersFileSchema, type Simulator } from '../src/index.js';
+import { tempRoot, WEB_ORIGIN, waitFor, type TempRoot } from './helpers.js';
+
+const plain = (i: IdentityInput): IdentityInput => {
+  const out: Record<string, string> = {};
+  for (const k of IDENTITY_FIELDS) out[k] = i[k];
+  return out as unknown as IdentityInput;
+};
+
+let c: E2eCluster;
+let sim: Simulator;
+let base: string;
+let dirs: TempRoot;
+const logs: string[] = [];
+const bootstrapCodes: string[] = [];
+const secretsSeen: string[] = []; // codes handed to the test, never to be logged
+
+async function post(path: string, body: unknown): Promise<{ status: number; json: unknown }> {
+  const res = await fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, json: await res.json() };
+}
+
+async function runJob(path: string, body: unknown): Promise<SimJobView> {
+  const res = await post(path, body);
+  assert.equal(res.status, 202, JSON.stringify(res.json));
+  const started = SimJobViewSchema.parse(res.json);
+  await waitFor(
+    () => sim.status().job?.jobId === started.jobId && sim.status().job?.state !== 'running',
+    120_000,
+    50,
+  );
+  const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status`)).json());
+  const job = status.job;
+  assert.ok(job);
+  assert.equal(job.state, 'succeeded', JSON.stringify(job.error));
+  return job;
+}
+
+async function countyCount(countyId: string, sql: string): Promise<number> {
+  const rows = await c.sql<{ n: string }>(countyId, sql);
+  return Number(rows[0]?.n ?? -1);
+}
+
+describe(
+  'simulator against the real tiers',
+  { skip: underHarness() ? false : 'npm test only' },
+  () => {
+    before(
+      async () => {
+        c = await startCluster({ backgroundSync: true, syncIntervalMs: 200 });
+        dirs = await tempRoot();
+        sim = await createSimulator({
+          cfg: c.cfg,
+          configPath: c.configPath,
+          dataDir: dirs.dataDir,
+          trusteesDir: dirs.trusteesDir,
+          instanceId: 'cluster-test',
+          bootstrap: {
+            admin: async () => {
+              const { code } = await c.bootstrapAdmin();
+              bootstrapCodes.push(code);
+              return code;
+            },
+            registrar: async (countyId) => {
+              const { code } = await c.bootstrapRegistrar(countyId);
+              bootstrapCodes.push(code);
+              return code;
+            },
+          },
+          tierBaseUrl: (id) => c.baseUrl(id),
+          log: (level, message, data) =>
+            logs.push(`${level} ${message} ${JSON.stringify(data ?? {})}`),
+          pollIntervalMs: 100,
+          registeredTimeoutMs: 30_000,
+          followTimeoutMs: 30_000,
+          requestTimeoutMs: 10_000,
+        });
+        base = await sim.listen(0);
+      },
+      { timeout: 180_000 },
+    );
+    after(async () => {
+      await sim?.close();
+      await c?.close();
+      await dirs?.remove();
+    });
+
+    it('setup enrolls and logs in the admin and every registrar from bootstrap codes', async () => {
+      const view = SimJobViewSchema.parse(await sim.setup());
+      assert.equal(view.state, 'succeeded', JSON.stringify(view.error));
+      assert.deepEqual(view.result, { kind: 'setup', admin: true, registrars: 3 });
+      const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status`)).json());
+      assert.equal(status.ready, true);
+      assert.equal(status.setup.admin, true);
+      assert.deepEqual(
+        status.setup.registrars.map((r) => [r.countyId, r.ready]),
+        listCountyIds(c.cfg).map((id) => [id, true]),
+      );
+      assert.equal(bootstrapCodes.length, 4);
+      // The registrars and the admin exist as principals with one active passkey each.
+      for (const countyId of listCountyIds(c.cfg)) {
+        assert.equal(
+          await countyCount(
+            countyId,
+            "SELECT count(*) AS n FROM passkeys p JOIN principals pr ON pr.id = p.principal_id WHERE pr.role = 'registrar' AND p.status = 'active'",
+          ),
+          1,
+        );
+      }
+      // Setup again is a no-op: no new bootstrap code is asked for.
+      await sim.setup();
+      assert.equal(bootstrapCodes.length, 4);
+    });
+
+    it('Simulate registration {perCounty: 2} registers and enrolls 2 voters per county', async () => {
+      const job = await runJob('/sim/register', { perCounty: 2 });
+      const result = job.result as SimRegisterResult;
+      assert.equal(result.kind, 'register');
+      assert.deepEqual(
+        result.counties.map((x) => [x.countyId, x.target, x.enrolled, x.waiting, x.failed]),
+        listCountyIds(c.cfg).map((id) => [id, 2, 2, 0, 0]),
+      );
+      assert.equal(job.done, job.total);
+      assert.equal(job.total, 6);
+      for (const countyId of listCountyIds(c.cfg)) {
+        assert.equal(
+          await countyCount(
+            countyId,
+            "SELECT count(*) AS n FROM applications WHERE status = 'registered'",
+          ),
+          2,
+        );
+        assert.equal(
+          await countyCount(
+            countyId,
+            "SELECT count(*) AS n FROM passkeys p JOIN principals pr ON pr.id = p.principal_id WHERE pr.role = 'voter' AND p.status = 'active'",
+          ),
+          2,
+        );
+      }
+      const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status`)).json());
+      assert.deepEqual(
+        status.voters.map((v) => [v.countyId, v.defaultTarget, v.simulated, v.enrolled]),
+        listCountyIds(c.cfg).map((id) => [id, 3, 2, 2]),
+      );
+    });
+
+    it('a simulated voter logs in with its passkey restored from sim-data', async () => {
+      const file = SimVotersFileSchema.parse(
+        JSON.parse(await readFile(join(dirs.dataDir, 'voters', 'pine.json'), 'utf8')),
+      );
+      const voter = file.voters.find((v) => v.k === 1);
+      assert.ok(voter?.credential);
+      const va = new VirtualAuthenticator({
+        origin: WEB_ORIGIN,
+        rpId: 'localhost',
+        credentials: [voter.credential],
+      });
+      const client = createTierClient({
+        baseUrl: c.baseUrl,
+        timeoutMs: 10_000,
+        origin: WEB_ORIGIN,
+      });
+      const login = await loginWith(client, 'pine', va, new AbortController().signal);
+      assert.equal(login.session.role, 'voter');
+      assert.equal(login.session.countyId, 'pine');
+    });
+
+    it('pressing again tops up to the new target and resumes (no duplicate applications)', async () => {
+      const job = await runJob('/sim/register', { perCounty: 3 });
+      const result = job.result as SimRegisterResult;
+      assert.deepEqual(
+        result.counties.map((x) => [x.countyId, x.enrolled, x.waiting, x.failed]),
+        listCountyIds(c.cfg).map((id) => [id, 3, 0, 0]),
+      );
+      for (const countyId of listCountyIds(c.cfg)) {
+        assert.equal(await countyCount(countyId, 'SELECT count(*) AS n FROM applications'), 3);
+      }
+    });
+
+    it('Approve pending approves a person’s own application and shows its enrollment code', async () => {
+      const layout = layoutOfCounty(c.cfg, 'pine');
+      const res = await c.request('pine', 'POST', '/applications', {
+        body: { countyId: 'pine', identity: plain(regularIdentity(layout, 'pine', 5)) },
+      });
+      assert.equal(res.status, 201);
+      const manual = ApplicationCreatedSchema.parse(res.body);
+
+      const job = await runJob('/sim/approve-pending', {});
+      assert.equal(job.result?.kind, 'approve_pending');
+      const result = job.result as Extract<SimJobView['result'], { kind: 'approve_pending' }>;
+      assert.deepEqual(
+        result.approved.map((a) => [a.countyId, a.applicationId, a.status]),
+        [['pine', manual.applicationId, 'registered']],
+      );
+      assert.equal(result.codesIssued, 1);
+
+      const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status`)).json());
+      assert.equal(status.manualCodes.length, 1);
+      const entry = status.manualCodes[0];
+      assert.ok(entry);
+      assert.equal(entry.countyId, 'pine');
+      assert.equal(entry.applicationId, manual.applicationId);
+      secretsSeen.push(entry.code);
+
+      // The person enrolls a passkey of their own with that code.
+      const va = new VirtualAuthenticator({ origin: WEB_ORIGIN, rpId: 'localhost' });
+      const client = createTierClient({
+        baseUrl: c.baseUrl,
+        timeoutMs: 10_000,
+        origin: WEB_ORIGIN,
+      });
+      const enrolled = await enrollWithCode(
+        client,
+        'pine',
+        va,
+        entry.code,
+        new AbortController().signal,
+      );
+      assert.equal(enrolled.role, 'voter');
+
+      // Pressing again approves nothing new and issues no code for an enrolled applicant.
+      const again = await runJob('/sim/approve-pending', {});
+      assert.deepEqual(again.result, { kind: 'approve_pending', approved: [], codesIssued: 0 });
+      // The registered count now includes the manual voter: 3 simulated + 1.
+      assert.equal(
+        await countyCount(
+          'pine',
+          "SELECT count(*) AS n FROM applications WHERE status = 'registered'",
+        ),
+        4,
+      );
+    });
+
+    it('a stopped run is repaired: a lost application and an unsaved passkey', async () => {
+      // A lost answer: the first county's simulated voter 3 applied, sim-data never heard of it.
+      const [first, second] = listCountyIds(c.cfg);
+      assert.ok(first !== undefined && second !== undefined);
+      const layout = layoutOfCounty(c.cfg, first);
+      const res = await c.request(first, 'POST', '/applications', {
+        body: { countyId: first, identity: plain(simulatedVoterIdentity(layout, first, 3)) },
+      });
+      assert.equal(res.status, 201);
+      const orphan = ApplicationCreatedSchema.parse(res.body);
+      secretsSeen.push(orphan.statusToken);
+
+      // Approve pending leaves it alone: it is not a person's own application.
+      const approve = await runJob('/sim/approve-pending', {});
+      assert.deepEqual(approve.result, { kind: 'approve_pending', approved: [], codesIssued: 0 });
+
+      // An unsaved passkey: the second county's voter 0 holds one at the county, but sim-data
+      // still says 'registered' (the run stopped between the county's answer and the save).
+      const path = join(dirs.dataDir, 'voters', `${second}.json`);
+      const file = SimVotersFileSchema.parse(JSON.parse(await readFile(path, 'utf8')));
+      const voter0 = file.voters.find((v) => v.k === 0);
+      assert.ok(voter0?.credential);
+      voter0.status = 'registered';
+      voter0.credential = null;
+      await writeFile(path, JSON.stringify(file));
+
+      const job = await runJob('/sim/register', { perCounty: 4 });
+      const result = job.result as SimRegisterResult;
+      assert.deepEqual(
+        result.counties.map((x) => [x.countyId, x.enrolled, x.waiting, x.failed]),
+        listCountyIds(c.cfg).map((id) => [id, 4, 0, 0]),
+      );
+      // The lost application was rejected as a duplicate; voter 3 applied anew and registered.
+      const rows = await c.sql<{ status: string; reason: string | null }>(
+        first,
+        `SELECT status, reason FROM applications WHERE id = '${orphan.applicationId}'`,
+      );
+      assert.deepEqual(rows, [{ status: 'rejected', reason: 'duplicate_application' }]);
+      // Voter 0's unknown passkey was revoked and a new one enrolled.
+      const keys = await c.sql<{ status: string; n: string }>(
+        second,
+        `SELECT p.status, count(*) AS n FROM passkeys p JOIN applications a ON a.principal_id = p.principal_id WHERE a.id = '${voter0.applicationId}' GROUP BY p.status ORDER BY p.status`,
+      );
+      assert.deepEqual(
+        keys.map((k) => [k.status, Number(k.n)]),
+        [
+          ['active', 1],
+          ['revoked', 1],
+        ],
+      );
+    });
+
+    it('no code, token, key or identity value ever reached the log', async () => {
+      const forbidden: string[] = [...bootstrapCodes, ...secretsSeen];
+      const state = JSON.parse(await readFile(join(dirs.dataDir, 'state.json'), 'utf8')) as {
+        admin: { credentials: { secretKey: string }[] };
+        registrars: Record<string, { credentials: { secretKey: string }[] }>;
+      };
+      for (const actor of [state.admin, ...Object.values(state.registrars)]) {
+        for (const cred of actor.credentials) forbidden.push(cred.secretKey);
+      }
+      for (const countyId of listCountyIds(c.cfg)) {
+        const file = SimVotersFileSchema.parse(
+          JSON.parse(await readFile(join(dirs.dataDir, 'voters', `${countyId}.json`), 'utf8')),
+        );
+        const layout = layoutOfCounty(c.cfg, countyId);
+        for (const v of file.voters) {
+          forbidden.push(v.statusToken);
+          if (v.credential !== null) forbidden.push(v.credential.secretKey);
+          const id = simulatedVoterIdentity(layout, countyId, v.k);
+          // The long identity values (short digit strings could occur inside a UUID by chance).
+          forbidden.push(
+            id.licenceNumber,
+            id.addressLine1,
+            id.dateOfBirth,
+            `${id.givenName} ${id.familyName}`,
+          );
+        }
+      }
+      assert.ok(forbidden.length > 40);
+      const text = logs.join('\n');
+      assert.ok(logs.length > 5);
+      for (const value of forbidden) {
+        assert.equal(text.includes(value), false, 'a secret or identity value is in the log');
+      }
+      // Nor in the status the panel reads.
+      const status = await (await fetch(`${base}/sim/status`)).text();
+      for (const value of forbidden.filter((v) => !secretsSeen.includes(v))) {
+        assert.equal(status.includes(value), false);
+      }
+    });
+
+    it(
+      'sim-data is 0700 and every file in it 0600 (off win32)',
+      { skip: process.platform === 'win32' },
+      async () => {
+        const walk = async (dir: string): Promise<void> => {
+          assert.equal((await stat(dir)).mode & 0o777, 0o700, dir);
+          for (const entry of await readdir(dir, { withFileTypes: true })) {
+            const p = join(dir, entry.name);
+            if (entry.isDirectory()) await walk(p);
+            else assert.equal((await stat(p)).mode & 0o777, 0o600, p);
+          }
+        };
+        await walk(dirs.dataDir);
+      },
+    );
+  },
+);

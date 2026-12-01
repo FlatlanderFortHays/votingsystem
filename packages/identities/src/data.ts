@@ -130,3 +130,117 @@ export const TOWN_SUFFIXES: readonly string[] = [
   'Springs',
   'Junction',
 ];
+
+// Real town names with plausible ZIP codes for the 15 counties of the default map (DESIGN 3, 20).
+// Key `${stateId}/${countyId}`; exactly 5 towns each, matching the generator's rng.int(5) draw.
+// The street part of every address stays fictional. Counties not listed here (the test
+// fixture's) keep the generated "<County> <suffix>" towns.
+export const REAL_TOWNS: Readonly<
+  Record<string, readonly { readonly name: string; readonly postalCode: string }[]>
+> = {
+  'texas/dallas': [
+    { name: 'Dallas', postalCode: '75201' },
+    { name: 'Garland', postalCode: '75040' },
+    { name: 'Irving', postalCode: '75061' },
+    { name: 'Mesquite', postalCode: '75149' },
+    { name: 'Richardson', postalCode: '75080' },
+  ],
+  'texas/tarrant': [
+    { name: 'Fort Worth', postalCode: '76102' },
+    { name: 'Arlington', postalCode: '76010' },
+    { name: 'Grapevine', postalCode: '76051' },
+    { name: 'Keller', postalCode: '76248' },
+    { name: 'Mansfield', postalCode: '76063' },
+  ],
+  'texas/collin': [
+    { name: 'Plano', postalCode: '75074' },
+    { name: 'McKinney', postalCode: '75069' },
+    { name: 'Allen', postalCode: '75002' },
+    { name: 'Wylie', postalCode: '75098' },
+    { name: 'Prosper', postalCode: '75078' },
+  ],
+  'texas/denton': [
+    { name: 'Denton', postalCode: '76201' },
+    { name: 'Lewisville', postalCode: '75067' },
+    { name: 'Flower Mound', postalCode: '75028' },
+    { name: 'Little Elm', postalCode: '75068' },
+    { name: 'Sanger', postalCode: '76266' },
+  ],
+  'texas/rockwall': [
+    { name: 'Rockwall', postalCode: '75087' },
+    { name: 'Heath', postalCode: '75032' },
+    { name: 'Royse City', postalCode: '75189' },
+    { name: 'Fate', postalCode: '75132' },
+    { name: 'McLendon-Chisholm', postalCode: '75032' },
+  ],
+  'oklahoma/love': [
+    { name: 'Marietta', postalCode: '73448' },
+    { name: 'Thackerville', postalCode: '73459' },
+    { name: 'Leon', postalCode: '73441' },
+    { name: 'Overbrook', postalCode: '73453' },
+    { name: 'Burneyville', postalCode: '73430' },
+  ],
+  'oklahoma/carter': [
+    { name: 'Ardmore', postalCode: '73401' },
+    { name: 'Healdton', postalCode: '73438' },
+    { name: 'Wilson', postalCode: '73463' },
+    { name: 'Lone Grove', postalCode: '73443' },
+    { name: 'Springer', postalCode: '73458' },
+  ],
+  'oklahoma/marshall': [
+    { name: 'Madill', postalCode: '73446' },
+    { name: 'Kingston', postalCode: '73439' },
+    { name: 'Lebanon', postalCode: '73440' },
+    { name: 'Oakland', postalCode: '73446' },
+    { name: 'Enos', postalCode: '73439' },
+  ],
+  'oklahoma/bryan': [
+    { name: 'Durant', postalCode: '74701' },
+    { name: 'Calera', postalCode: '74730' },
+    { name: 'Caddo', postalCode: '74729' },
+    { name: 'Colbert', postalCode: '74733' },
+    { name: 'Achille', postalCode: '74720' },
+  ],
+  'oklahoma/choctaw': [
+    { name: 'Hugo', postalCode: '74743' },
+    { name: 'Boswell', postalCode: '74727' },
+    { name: 'Soper', postalCode: '74759' },
+    { name: 'Fort Towson', postalCode: '74735' },
+    { name: 'Sawyer', postalCode: '74756' },
+  ],
+  'arkansas/miller': [
+    { name: 'Texarkana', postalCode: '71854' },
+    { name: 'Fouke', postalCode: '71837' },
+    { name: 'Genoa', postalCode: '71840' },
+    { name: 'Garland', postalCode: '71839' },
+    { name: 'Doddridge', postalCode: '71834' },
+  ],
+  'arkansas/little-river': [
+    { name: 'Ashdown', postalCode: '71822' },
+    { name: 'Foreman', postalCode: '71836' },
+    { name: 'Winthrop', postalCode: '71866' },
+    { name: 'Ogden', postalCode: '71853' },
+    { name: 'Wilton', postalCode: '71865' },
+  ],
+  'arkansas/sevier': [
+    { name: 'De Queen', postalCode: '71832' },
+    { name: 'Horatio', postalCode: '71842' },
+    { name: 'Lockesburg', postalCode: '71846' },
+    { name: 'Gillham', postalCode: '71841' },
+    { name: 'Ben Lomond', postalCode: '71823' },
+  ],
+  'arkansas/hempstead': [
+    { name: 'Hope', postalCode: '71801' },
+    { name: 'Washington', postalCode: '71862' },
+    { name: 'Blevins', postalCode: '71825' },
+    { name: 'McCaskill', postalCode: '71847' },
+    { name: 'Fulton', postalCode: '71838' },
+  ],
+  'arkansas/lafayette': [
+    { name: 'Lewisville', postalCode: '71845' },
+    { name: 'Stamps', postalCode: '71860' },
+    { name: 'Bradley', postalCode: '71826' },
+    { name: 'Buckner', postalCode: '71827' },
+    { name: 'Canfield', postalCode: '71845' },
+  ],
+};

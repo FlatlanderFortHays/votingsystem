@@ -3,6 +3,8 @@
 // @vs/crypto/election exactly as the real federal does, a stub federal HTTP server (node:http on
 // 127.0.0.1:0) serving /elections and /elections/:id from a mutable fixture, and a follower
 // TierContext on the state or county test database whose peerBaseUrl('federal') is the stub.
+// Trustees are config.trustees (Phase 4a), and the manifest's contests are the ballot template
+// with the optional options the simulated create request included.
 // Only ever used against the throwaway cluster `npm test` starts.
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -19,11 +21,13 @@ import {
 import {
   getTier,
   listTiers,
+  listTrustees,
   nextElectionState,
   stateRequiresManifest,
   type ElectionRecord,
   type ElectionState,
   type JurisdictionsConfig,
+  type OptionRef,
   type SignedElectionRecord,
   type SignedManifest,
 } from '@vs/shared';
@@ -68,9 +72,9 @@ export function identityOf(ids: Map<string, TierIdentity>, tierId: string): Tier
   return id;
 }
 
-/** Six trustee keys (one per tier office) for one election. */
+/** One trustee key per configured trustee (config.trustees order) for one election. */
 export function trusteeKeys(cfg: JurisdictionsConfig, electionId: string): TrusteeKeyPair[] {
-  return listTiers(cfg).map((t) => generateTrusteeKey(electionId, t.id));
+  return listTrustees(cfg).map((t) => generateTrusteeKey(electionId, t.id));
 }
 
 /**
@@ -81,6 +85,8 @@ export class FederalSim {
   readonly records: SignedElectionRecord[] = [];
   manifest: SignedManifest | null = null;
   readonly trustees: TrusteeKeyPair[];
+  /** The create request's optional options (ElectionDetail.includeOptional; finalize uses it). */
+  includeOptional: OptionRef[] = [];
 
   constructor(
     readonly cfg: JurisdictionsConfig,
@@ -139,6 +145,7 @@ export class FederalSim {
       opensAt: window.opensAt ?? OPENS_AT,
       closesAt: window.closesAt ?? CLOSES_AT,
       trustees: this.trustees.map((t) => t.json),
+      includeOptional: this.includeOptional,
     });
     this.manifest = signManifest(manifest, this.signer);
     return this.manifest;
@@ -151,11 +158,12 @@ export class FederalSim {
     const last = this.records.at(-1)!;
     return {
       electionId: this.electionId,
-      title: this.cfg.demoElection.title,
+      title: this.cfg.ballotTemplate.title,
+      includeOptional: structuredClone(this.includeOptional),
       state: last.record.to,
       createdAt: first.record.at,
       updatedAt: last.record.at,
-      trustees: listTiers(this.cfg).map((t) => {
+      trustees: listTrustees(this.cfg).map((t) => {
         const k = this.trustees.find((x) => x.trusteeId === t.id);
         return { trusteeId: t.id, key: k?.json ?? null, uploadedAt: k ? first.record.at : null };
       }),

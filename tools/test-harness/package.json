@@ -7,7 +7,8 @@
     "node": ">=22.12.0"
   },
   "exports": {
-    "./env": "./src/env.ts"
+    "./env": "./src/env.ts",
+    "./postgres": "./src/postgres.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json"
@@ -15,10 +16,10 @@
   "dependencies": {
     "@vs/db": "*",
     "@vs/shared": "*",
+    "embedded-postgres": "18.6.0-beta.19",
     "pg": "8.23.1"
   },
   "devDependencies": {
-    "@types/pg": "8.23.1",
-    "embedded-postgres": "18.6.0-beta.19"
+    "@types/pg": "8.23.1"
   }
 }

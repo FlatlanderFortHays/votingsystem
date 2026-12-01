@@ -8,11 +8,11 @@ import { createInterface } from 'node:readline';
 import { describe, test } from 'node:test';
 import { generateMissingKeys } from '@vs/keys';
 import { envSuffix, listTiers } from '@vs/shared';
-import { DEFAULT_CONFIG_PATH, loadJurisdictionsConfig, REPO_ROOT } from '@vs/shared/node';
+import { loadJurisdictionsConfig, REPO_ROOT, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { demoDb, underHarness } from '@vs/test-harness/env';
 import { formatLogLine, planInstances, SERVICE_ENTRY } from '../src/launcher.js';
 
-const cfg = loadJurisdictionsConfig();
+const cfg = loadJurisdictionsConfig(TEST_CONFIG_PATH);
 const TIERS = listTiers(cfg);
 
 function fakeEnv(): Record<string, string> {
@@ -146,7 +146,7 @@ describe('launcher smoke test', { skip: underHarness() ? false : 'run through np
   test('starts all six tiers, serves /health, stops cleanly', { timeout: 150_000 }, async () => {
     const tmp = await mkdtemp(join(tmpdir(), 'vs-launcher-'));
     try {
-      const raw = JSON.parse(await readFile(DEFAULT_CONFIG_PATH, 'utf8')) as {
+      const raw = JSON.parse(await readFile(TEST_CONFIG_PATH, 'utf8')) as {
         federal: { devPort: number; publicKey: string | null };
         states: {
           devPort: number;

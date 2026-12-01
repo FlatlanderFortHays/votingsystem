@@ -10,7 +10,13 @@ export const B64U16_RE = /^[A-Za-z0-9_-]{21}[AQgw]$/; // 16 bytes (alias)
 export const B64U32_RE = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/; // 32 bytes (points, scalars, hashes, keys)
 export const B64U64_RE = /^[A-Za-z0-9_-]{85}[AQgw]$/; // 64 bytes (Ed25519 signatures)
 
+// Trustee ids become file names (trustees/<electionId>/<trusteeId>.share.json): no dots or separators.
+export const TRUSTEE_ID_RE = /^[a-z][a-z0-9-]{0,31}$/;
+export const FIPS_RE = /^[0-9]{5}$/; // state (2) + county (3) FIPS code
+
 export const TierIdSchema = z.string().regex(TIER_ID_RE);
+export const TrusteeIdSchema = z.string().regex(TRUSTEE_ID_RE);
+export const FipsSchema = z.string().regex(FIPS_RE);
 export const ElectionIdSchema = z.string().regex(ELECTION_ID_RE);
 export const ContestIdSchema = z.string().regex(ITEM_ID_RE);
 export const OptionIdSchema = z.string().regex(ITEM_ID_RE);

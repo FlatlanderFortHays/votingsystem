@@ -4,6 +4,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ElectionIdSchema,
+  optionalOptionRefs,
+  type CreateElectionRequestInput,
   type ElectionDetail,
   type ElectionList,
   type FinalizeManifestRequest,
@@ -26,11 +28,15 @@ import {
 } from '../components.js';
 import { Link, useQueryParam } from '../router.js';
 import {
+  includedOptionsText,
   isoToLocalInput,
   localInputToIso,
+  optionalOptionChoices,
   parseTrusteeKeyFile,
   shortHash,
   STATE_LABELS,
+  suggestElectionId,
+  trusteeName,
   verifyFederalDetail,
 } from '../lib/election.js';
 import { describeError, isSessionEnded } from '../lib/messages.js';
@@ -197,9 +203,9 @@ function AdminConsole({
       )}
 
       <CreateElection
-        onCreate={(electionId) =>
-          act(`Election ${electionId} created (Draft).`, () =>
-            api.createElection(token, electionId),
+        onCreate={(request) =>
+          act(`Election ${request.electionId} created (Draft).`, () =>
+            api.createElection(token, request),
           )
         }
       />
@@ -250,12 +256,27 @@ function AdminConsole({
   );
 }
 
-function CreateElection({ onCreate }: { onCreate: (electionId: string) => Promise<void> }) {
+function CreateElection({
+  onCreate,
+}: {
+  onCreate: (request: CreateElectionRequestInput) => Promise<void>;
+}) {
   const { cfg } = useApp();
   const id = useId();
-  const [electionId, setElectionId] = useState(cfg.demoElection.electionId);
+  const choices = optionalOptionChoices(cfg.ballotTemplate.contests);
+  const [electionId, setElectionId] = useState(() => suggestElectionId(new Date()));
+  const [included, setIncluded] = useState<ReadonlySet<string>>(() => new Set());
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const toggle = (key: string, on: boolean) => {
+    setIncluded((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  };
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -269,7 +290,13 @@ function CreateElection({ onCreate }: { onCreate: (electionId: string) => Promis
     }
     setFieldError(null);
     setBusy(true);
-    void onCreate(value).finally(() => setBusy(false));
+    // Template order, whatever order the boxes were ticked in.
+    const includeOptional = optionalOptionRefs(cfg.ballotTemplate.contests).filter((r) =>
+      included.has(`${r.contestId}/${r.optionId}`),
+    );
+    void onCreate({ electionId: value, includeOptional })
+      .then(() => setElectionId(suggestElectionId(new Date())))
+      .finally(() => setBusy(false));
   };
 
   return (
@@ -277,31 +304,50 @@ function CreateElection({ onCreate }: { onCreate: (electionId: string) => Promis
       <h2 id={`${id}-title`}>Create an election</h2>
       <p className="hint">
         The title, contests and ballot styles come from the site's config (“
-        {cfg.demoElection.title}”). Election ids are never reused.
+        {cfg.ballotTemplate.title}”). Election ids are never reused.
       </p>
-      <div className="inline-fields">
-        <div className="field">
-          <label htmlFor={`${id}-id`}>Election id</label>
-          <input
-            id={`${id}-id`}
-            className="mono"
-            value={electionId}
-            spellCheck={false}
-            autoCapitalize="none"
-            aria-invalid={fieldError !== null}
-            aria-describedby={fieldError !== null ? `${id}-err` : undefined}
-            onChange={(e) => setElectionId(e.target.value)}
-          />
-        </div>
-        <button type="submit" disabled={busy} aria-busy={busy}>
-          {busy ? 'Creating…' : 'Create election'}
-        </button>
+      <div className="field">
+        <label htmlFor={`${id}-id`}>Election id</label>
+        <input
+          id={`${id}-id`}
+          className="mono"
+          value={electionId}
+          spellCheck={false}
+          autoCapitalize="none"
+          aria-invalid={fieldError !== null}
+          aria-describedby={fieldError !== null ? `${id}-err` : undefined}
+          onChange={(e) => setElectionId(e.target.value)}
+        />
       </div>
       {fieldError !== null && (
         <p className="field-error" id={`${id}-err`}>
           {fieldError}
         </p>
       )}
+      {choices.length > 0 && (
+        <fieldset className="choice">
+          <legend>Optional ballot options</legend>
+          {choices.map((c) => (
+            <div className="checkbox" key={c.key}>
+              <input
+                id={`${id}-opt-${c.key}`}
+                type="checkbox"
+                checked={included.has(c.key)}
+                onChange={(e) => toggle(c.key, e.target.checked)}
+              />
+              <label htmlFor={`${id}-opt-${c.key}`}>{c.label}</label>
+            </div>
+          ))}
+          <p className="hint">
+            A ticked option is on this election's ballot; an unticked one is left off.
+          </p>
+        </fieldset>
+      )}
+      <div className="actions">
+        <button type="submit" disabled={busy} aria-busy={busy}>
+          {busy ? 'Creating…' : 'Create election'}
+        </button>
+      </div>
     </form>
   );
 }
@@ -341,10 +387,12 @@ function ElectionConsole({
         <dd>{formatTime(detail.createdAt)}</dd>
         <dt>Updated</dt>
         <dd>{formatTime(detail.updatedAt)}</dd>
+        <dt>Optional options</dt>
+        <dd>{includedOptionsText(cfg.ballotTemplate.contests, detail.includeOptional)}</dd>
         <dt>Public status</dt>
         <dd>
           <Link to={`/election?election=${encodeURIComponent(detail.electionId)}`}>
-            See all six tiers for this election
+            See every tier for this election
           </Link>
         </dd>
       </dl>
@@ -442,12 +490,6 @@ function ElectionConsole({
 
 function TrusteeSlots({ detail }: { detail: ElectionDetail }) {
   const { cfg } = useApp();
-  const names = new Map(
-    [cfg.federal, ...cfg.states, ...cfg.states.flatMap((s) => s.counties)].map((t) => [
-      t.id,
-      t.name,
-    ]),
-  );
   return (
     <ul className="plain-list">
       {detail.trustees.map((slot) => {
@@ -456,7 +498,7 @@ function TrusteeSlots({ detail }: { detail: ElectionDetail }) {
           <li key={slot.trusteeId} className="trustee-slot">
             <div className="recent-head">
               <strong>
-                {names.get(slot.trusteeId) ?? slot.trusteeId}{' '}
+                {trusteeName(cfg, slot.trusteeId)}{' '}
                 <span className="hint mono">({slot.trusteeId})</span>
               </strong>
               {slot.key !== null ? (

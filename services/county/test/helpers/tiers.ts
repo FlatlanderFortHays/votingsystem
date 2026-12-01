@@ -28,7 +28,7 @@ import {
   type IdentityInput,
   type JurisdictionsConfig,
 } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { createStateRegistryExtension, seedDmvRecords } from '@vs/state/extension';
 import { STATE_MIGRATION_DIRS } from '@vs/state/migrations';
 import { superuserUrlFor, testDb, type TestDbKind } from '@vs/test-harness/env';
@@ -45,7 +45,7 @@ export function plainIdentity(f: IdentityInput): IdentityInput {
 }
 
 export function testConfig(): { cfg: JurisdictionsConfig; identities: Map<string, TierIdentity> } {
-  const base = loadJurisdictionsConfig();
+  const base = loadJurisdictionsConfig(TEST_CONFIG_PATH);
   const identities = new Map<string, TierIdentity>();
   for (const t of listTiers(base)) {
     identities.set(t.id, identityFromSecretKey(t.id, t.kind, ed25519Keygen().secretKey));

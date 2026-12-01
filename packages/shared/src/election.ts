@@ -3,6 +3,7 @@
 import { z } from 'zod';
 import { TrusteePublicKeySchema } from './ballot.js';
 import { SignedManifestSchema } from './manifest.js';
+import { MAX_OPTION_REFS, OptionRefSchema } from './template.js';
 import {
   B64u32Schema,
   B64u64Schema,
@@ -11,6 +12,7 @@ import {
   ElectionStateSchema,
   IsoTimestampSchema,
   TierIdSchema,
+  TrusteeIdSchema,
   type ElectionState,
 } from './primitives.js';
 
@@ -50,7 +52,7 @@ export const SignedElectionRecordSchema = z.strictObject({
 // ---- federal election API (public reads) ----
 
 export const TrusteeSlotSchema = z.strictObject({
-  trusteeId: TierIdSchema, // every configured trustee (listTiers order), uploaded or not
+  trusteeId: TrusteeIdSchema, // every configured trustee (config.trustees order), uploaded or not
   key: TrusteePublicKeySchema.nullable(),
   uploadedAt: IsoTimestampSchema.nullable(),
 });
@@ -78,6 +80,9 @@ export const ElectionDetailSchema = z
   .strictObject({
     electionId: ElectionIdSchema,
     title: z.string().min(1).max(120),
+    // Federal's record of the create request's choice of optional options (template order).
+    // Unsigned: verifiers use matchTemplateContests on the signed manifest instead.
+    includeOptional: z.array(OptionRefSchema).max(MAX_OPTION_REFS),
     state: ElectionStateSchema,
     createdAt: IsoTimestampSchema,
     updatedAt: IsoTimestampSchema,
@@ -98,9 +103,21 @@ export const ElectionDetailSchema = z
 
 // ---- admin requests (federal) ----
 
-export const CreateElectionRequestSchema = z.strictObject({
-  electionId: ElectionIdSchema.optional(), // default: config demoElection.electionId
-});
+export const CreateElectionRequestSchema = z
+  .strictObject({
+    electionId: ElectionIdSchema, // required since 4a (no default id in config)
+    includeOptional: z.array(OptionRefSchema).max(MAX_OPTION_REFS).default([]),
+  })
+  .superRefine((b, ctx) => {
+    const seen = new Set<string>();
+    b.includeOptional.forEach((r, i) => {
+      const k = `${r.contestId}/${r.optionId}`;
+      if (seen.has(k)) {
+        ctx.addIssue({ code: 'custom', path: ['includeOptional', i], message: `duplicate ${k}` });
+      }
+      seen.add(k);
+    });
+  });
 export const FinalizeManifestRequestSchema = z
   .strictObject({ opensAt: IsoTimestampSchema, closesAt: IsoTimestampSchema })
   .refine((b) => b.opensAt < b.closesAt, {
@@ -129,7 +146,8 @@ export type TrusteeSlot = z.infer<typeof TrusteeSlotSchema>;
 export type ElectionSummary = z.infer<typeof ElectionSummarySchema>;
 export type ElectionList = z.infer<typeof ElectionListSchema>;
 export type ElectionDetail = z.infer<typeof ElectionDetailSchema>;
-export type CreateElectionRequest = z.infer<typeof CreateElectionRequestSchema>;
+export type CreateElectionRequest = z.infer<typeof CreateElectionRequestSchema>; // output
+export type CreateElectionRequestInput = z.input<typeof CreateElectionRequestSchema>; // what clients send
 export type FinalizeManifestRequest = z.infer<typeof FinalizeManifestRequestSchema>;
 export type CloseElectionRequest = z.infer<typeof CloseElectionRequestSchema>;
 export type TierElectionStatus = z.infer<typeof TierElectionStatusSchema>;

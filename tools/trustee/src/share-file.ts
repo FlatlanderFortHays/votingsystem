@@ -8,7 +8,7 @@
 import { lstat, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  TIER_ID_RE,
+  TRUSTEE_ID_RE,
   TrusteePublicKeySchema,
   TrusteeShareFileSchema,
   type TrusteePublicKeyWire,
@@ -36,7 +36,8 @@ export interface TrusteeFilePaths {
 
 export function trusteeFilePaths(dir: string, trusteeId: string): TrusteeFilePaths {
   // The id becomes a file name, so it must never contain path separators or dots.
-  if (!TIER_ID_RE.test(trusteeId)) throw new TrusteeFileError(`invalid trustee id "${trusteeId}"`);
+  if (!TRUSTEE_ID_RE.test(trusteeId))
+    throw new TrusteeFileError(`invalid trustee id "${trusteeId}"`);
   return {
     share: join(dir, `${trusteeId}${SHARE_FILE_SUFFIX}`),
     pub: join(dir, `${trusteeId}${PUBLIC_FILE_SUFFIX}`),

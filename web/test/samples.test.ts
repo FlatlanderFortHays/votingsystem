@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { IdentityInputSchema, listCountyIds } from '@vs/shared';
+import { layoutOfCounty, regularIdentity, simulatedVoterIdentity } from '@vs/identities';
+import { IdentityInputSchema, listCountyIds, SIM_VOTER_IDENTITY_OFFSET } from '@vs/shared';
 import {
   availableSampleKinds,
   pickSampleIdentity,
   randomSampleIndex,
   SAMPLE_KINDS,
+  sampleIndexFor,
 } from '../src/lib/samples.js';
 import { cfg } from './helpers.js';
 
@@ -48,6 +50,33 @@ describe('sample identities', () => {
     assert.equal(namesake.familyName, regular.familyName);
     assert.equal(namesake.dateOfBirth, regular.dateOfBirth);
     assert.notEqual(namesake.licenceNumber, regular.licenceNumber);
+  });
+
+  it('regular samples use DMV indexes 0..69 only, never a simulated voter', () => {
+    assert.equal(SIM_VOTER_IDENTITY_OFFSET, 70);
+    for (const index of [0, 69, 70, 199, 200, 123_456_789]) {
+      const i = sampleIndexFor('regular', index);
+      assert.ok(i >= 0 && i < SIM_VOTER_IDENTITY_OFFSET, String(index));
+    }
+    assert.equal(sampleIndexFor('namesake', 123), 123);
+    assert.equal(sampleIndexFor('mover', 5), 5);
+    const countyId = listCountyIds(cfg)[0] as string;
+    const layout = layoutOfCounty(cfg, countyId);
+    const simulated = new Set(
+      Array.from(
+        { length: 5 },
+        (_, k) => simulatedVoterIdentity(layout, countyId, k).licenceNumber,
+      ),
+    );
+    for (const index of [70, 71, 72, 73, 74, 270]) {
+      const sample = pickSampleIdentity(cfg, countyId, 'regular', index);
+      assert.ok(sample !== null);
+      assert.ok(!simulated.has(sample.licenceNumber), String(index));
+      assert.equal(
+        sample.licenceNumber,
+        regularIdentity(layout, countyId, index % SIM_VOTER_IDENTITY_OFFSET).licenceNumber,
+      );
+    }
   });
 
   it('randomSampleIndex is a non-negative safe integer', () => {

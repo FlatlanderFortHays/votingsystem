@@ -15,3 +15,6 @@ export * from './identity.js';
 export * from './auth.js';
 export * from './registration.js';
 export * from './election.js';
+export * from './template.js';
+export * from './counts.js';
+export * from './sim.js';

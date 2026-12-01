@@ -36,25 +36,49 @@ Phase 3 is built:
 - the federal-signed election manifest, checked against config by every tier and in the browser;
 - the trustee key ceremony: a CLI that generates each trustee's key share (the secret never leaves
   the trustee's machine) and checks the finished manifest from the trustee's side;
-- the website's `/admin` page and a public `/election` page showing all six tiers side by side.
+- the website's `/admin` page and a public `/election` page showing every tier side by side.
 
-Voting and the tally come next.
+Phase 4a is built (the 2026-12-01 redesign):
+- 3 real states and 15 real counties around Dallas, so 19 tier databases. The tests keep a small
+  fictional six-tier fixture;
+- one contest with Team A, Team B and sometimes Team C, and four trustees: the federal office, a
+  Team A observer, a Team B observer and an independent auditor;
+- `npm run demo`: everything on a local PostgreSQL, with no setup;
+- a local simulator behind the website's test controls: **Randomize election**, **Simulate
+  registration** and **Approve pending registrations**. It uses only the public APIs;
+- a county map on the home page and the `/election` page, and a "SIMULATION – not a real election"
+  banner on every page.
 
-## Running it
+Voting comes next (Phase 4b), then the count, the cheating flags and the scorecard (Phase 5).
+
+## Running the demo
 
 Requires Node 22.12 or newer.
 
 ```
 npm install
+npm run demo           # local PostgreSQL + all 19 tiers + the simulator + the website
+```
+
+Open http://localhost:5173. The home page shows the map and the test controls. The first run
+takes about 20 seconds to set up its database, and later runs reuse it. Ctrl+C stops everything
+cleanly. `npm run demo -- --reset --yes` deletes the demo's local data (`demo-data/`, `sim-data/`,
+`trustees/sim-*`) for a fresh start. All of it is gitignored, and none of it should sit in a
+file-sync folder (DESIGN §17).
+
+## Other commands
+
+```
 npm test               # all tests; starts a throwaway local Postgres, no setup needed
 npm run typecheck
 npm run keys:generate  # creates tier signing keys and the states' fingerprint key in keys/ (gitignored)
-npm run dev            # starts all six tier servers (needs a database and .env, see .env.example)
+npm run dev            # starts all 19 tier servers against a database host (needs .env, see .env.example)
 npm run dev --workspace web                    # the website on localhost:5173, proxying to the tiers
-npm run admin:bootstrap -- --tier pine         # prints a one-time code for a county's first registrar
+npm run admin:bootstrap -- --tier dallas       # prints a one-time code for a county's first registrar
 npm run admin:bootstrap -- --tier federal      # prints a one-time code for the first election admin
 npm run trustee:keygen -- --election demo-2026 --all       # trustee key files in trustees/ (gitignored)
-npm run trustee:check -- --share trustees/demo-2026/pine.share.json --federal http://127.0.0.1:8600
+npm run trustee:check -- --share trustees/demo-2026/auditor.share.json --federal http://127.0.0.1:8600
+npm run map:generate   # regenerates the website's county map from the Census shapes
 npm run build          # builds the website into web/dist
 ```
 

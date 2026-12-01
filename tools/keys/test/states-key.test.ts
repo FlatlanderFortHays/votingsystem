@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { after, beforeEach, describe, test } from 'node:test';
 import { b64uToBytes } from '@vs/crypto/ledger';
 import { StatesFpKeyFileSchema } from '@vs/shared';
-import { DEFAULT_CONFIG_PATH } from '@vs/shared/node';
+import { TEST_CONFIG_PATH } from '@vs/shared/node';
 import { generateMissingKeys } from '../src/keys.js';
 
 interface RawEndpoint {
@@ -30,7 +30,7 @@ describe('generateMissingKeys and K_states', () => {
     dirs.push(tmp);
     configPath = join(tmp, 'jurisdictions.json');
     keysDir = join(tmp, 'keys');
-    const raw = JSON.parse(await readFile(DEFAULT_CONFIG_PATH, 'utf8')) as RawConfig;
+    const raw = JSON.parse(await readFile(TEST_CONFIG_PATH, 'utf8')) as RawConfig;
     raw.federal.publicKey = null;
     for (const s of raw.states) {
       s.publicKey = null;

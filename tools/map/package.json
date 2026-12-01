@@ -1,0 +1,24 @@
+{
+  "name": "@vs/map",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@vs/shared": "*"
+  },
+  "devDependencies": {
+    "@types/d3-geo": "3.1.1",
+    "@types/geojson": "7946.0.16",
+    "@types/topojson-client": "3.1.5",
+    "@types/topojson-specification": "1.0.5",
+    "d3-geo": "3.1.2",
+    "topojson-client": "3.1.0",
+    "us-atlas": "3.0.1"
+  }
+}

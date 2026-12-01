@@ -1,5 +1,7 @@
 // Public election status (Phase 3): federal's lifecycle and manifest, verified in this browser
-// against the federal key pinned in the site's build, and every tier's own view side by side.
+// against the federal key pinned in the site's build, and every tier's own view side by side
+// (Phase 4a: all 19 tiers, grouped Federal, then each state followed by its counties, plus a county
+// map coloured by each county tier's status).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listTiers, type ElectionDetail, type ElectionList } from '@vs/shared';
 import { useApp } from '../app-context.js';
@@ -16,18 +18,23 @@ import {
   useTierDeployed,
 } from '../components.js';
 import { useQueryParam } from '../router.js';
+import { MapView } from '../components/MapView.js';
 import {
+  countyStatuses,
   federalStateView,
   recordRows,
   shortHash,
   STATE_LABELS,
   TIER_ROW_LABELS,
+  TIER_ROW_ORDER,
   tierRow,
+  tierRowGroups,
   verifiedManifestHash,
   verifyFederalDetail,
   type FederalVerification,
   type TierRow,
 } from '../lib/election.js';
+import { statusColouring } from '../lib/map.js';
 import { describeError } from '../lib/messages.js';
 import { NOT_DEPLOYED_MESSAGE } from '../lib/tiers.js';
 
@@ -43,8 +50,8 @@ export function ElectionPage() {
       <PageTitle>Election status</PageTitle>
       <p className="lead">
         Every tier keeps its own copy of the election's lifecycle, each step signed by the federal
-        tier. This page asks all six tiers for their view and checks federal's signatures itself, in
-        your browser, against the federal key built into this site.
+        tier. This page asks all {listTiers(cfg).length} tiers for their view and checks federal's
+        signatures itself, in your browser, against the federal key built into this site.
       </p>
       {deployed ? <ElectionStatus /> : <NotDeployedNotice />}
     </>
@@ -170,13 +177,25 @@ function ElectionStatus() {
           </section>
 
           <section aria-labelledby="tiers-title">
-            <h2 id="tiers-title">All six tiers</h2>
+            <h2 id="tiers-title">Every tier</h2>
             <p className="hint">
               Each tier applies federal's signed records only after verifying them itself. “Match”
               means the tier holds the same latest record and manifest that this browser verified.
               {checkedAt !== null && <> Last checked {checkedAt.toLocaleTimeString()}.</>}
             </p>
-            {rows !== null && <TierTable rows={rows} />}
+            {rows !== null && (
+              <>
+                <MapView
+                  colouring={statusColouring(
+                    countyStatuses(cfg, rows),
+                    TIER_ROW_LABELS,
+                    TIER_ROW_ORDER,
+                  )}
+                  caption="County tiers: do they hold the same election as federal?"
+                />
+                <TierTable rows={rows} />
+              </>
+            )}
           </section>
 
           <section aria-labelledby="records-title">
@@ -222,6 +241,7 @@ function VerifiedState({
 }
 
 function TierTable({ rows }: { rows: TierRow[] }) {
+  const { cfg } = useApp();
   return (
     <div className="table-wrap">
       <table className="data-table">
@@ -235,29 +255,38 @@ function TierTable({ rows }: { rows: TierRow[] }) {
             <th scope="col">Status</th>
           </tr>
         </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.tierId}>
-              <th scope="row">
-                {r.name}
-                <span className="hint block">{KIND_LABELS[r.kind]}</span>
+        {tierRowGroups(cfg, rows).map((g) => (
+          <tbody key={g.id}>
+            <tr className="group-row">
+              <th scope="colgroup" colSpan={6}>
+                {g.label}
               </th>
-              <td>{r.state === null ? '–' : STATE_LABELS[r.state]}</td>
-              <td>
-                <HashText hash={r.manifestHash} short={shortHash(r.manifestHash)} />
-              </td>
-              <td>{r.recordSeq === null ? '–' : `#${r.recordSeq}`}</td>
-              <td>{r.boardSeq === null ? '–' : `#${r.boardSeq}`}</td>
-              <td>
-                <span className={`badge badge-tier-${r.status}`}>{TIER_ROW_LABELS[r.status]}</span>
-                {r.status === 'not_deployed' && (
-                  <span className="hint block">{NOT_DEPLOYED_MESSAGE}</span>
-                )}
-                {r.problem !== null && <span className="hint block">{r.problem}</span>}
-              </td>
             </tr>
-          ))}
-        </tbody>
+            {g.rows.map((r) => (
+              <tr key={r.tierId}>
+                <th scope="row">
+                  {r.name}
+                  <span className="hint block">{KIND_LABELS[r.kind]}</span>
+                </th>
+                <td>{r.state === null ? '–' : STATE_LABELS[r.state]}</td>
+                <td>
+                  <HashText hash={r.manifestHash} short={shortHash(r.manifestHash)} />
+                </td>
+                <td>{r.recordSeq === null ? '–' : `#${r.recordSeq}`}</td>
+                <td>{r.boardSeq === null ? '–' : `#${r.boardSeq}`}</td>
+                <td>
+                  <span className={`badge badge-tier-${r.status}`}>
+                    {TIER_ROW_LABELS[r.status]}
+                  </span>
+                  {r.status === 'not_deployed' && (
+                    <span className="hint block">{NOT_DEPLOYED_MESSAGE}</span>
+                  )}
+                  {r.problem !== null && <span className="hint block">{r.problem}</span>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        ))}
       </table>
     </div>
   );

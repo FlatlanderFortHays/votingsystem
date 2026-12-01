@@ -4,7 +4,8 @@ Status, 2026-12-01: written in Phase 0. S10 and S11 are covered by Phase 2 tests
 S20–S22 (the election lifecycle and key ceremony) by Phase 3 tests. The other scenarios wait for
 voting and the simulator. Updated for the 2026-12-01 redesign (DESIGN status line): four named
 trustees, the per-election voting passkey, the alias link deleted at close, and the cheating flags
-(S23–S25, R-15, R-16). This document defines what "more secure than mail-in
+(S23–S25, R-15, R-16). Phase 4a (2026-12-01) added the local simulator, whose Randomize election
+runs the S21 and S22 checks before it opens anything. This document defines what "more secure than mail-in
 voting" means for this project, and how the simulator checks it. Design details are in [DESIGN.md](DESIGN.md),
 and sources ([R#]) are in [REFERENCES.md](REFERENCES.md).
 
@@ -109,7 +110,7 @@ regresses. **Must** scenarios are needed for the walkthrough (DESIGN §18).
 | S19 | – | DoS on one tier | **Not mitigated**: confirmation blocked | – | documented only (R-4) |
 | S20 | Should | A forged, tampered, replayed or regressing lifecycle record or manifest (network attacker, or an impostor at federal's address) | **Blocked** | the federal key pinned in config; sequence, chain and transition rules at every state and county and in the browser | nothing past the valid prefix is applied, the refusal is logged at every pass, and `/election` marks the record not verified. Tested: election e2e 9, follow tests, crypto record tests, web election tests |
 | S21 | Should | A federal admin uploads a key in a trustee's name (key substitution) | **Detected** before Open, if the trustee runs the check | `trustee:check` compares the manifest's key with the trustee's own share | `key_substituted`, exit 2. Tested: election e2e 6, trustee check tests |
-| S22 | Should | A dishonest federal signs two manifests and shows trustees one and the tiers the other (equivocation) | **Detected** | `trustee:check` asks every state and county which manifest it holds; followers compare federal-signed copies | `manifest_equivocation`, exit 2; a follower logs `record_conflict` / `manifest_conflict`, but never for an unsigned copy. Tested: trustee check tests, follow tests |
+| S22 | Should | A dishonest federal signs two manifests and shows trustees one and the tiers the other (equivocation) | **Detected** | `trustee:check` asks every state and county which manifest it holds; followers compare federal-signed copies | `manifest_equivocation`, exit 2; a follower logs `record_conflict` / `manifest_conflict`, but never for an unsigned copy; the simulator's Randomize refuses to open (`manifest_refused`). Tested: trustee check tests, follow tests, simulator randomize tests |
 | S23 | Must (Phase 5) | A county reports more ballots than it has registered voters (ballot stuffing) | **Detected** | ballot count vs the state's registered count, at all three tiers; extra ballots also fail S01 | the county is flagged on the map, "more votes than registered" (DESIGN §11.4) |
 | S24 | Must (Phase 4b) | After polls close, an insider with full access to a county database tries to find which ballot is whose | **Blocked** | the alias link is deleted when the county applies CLOSED; ballots are signed with a per-election voting passkey that never appears in the login tables (DESIGN §10.1) | a scan after close finds no table at any tier linking a voter to an alias or voting key |
 | S25 | Should | The government offices (federal and the states) team up to decrypt one voter's ballot | **Blocked** | federal holds one of four trustee shares; the others belong to both teams' observers and the auditor, and decryption is n-of-n | combining with fewer than all four shares is refused (crypto tests) |
@@ -157,8 +158,10 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
   voted, not how. Request logs leave out aliases and voting keys, but the connection metadata
   itself can't be hidden from the server that receives it.
 - **R-11 Demo key custody.** In test mode one machine holds every tier key, all four trustee shares
-  and every simulated voter's keys (the local simulator, DESIGN §20). The demo shows the
-  *mechanisms*, not a real separation of power.
+  and every simulated voter's keys (the local simulator, DESIGN §20). The demo process also holds
+  every database password (`demo-data/secrets.json`). Apart from creating the databases, it uses
+  that access only to create the bootstrap codes the simulator's setup needs (the same codes
+  `admin:bootstrap` prints), and it hands those over in memory without printing them. The demo shows the *mechanisms*, not a real separation of power.
 - **R-12 A compromised state can flag other states' voters.** Every state holds `K_states`, and the
   fake identities are public. So whoever holds `K_states` and one state's signing key can compute
   the fingerprints of another state's voters and send them, pushing those voters to
@@ -177,11 +180,16 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
   therefore open an election under keys it controls. Every honest trustee who runs the check would
   see it fail, and the public `/election` page would show any tier holding a different manifest.
   A real system would require a signed acknowledgement from every trustee before Open. In the
-  demo, one person holds every key anyway (R-11).
+  demo, one person holds every key anyway (R-11). The simulator, acting as the four trustees, runs
+  the same checks as `trustee:check` before it opens: its own keys in the manifest, and every tier
+  holding the same manifest. So Randomize election never opens a substituted or equivocated
+  manifest (DESIGN §8.2). The manual `/admin` path still doesn't wait.
 - **R-15 Deleted links can survive in copies.** Deleting the alias link (S24) removes the rows, but
   copies can outlive them in database backups, write-ahead logs or dumps taken before close. A real
-  deployment would keep the link out of backups or purge them after close. The demo databases are
-  already excluded from the host's backups (DESIGN §17).
+  deployment would keep the link out of backups or purge them after close. The demo runs on a
+  local PostgreSQL in the gitignored `demo-data/`, and the host's `vote_*` databases are excluded
+  from its backups (DESIGN §17). A file-sync client that copies `demo-data/` would also be such a
+  copy, which is one more reason to keep it out of synced folders.
 - **R-16 Real place names.** The counties are real, so a public demo page saying "Dallas County
   Vote – Confirmed" could be mistaken for official election infrastructure. Every page carries a
   "SIMULATION – not a real election" banner, and every voter identity is a generated fake.

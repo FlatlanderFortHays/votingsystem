@@ -97,6 +97,7 @@ const summary = {
 const detail = {
   electionId: 'demo-2026',
   title: 'Demo',
+  includeOptional: [],
   state: 'DRAFT',
   createdAt: T0,
   updatedAt: T0,
@@ -214,11 +215,52 @@ describe('federal election API schemas', () => {
     bad(ElectionDetailSchema, { ...detail, title: '' });
   });
 
+  it('ElectionDetailSchema: includeOptional (unsigned record of the create request)', () => {
+    ok(ElectionDetailSchema, {
+      ...detail,
+      includeOptional: [{ contestId: 'president', optionId: 'team-c' }],
+    });
+    const { includeOptional: _omit, ...withoutIncludeOptional } = detail;
+    bad(ElectionDetailSchema, withoutIncludeOptional);
+    bad(ElectionDetailSchema, { ...detail, includeOptional: [{ contestId: 'president' }] });
+    bad(ElectionDetailSchema, {
+      ...detail,
+      includeOptional: [{ contestId: 'president', optionId: 'team-c', extra: 1 }],
+    });
+    bad(ElectionDetailSchema, {
+      ...detail,
+      includeOptional: Array(65).fill({ contestId: 'president', optionId: 'team-c' }),
+    });
+  });
+
+  it('TrusteeSlotSchema takes trustee ids that are not tiers', () => {
+    ok(TrusteeSlotSchema, { trusteeId: 'team-a-observer', key: null, uploadedAt: null });
+    bad(TrusteeSlotSchema, { trusteeId: 'a.b', key: null, uploadedAt: null });
+  });
+
   it('admin request bodies', () => {
-    ok(CreateElectionRequestSchema, {});
-    ok(CreateElectionRequestSchema, { electionId: 'e2e-phase3' });
+    // electionId is required since 4a; includeOptional defaults to [].
+    bad(CreateElectionRequestSchema, {});
+    const parsed = CreateElectionRequestSchema.parse({ electionId: 'e2e-phase3' });
+    assert.deepEqual(parsed, { electionId: 'e2e-phase3', includeOptional: [] });
+    ok(CreateElectionRequestSchema, {
+      electionId: 'e2e-phase3',
+      includeOptional: [{ contestId: 'president', optionId: 'team-c' }],
+    });
+    bad(CreateElectionRequestSchema, {
+      electionId: 'e2e-phase3',
+      includeOptional: [
+        { contestId: 'president', optionId: 'team-c' },
+        { contestId: 'president', optionId: 'team-c' },
+      ],
+    });
+    bad(CreateElectionRequestSchema, {
+      electionId: 'e2e-phase3',
+      includeOptional: [{ contestId: 'President', optionId: 'team-c' }],
+    });
+    bad(CreateElectionRequestSchema, { electionId: 'e2e-phase3', includeOptional: null });
     bad(CreateElectionRequestSchema, { electionId: '-bad' });
-    bad(CreateElectionRequestSchema, { title: 'x' });
+    bad(CreateElectionRequestSchema, { electionId: 'e2e-phase3', title: 'x' });
     ok(FinalizeManifestRequestSchema, { opensAt: T0, closesAt: T1 });
     bad(FinalizeManifestRequestSchema, { opensAt: T1, closesAt: T0 });
     bad(FinalizeManifestRequestSchema, { opensAt: T0, closesAt: T0 });

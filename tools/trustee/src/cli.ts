@@ -1,18 +1,21 @@
 // The trustee CLI (Phase 3 spec 13; DESIGN 8.2): the key ceremony from a trustee's side.
 //
-//   npm run trustee:keygen -- --election <id> (--trustee <tierId> | --all) [--out <dir>] [--config <path>]
+//   npm run trustee:keygen -- --election <id> (--trustee <trusteeId> | --all) [--out <dir>] [--config <path>]
 //     Generates the trustee's key share s_i for one election with a proof of knowledge (PoK) of
 //     it, writes the secret share (flag wx, mode 0600, in a 0700 folder) and the public key file
-//     the federal admin uploads. `--all` does it for all six trustees (one custodian in the demo,
-//     THREAT_MODEL R-11). The secret never appears in any output.
+//     the federal admin uploads. Trustee ids are config.trustees (their own list, not the tiers);
+//     `--all` does it for every configured trustee (one custodian in the demo, THREAT_MODEL R-11).
+//     The secret never appears in any output.
 //
 //   npm run trustee:check -- --share <file> (--manifest <file> [--tiers] | --federal <baseUrl>)
 //                            [--tier-url <tierId>=<baseUrl> ...] [--config <path>]
 //     Verifies the manifest federal finalized, from this trustee's point of view: signed by the
-//     federal key pinned in config (never a key from the answer), consistent with config, every
-//     trustee key with a valid PoK, the joint key their sum, and THIS trustee's key the one in the
-//     share file, which matches its secret. That check is how a trustee detects a federal admin
-//     who uploaded a key in their name (`key_substituted`).
+//     federal key pinned in config (never a key from the answer), consistent with config (its
+//     contests the ballot template with some subset of the optional options removed, its trustees
+//     the configured trustees in config order), every trustee key with a valid PoK, the joint key
+//     their sum, and THIS trustee's key the one in the share file, which matches its secret. That
+//     check is how a trustee detects a federal admin who uploaded a key in their name
+//     (`key_substituted`).
 //     Then (always with --federal, with --manifest only if --tiers is given) it cross-checks every
 //     state and county tier: each must hold this very manifest. A dishonest federal (THREAT_MODEL
 //     A4) can tell this unsigned CLI from the tiers' signed requests and show each a different
@@ -39,6 +42,7 @@ import {
   ELECTION_ID_RE,
   ElectionDetailSchema,
   listTiers,
+  listTrustees,
   TierElectionStatusSchema,
   type ElectionDetail,
   type JurisdictionsConfig,
@@ -66,7 +70,7 @@ export interface TrusteeCliOptions {
 const KEYGEN = 'trustee:keygen:';
 const CHECK = 'trustee:check:';
 const KEYGEN_USAGE =
-  'usage: npm run trustee:keygen -- --election <id> (--trustee <tierId> | --all) [--out <dir>] [--config <path>]';
+  'usage: npm run trustee:keygen -- --election <id> (--trustee <trusteeId> | --all) [--out <dir>] [--config <path>]';
 const CHECK_USAGE =
   'usage: npm run trustee:check -- --share <file> (--manifest <file> [--tiers] | --federal <baseUrl>) [--tier-url <tierId>=<baseUrl> ...] [--config <path>]';
 
@@ -135,7 +139,7 @@ export async function runKeygen(
     return 1;
   }
   if (!all && (one === undefined || one === '')) {
-    err(`${KEYGEN} one of --trustee <tierId> or --all is required`);
+    err(`${KEYGEN} one of --trustee <trusteeId> or --all is required`);
     err(KEYGEN_USAGE);
     return 1;
   }
@@ -143,12 +147,13 @@ export async function runKeygen(
   let trusteeIds: string[];
   try {
     const cfg = loadConfig(values.config);
-    const configured = listTiers(cfg).map((t) => t.id);
+    // The configured trustees (config.trustees, config order), never the tiers.
+    const configured = listTrustees(cfg).map((t) => t.id);
     if (all) {
       trusteeIds = configured;
     } else {
       if (!configured.includes(one as string)) {
-        err(`${KEYGEN} unknown trustee "${one}" (one of: ${configured.join(', ')})`);
+        err(`${KEYGEN} "${one}" is not a configured trustee (one of: ${configured.join(', ')})`);
         return 1;
       }
       trusteeIds = [one as string];

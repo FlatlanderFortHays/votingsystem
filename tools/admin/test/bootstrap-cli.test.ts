@@ -14,6 +14,7 @@ import {
   createPool,
   runMigrations,
 } from '@vs/server-core';
+import { TEST_CONFIG_PATH } from '@vs/shared/node';
 import { testDb, underHarness } from '@vs/test-harness/env';
 import { runBootstrap } from '../src/cli.js';
 
@@ -23,11 +24,12 @@ interface Run {
   err: string[];
 }
 
+// Always the six-tier fixture (pine, aurora, ...), never the default 19-tier config.
 async function run(argv: string[], env: Record<string, string | undefined> = {}): Promise<Run> {
   const out: string[] = [];
   const err: string[] = [];
   const code = await runBootstrap(
-    argv,
+    [...argv, '--config', TEST_CONFIG_PATH],
     env,
     (l) => out.push(l),
     (l) => err.push(l),

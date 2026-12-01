@@ -1,7 +1,7 @@
 import type { JurisdictionsConfig } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 
-export const cfg: JurisdictionsConfig = loadJurisdictionsConfig();
+export const cfg: JurisdictionsConfig = loadJurisdictionsConfig(TEST_CONFIG_PATH);
 
 /** The repo config with a public URL for every tier except `undeployed`. */
 export function deployedConfig(undeployed: readonly string[] = []): JurisdictionsConfig {

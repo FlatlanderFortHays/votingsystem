@@ -1,7 +1,8 @@
-export { VirtualAuthenticator } from './authenticator.js';
+export { PERSISTED_PASSKEY_FORMAT, VirtualAuthenticator } from './authenticator.js';
 export type {
   AuthenticatorFlags,
   CeremonyOverrides,
+  PersistedCredential,
   StoredCredential,
   VirtualAuthenticatorOptions,
 } from './authenticator.js';

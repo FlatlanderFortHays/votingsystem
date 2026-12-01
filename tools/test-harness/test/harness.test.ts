@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import pg from 'pg';
 import { listTiers } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import {
   demoDb,
   superuserUrl,
@@ -16,7 +16,7 @@ describe(
   'test harness environment',
   { skip: underHarness() ? false : 'run through npm test' },
   () => {
-    const cfg = loadJurisdictionsConfig();
+    const cfg = loadJurisdictionsConfig(TEST_CONFIG_PATH);
 
     test('every variable of the contract is set and parses as a URL', () => {
       assert.equal(process.env.VS_TEST, '1');

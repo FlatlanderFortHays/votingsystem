@@ -1,0 +1,35 @@
+// '@vs/simulator' (DESIGN 20): the local simulator the demo runs in-process, and the pieces its
+// tests use. No database code: after first-run setup it only calls the tiers' public HTTP APIs.
+export { createSimulator } from './simulator.js';
+export type { Simulator, SimulatorOptions } from './simulator.js';
+export type { BootstrapCodes } from './context.js';
+export { consoleSimLog, formatLogLine } from './log.js';
+export type { SimLog, SimLogLevel } from './log.js';
+export { SimJobError } from './errors.js';
+export type { SimErrorCode } from './errors.js';
+export {
+  drawIncludeOptional,
+  drawPopularity,
+  LEADER_SHARE,
+  MAX_LEAN,
+  OPTIONAL_INCLUDE_PROBABILITY,
+  OTHER_SHARE,
+} from './popularity.js';
+export type { ContestPopularity, Random } from './popularity.js';
+export { simElectionId, trusteeCheck } from './randomize.js';
+export {
+  readJsonFile,
+  SIM_DIR_MODE,
+  SIM_ELECTION_FORMAT,
+  SIM_FILE_MODE,
+  SIM_STATE_FORMAT,
+  SIM_VOTERS_FORMAT,
+  SimDataError,
+  SimElectionFileSchema,
+  SimStateFileSchema,
+  SimStore,
+  SimVotersFileSchema,
+  writeJsonAtomic,
+} from './store.js';
+export type { SimElectionFile, SimStateFile, SimVoter, SimVotersFile } from './store.js';
+export { SIM_BODY_LIMIT } from './server.js';

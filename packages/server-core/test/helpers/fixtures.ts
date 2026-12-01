@@ -8,7 +8,7 @@ import {
   concatBytes,
 } from '@vs/crypto/ledger';
 import { parseJurisdictionsConfig, type JurisdictionsConfig, type TierKind } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { identityFromSecretKey, type TierIdentity } from '../../src/index.js';
 
 // RFC 8032 section 7.1 test 1.
@@ -42,7 +42,7 @@ export function isoAt(ms: number): string {
 }
 
 export function repoConfig(): JurisdictionsConfig {
-  return loadJurisdictionsConfig();
+  return loadJurisdictionsConfig(TEST_CONFIG_PATH);
 }
 
 // The repo config cut down to federal + aurora + pine, so a test can run all three tiers that hold
@@ -54,7 +54,8 @@ export function pineOnlyConfig(): JurisdictionsConfig {
   aurora.counties = aurora.counties.filter((c) => c.id === 'pine');
   cfg.states = [aurora];
   const keep = new Set(['federal', 'aurora', 'pine']);
-  cfg.demoElection.contests = cfg.demoElection.contests.filter((c) => keep.has(c.jurisdiction));
+  cfg.ballotTemplate.contests = cfg.ballotTemplate.contests.filter((c) => keep.has(c.jurisdiction));
+  cfg.trustees = cfg.trustees.filter((t) => keep.has(t.id));
   return parseJurisdictionsConfig(cfg);
 }
 

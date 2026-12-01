@@ -4,6 +4,10 @@
 // broken, identity key, proven for another election or trustee) or a duplicate key is refused at
 // upload. R-1 style attribution: every action leaves an election_admin_actions row with the
 // admin's principal id. The records verify as a chain under the configured federal key.
+// Phase 4a: POST /elections requires an electionId and takes includeOptional (the ballot template's
+// optional options this election includes; stored in 0303, echoed in template order, built into
+// the manifest at finalize); trustees are config.trustees, not the tiers (a four-trustee config
+// refuses a tier id and finalizes with exactly its four).
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -17,7 +21,10 @@ import {
   ElectionDetailSchema,
   ElectionListSchema,
   listTiers,
+  listTrustees,
+  matchTemplateContests,
   type ElectionDetail,
+  type JurisdictionsConfig,
   type TrusteePublicKeyWire,
 } from '@vs/shared';
 import { underHarness } from '@vs/test-harness/env';
@@ -25,6 +32,8 @@ import { startElectionsRig, type ElectionsRig } from './helpers/elections-rig.js
 
 const E = 'phase3-routes';
 const OTHER = 'phase3-other';
+const VALE = 'phase4-vale';
+const VALE_REF = { contestId: 'president', optionId: 'vale' };
 const DAY = 86_400_000;
 
 function errorOf(res: { json(): unknown }): { error: string; message?: string } {
@@ -43,7 +52,7 @@ describe(
     before(async () => {
       rig = await startElectionsRig();
       admin = await rig.admin();
-      trusteeIds = listTiers(rig.cfg).map((t) => t.id);
+      trusteeIds = listTrustees(rig.cfg).map((t) => t.id);
       keys = trusteeIds.map((id) => generateTrusteeKey(E, id));
     });
     after(async () => {
@@ -106,11 +115,15 @@ describe(
       await expectError(post('/elections', { electionId: 'Bad Id' }), 400, 'bad_request');
       await expectError(post('/elections', { electionId: E, extra: 1 }), 400, 'bad_request');
       await expectError(post('/elections', []), 400, 'bad_request');
+      // No default election id since 4a: the id is required.
+      await expectError(post('/elections', {}), 400, 'bad_request');
+      await expectError(post('/elections', { includeOptional: [VALE_REF] }), 400, 'bad_request');
 
       const d = detailOf(await post('/elections', { electionId: E }), 201);
       assert.equal(d.electionId, E);
       assert.equal(d.state, 'DRAFT');
-      assert.equal(d.title, rig.cfg.demoElection.title);
+      assert.equal(d.title, rig.cfg.ballotTemplate.title);
+      assert.deepEqual(d.includeOptional, []);
       assert.equal(d.createdAt, new Date(rig.clock.ms).toISOString());
       assert.equal(d.manifest, null);
       assert.equal(d.manifestHash, null);
@@ -121,15 +134,66 @@ describe(
       );
       await expectError(post('/elections', { electionId: E }), 409, 'election_exists');
 
-      // Default id: the config's demo election.
+      // includeOptional is stored and echoed.
       tick();
-      const demo = detailOf(await post('/elections', {}), 201);
-      assert.equal(demo.electionId, rig.cfg.demoElection.electionId);
+      const vale = detailOf(
+        await post('/elections', { electionId: VALE, includeOptional: [VALE_REF] }),
+        201,
+      );
+      assert.equal(vale.electionId, VALE);
+      assert.deepEqual(vale.includeOptional, [VALE_REF]);
+      assert.deepEqual(
+        ElectionDetailSchema.parse((await rig.inject('GET', `/elections/${VALE}`)).json())
+          .includeOptional,
+        [VALE_REF],
+      );
       tick();
       detailOf(await post('/elections', { electionId: OTHER }), 201);
 
       const got = detailOf(await rig.inject('GET', `/elections/${E}`), 200);
       assert.deepEqual(got, d);
+    });
+
+    it('POST /elections: includeOptional refs the template cannot include are refused (400), nothing written', async () => {
+      const count = async (): Promise<number | undefined> =>
+        (
+          await rig.db.query<{ n: number }>(
+            `SELECT (SELECT count(*) FROM election_state)::int
+                  + (SELECT count(*) FROM election_ballot_options)::int
+                  + (SELECT count(*) FROM election_admin_actions)::int AS n`,
+          )
+        ).rows[0]?.n;
+      const before = await count();
+      const id = 'phase4-refused';
+      for (const [ref, needle] of [
+        [{ contestId: 'senate', optionId: 'vale' }, 'unknown contest'],
+        [{ contestId: 'president', optionId: 'mallory' }, 'unknown option'],
+        [{ contestId: 'president', optionId: 'rivers' }, 'is not optional'],
+        [{ contestId: 'governor-aurora', optionId: 'vale' }, 'unknown option'],
+      ] as const) {
+        const body = await expectError(
+          post('/elections', { electionId: id, includeOptional: [ref] }),
+          400,
+          'unknown_optional_option',
+        );
+        assert.ok(body.message?.includes(needle), JSON.stringify(body));
+      }
+      // Duplicates and malformed refs fail the schema.
+      for (const includeOptional of [
+        [VALE_REF, VALE_REF],
+        [{ contestId: 'president' }],
+        [{ ...VALE_REF, extra: true }],
+        [{ contestId: 'President', optionId: 'vale' }],
+        'president/vale',
+      ]) {
+        await expectError(
+          post('/elections', { electionId: id, includeOptional }),
+          400,
+          'bad_request',
+        );
+      }
+      assert.equal(await count(), before);
+      await expectError(rig.inject('GET', `/elections/${id}`), 404, 'unknown_election');
     });
 
     it('GET /elections: newest createdAt first', async () => {
@@ -138,7 +202,7 @@ describe(
         list.elections.map((e) => [e.electionId, e.state, e.manifestHash]),
         [
           [OTHER, 'DRAFT', null],
-          [rig.cfg.demoElection.electionId, 'DRAFT', null],
+          [VALE, 'DRAFT', null],
           [E, 'DRAFT', null],
         ],
       );
@@ -199,7 +263,12 @@ describe(
         'unknown_election',
       );
       // unknown_trustee comes before invalid_trustee_key.
-      await expectError(upload({ ...good, trusteeId: 'atlantis' }), 400, 'unknown_trustee');
+      const unknown = await expectError(
+        upload({ ...good, trusteeId: 'atlantis' }),
+        400,
+        'unknown_trustee',
+      );
+      assert.equal(unknown.message, 'atlantis is not a configured trustee');
       // invalid_trustee_key comes before invalid_state (OTHER is DRAFT).
       await expectError(upload(good, OTHER), 400, 'invalid_trustee_key');
       await expectError(
@@ -388,7 +457,7 @@ describe(
       );
       assert.deepEqual(mine.find((e) => e.entryType === 'manifest')?.body, d.manifest);
       // Trustee keys are not board entries: they are published in the manifest.
-      assert.equal(entries.length, 5 + 2); // E's five, plus OTHER's and the demo election's DRAFT
+      assert.equal(entries.length, 5 + 2); // E's five, plus OTHER's and VALE's DRAFT
       assert.ok((await rig.ctx.board.verifyChain(rig.pool)).ok);
     });
 
@@ -413,6 +482,7 @@ describe(
         ],
       );
       assert.ok(rows.every((r) => r.principal_id === admin.principalId));
+      assert.deepEqual(rows[0]?.detail, { includeOptional: '' });
       assert.deepEqual(rows[1]?.detail, { seq: 2 });
       assert.deepEqual(rows[2]?.detail, {
         trusteeId: keys[0]!.trusteeId,
@@ -424,11 +494,16 @@ describe(
         'opensAt',
       ]);
       assert.deepEqual(rows[10]?.detail, { seq: 4 });
+      const vale = await rig.db.query<{ detail: unknown }>(
+        "SELECT detail FROM election_admin_actions WHERE election_id = $1 AND action = 'create'",
+        [VALE],
+      );
+      assert.deepEqual(vale.rows[0]?.detail, { includeOptional: 'president/vale' });
     });
 
     it('the admin log line carries principalId and never a token', async () => {
       const lines = rig.logs.filter((l) => l.message === 'election admin action');
-      assert.equal(lines.length, 11 + 2); // E's eleven + create of the demo and OTHER
+      assert.equal(lines.length, 11 + 2); // E's eleven + create of VALE and OTHER
       for (const l of lines) {
         assert.equal(l.level, 'info');
         assert.equal(l.data?.['principalId'], admin.principalId);
@@ -487,7 +562,7 @@ describe(
         rig.inject('POST', url, { authorization, body });
       assert.equal((await post('/elections', { electionId: E })).statusCode, 201);
       assert.equal((await post(`/elections/${E}/start-ceremony`)).statusCode, 200);
-      for (const t of listTiers(rig.cfg)) {
+      for (const t of listTrustees(rig.cfg)) {
         const res = await post(`/elections/${E}/trustees`, generateTrusteeKey(E, t.id).json);
         assert.equal(res.statusCode, 201);
       }
@@ -499,6 +574,265 @@ describe(
       assert.equal(errorOf(res).error, 'config_incomplete');
       const { rows } = await rig.db.query('SELECT 1 FROM election_manifests');
       assert.equal(rows.length, 0);
+    });
+  },
+);
+
+/** A finished key ceremony for `electionId`: start, one key per configured trustee, finalize. */
+async function ceremony(
+  rig: ElectionsRig,
+  authorization: string,
+  electionId: string,
+): Promise<ElectionDetail> {
+  const post = (url: string, body: unknown = {}) =>
+    rig.inject('POST', url, { authorization, body });
+  const started = await post(`/elections/${electionId}/start-ceremony`);
+  assert.equal(started.statusCode, 200, started.body);
+  for (const t of listTrustees(rig.cfg)) {
+    const res = await post(
+      `/elections/${electionId}/trustees`,
+      generateTrusteeKey(electionId, t.id).json,
+    );
+    assert.equal(res.statusCode, 201, res.body);
+  }
+  const res = await post(`/elections/${electionId}/finalize`, {
+    opensAt: new Date(rig.clock.ms).toISOString(),
+    closesAt: new Date(rig.clock.ms + DAY).toISOString(),
+  });
+  assert.equal(res.statusCode, 201, res.body);
+  return ElectionDetailSchema.parse(res.json());
+}
+
+describe(
+  'federal election routes: optional ballot options',
+  { skip: underHarness() ? false : 'run through npm test' },
+  () => {
+    // The fixture plus a second optional option, in another contest, so template order shows.
+    const NORTH_REF = { contestId: 'governor-aurora', optionId: 'north' };
+    const configure = (cfg: JurisdictionsConfig): JurisdictionsConfig => {
+      const governor = cfg.ballotTemplate.contests.find((c) => c.contestId === 'governor-aurora');
+      if (governor === undefined) throw new Error('fixture has no governor-aurora contest');
+      governor.options.splice(1, 0, { optionId: 'north', label: 'Noel North', optional: true });
+      return cfg;
+    };
+    let rig: ElectionsRig;
+    let authorization: string;
+    before(async () => {
+      rig = await startElectionsRig({ configure });
+      ({ authorization } = await rig.admin());
+    });
+    after(async () => {
+      await rig?.close();
+    });
+    const post = (url: string, body: unknown = {}) =>
+      rig.inject('POST', url, { authorization, body });
+    const options = (d: ElectionDetail, contestId: string): string[] =>
+      d
+        .manifest!.manifest.contests.find((c) => c.contestId === contestId)!
+        .options.map((o) => o.optionId);
+
+    it('refs are echoed in template order, and finalize builds them into the manifest', async () => {
+      const id = 'phase4-both';
+      const created = await post('/elections', {
+        electionId: id,
+        includeOptional: [NORTH_REF, VALE_REF], // template order is president first
+      });
+      assert.equal(created.statusCode, 201, created.body);
+      assert.deepEqual(ElectionDetailSchema.parse(created.json()).includeOptional, [
+        VALE_REF,
+        NORTH_REF,
+      ]);
+      const d = await ceremony(rig, authorization, id);
+      assert.deepEqual(d.includeOptional, [VALE_REF, NORTH_REF]);
+      assert.deepEqual(options(d, 'president'), ['rivers', 'summit', 'meadow', 'skip', 'vale']);
+      assert.deepEqual(options(d, 'governor-aurora'), ['frost', 'north', 'glacier', 'skip']);
+      for (const c of d.manifest!.manifest.contests) {
+        for (const o of c.options) assert.deepEqual(Object.keys(o).sort(), ['label', 'optionId']);
+      }
+      const check = verifySignedManifest(d.manifest, manifestExpectations(rig.cfg, id));
+      assert.ok(check.ok, JSON.stringify(check));
+      assert.deepEqual(
+        matchTemplateContests(rig.cfg.ballotTemplate.contests, check.manifest.contests),
+        {
+          ok: true,
+          includeOptional: [VALE_REF, NORTH_REF],
+        },
+      );
+    });
+
+    it('one optional option in, the other out', async () => {
+      const id = 'phase4-vale-only';
+      const created = await post('/elections', { electionId: id, includeOptional: [VALE_REF] });
+      assert.equal(created.statusCode, 201, created.body);
+      const d = await ceremony(rig, authorization, id);
+      assert.deepEqual(options(d, 'president'), ['rivers', 'summit', 'meadow', 'skip', 'vale']);
+      assert.deepEqual(options(d, 'governor-aurora'), ['frost', 'glacier', 'skip']);
+      const check = verifySignedManifest(d.manifest, manifestExpectations(rig.cfg, id));
+      assert.ok(check.ok, JSON.stringify(check));
+    });
+
+    it('without includeOptional: no optional option on the ballot', async () => {
+      const id = 'phase4-none';
+      const created = await post('/elections', { electionId: id });
+      assert.equal(created.statusCode, 201, created.body);
+      assert.deepEqual(ElectionDetailSchema.parse(created.json()).includeOptional, []);
+      const d = await ceremony(rig, authorization, id);
+      assert.deepEqual(options(d, 'president'), ['rivers', 'summit', 'meadow', 'skip']);
+      assert.deepEqual(options(d, 'governor-aurora'), ['frost', 'glacier', 'skip']);
+      const check = verifySignedManifest(d.manifest, manifestExpectations(rig.cfg, id));
+      assert.ok(check.ok, JSON.stringify(check));
+      const { rows } = await rig.db.query<{ include_optional: unknown }>(
+        'SELECT include_optional FROM election_ballot_options WHERE election_id = $1',
+        [id],
+      );
+      assert.deepEqual(rows[0]?.include_optional, []);
+    });
+
+    it('an election with no 0303 row reports [] and finalizes without optional options', async () => {
+      const id = 'phase4-pre-0303';
+      assert.equal(
+        (await post('/elections', { electionId: id, includeOptional: [VALE_REF] })).statusCode,
+        201,
+      );
+      // As if created before 0303: the superuser removes the row past the append-only trigger.
+      await rig.db.query('SET session_replication_role = replica');
+      try {
+        await rig.db.query('DELETE FROM election_ballot_options WHERE election_id = $1', [id]);
+      } finally {
+        await rig.db.query('RESET session_replication_role');
+      }
+      const got = ElectionDetailSchema.parse((await rig.inject('GET', `/elections/${id}`)).json());
+      assert.deepEqual(got.includeOptional, []);
+      const d = await ceremony(rig, authorization, id);
+      assert.deepEqual(options(d, 'president'), ['rivers', 'summit', 'meadow', 'skip']);
+    });
+
+    it('finalize refuses a stored choice the template does not allow (409, nothing signed)', async () => {
+      const id = 'phase4-bad-row';
+      assert.equal((await post('/elections', { electionId: id })).statusCode, 201);
+      await rig.db.query('SET session_replication_role = replica');
+      try {
+        await rig.db.query('DELETE FROM election_ballot_options WHERE election_id = $1', [id]);
+        await rig.db.query(
+          `INSERT INTO election_ballot_options (election_id, include_optional, created_at)
+           VALUES ($1, $2::jsonb, now())`,
+          [id, JSON.stringify([{ contestId: 'president', optionId: 'rivers' }])],
+        );
+      } finally {
+        await rig.db.query('RESET session_replication_role');
+      }
+      assert.equal((await post(`/elections/${id}/start-ceremony`)).statusCode, 200);
+      for (const t of listTrustees(rig.cfg)) {
+        const res = await post(`/elections/${id}/trustees`, generateTrusteeKey(id, t.id).json);
+        assert.equal(res.statusCode, 201, res.body);
+      }
+      const res = await post(`/elections/${id}/finalize`, {
+        opensAt: new Date(rig.clock.ms).toISOString(),
+        closesAt: new Date(rig.clock.ms + DAY).toISOString(),
+      });
+      assert.equal(res.statusCode, 409, res.body);
+      assert.equal(errorOf(res).error, 'unknown_optional_option');
+      const { rows } = await rig.db.query(
+        'SELECT 1 FROM election_manifests WHERE election_id = $1',
+        [id],
+      );
+      assert.equal(rows.length, 0);
+    });
+  },
+);
+
+describe(
+  'federal election routes: trustees are config.trustees',
+  { skip: underHarness() ? false : 'run through npm test' },
+  () => {
+    // The default config's four trustees (DESIGN 8.2) on the six-tier fixture.
+    const FOUR = ['federal', 'team-a-observer', 'team-b-observer', 'auditor'];
+    const NAMES = [
+      'Federal election office',
+      'Team A observer',
+      'Team B observer',
+      'Independent auditor',
+    ];
+    const configure = (cfg: JurisdictionsConfig): JurisdictionsConfig => ({
+      ...cfg,
+      trustees: FOUR.map((id, i) => ({ id, name: NAMES[i]! })),
+    });
+    const ID = 'phase4-four';
+    let rig: ElectionsRig;
+    let authorization: string;
+    before(async () => {
+      rig = await startElectionsRig({ configure });
+      ({ authorization } = await rig.admin());
+    });
+    after(async () => {
+      await rig?.close();
+    });
+    const post = (url: string, body: unknown = {}) =>
+      rig.inject('POST', url, { authorization, body });
+    const keys = FOUR.map((id) => generateTrusteeKey(ID, id));
+
+    it('slots, uploads and finalize use exactly the four configured trustees', async () => {
+      assert.deepEqual(
+        listTrustees(rig.cfg).map((t) => t.id),
+        FOUR,
+      );
+      const created = await post('/elections', { electionId: ID });
+      assert.equal(created.statusCode, 201, created.body);
+      assert.deepEqual(
+        ElectionDetailSchema.parse(created.json()).trustees,
+        FOUR.map((trusteeId) => ({ trusteeId, key: null, uploadedAt: null })),
+      );
+      assert.equal((await post(`/elections/${ID}/start-ceremony`)).statusCode, 200);
+
+      // A tier id that is not a configured trustee, and a stranger, each with a valid PoK.
+      for (const id of ['aurora', 'pine', 'mallory']) {
+        const res = await post(`/elections/${ID}/trustees`, generateTrusteeKey(ID, id).json);
+        assert.equal(res.statusCode, 400, res.body);
+        assert.deepEqual(errorOf(res), {
+          error: 'unknown_trustee',
+          message: `${id} is not a configured trustee`,
+        });
+      }
+      const none = await rig.db.query('SELECT 1 FROM election_trustee_keys');
+      assert.equal(none.rows.length, 0);
+
+      // Uploaded in reverse order; finalize names the one still missing.
+      for (const k of [...keys].reverse().slice(0, 3)) {
+        const res = await post(`/elections/${ID}/trustees`, k.json);
+        assert.equal(res.statusCode, 201, res.body);
+      }
+      const window = {
+        opensAt: new Date(rig.clock.ms).toISOString(),
+        closesAt: new Date(rig.clock.ms + DAY).toISOString(),
+      };
+      const missing = await post(`/elections/${ID}/finalize`, window);
+      assert.equal(missing.statusCode, 409, missing.body);
+      assert.deepEqual(errorOf(missing), {
+        error: 'trustees_missing',
+        message: 'missing trustee keys: federal',
+      });
+      assert.equal((await post(`/elections/${ID}/trustees`, keys[0]!.json)).statusCode, 201);
+
+      const res = await post(`/elections/${ID}/finalize`, window);
+      assert.equal(res.statusCode, 201, res.body);
+      const d = ElectionDetailSchema.parse(res.json());
+      assert.deepEqual(
+        d.trustees.map((t) => t.trusteeId),
+        FOUR,
+      );
+      assert.deepEqual(
+        d.manifest!.manifest.trustees,
+        keys.map((k) => k.json),
+        'the manifest lists the four in config order',
+      );
+      const check = verifySignedManifest(d.manifest, manifestExpectations(rig.cfg, ID));
+      assert.ok(check.ok, JSON.stringify(check));
+      // The tiers (as trustees) are not what this config expects.
+      assert.deepEqual(manifestExpectations(rig.cfg, ID).trusteeIds, FOUR);
+      assert.notDeepEqual(
+        listTiers(rig.cfg).map((t) => t.id),
+        FOUR,
+      );
     });
   },
 );

@@ -13,6 +13,9 @@ import { TIER_ID_RE } from '../primitives.js';
 
 export const REPO_ROOT: string = fileURLToPath(new URL('../../../../', import.meta.url));
 export const DEFAULT_CONFIG_PATH: string = join(REPO_ROOT, 'config', 'jurisdictions.json');
+// The six-tier fixture every test loads (DESIGN 3). Never used by dev, demo, launcher, CLIs or the
+// web build.
+export const TEST_CONFIG_PATH: string = join(REPO_ROOT, 'config', 'jurisdictions.test.json');
 export const DEFAULT_KEYS_DIR: string = join(REPO_ROOT, 'keys');
 
 function readJson(path: string, what: string): unknown {

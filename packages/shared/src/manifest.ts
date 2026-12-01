@@ -74,9 +74,6 @@ export const ElectionManifestSchema = z
     const contestIds = unique(m.contests, (c) => c.contestId, ['contests'], 'contest id');
     m.contests.forEach((c, i) => {
       unique(c.options, (o) => o.optionId, ['contests', i, 'options'], 'option id');
-      const skips = c.options.filter((o) => o.optionId === 'skip').length;
-      if (skips !== 1)
-        issue(['contests', i, 'options'], 'contest must have exactly one "skip" option');
     });
     unique(m.ballotStyles, (s) => s.styleId, ['ballotStyles'], 'style id');
     unique(m.ballotStyles, (s) => s.countyId, ['ballotStyles'], 'style countyId');

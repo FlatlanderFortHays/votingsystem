@@ -2,3 +2,4 @@ package-lock.json
 *.md
 *.pdf
 web/dist
+web/src/map/counties.generated.ts

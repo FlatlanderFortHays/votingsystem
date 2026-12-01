@@ -30,6 +30,28 @@
   --error-bg: #fdecea;
   --error-border: #e39b95;
   --code-bg: #eef1f5;
+  --banner-h: 2rem;
+  --banner-bg: #8a1c12;
+  --banner-text: #ffffff;
+  /* map: sequential counts (n0 = zero ... n5 = most), tier statuses, context */
+  --map-n0: #eef3fb;
+  --map-n1: #c6dbef;
+  --map-n2: #9ecae1;
+  --map-n3: #6baed6;
+  --map-n4: #3182bd;
+  --map-n5: #08519c;
+  --map-none: #e4e6ea;
+  --map-context: #d9dce0;
+  --map-state-bg: #f0f1f3;
+  --map-line: #5b6470;
+  /* outer edge of the configured counties: at least 3:1 against the fills on both sides */
+  --map-edge: #4f5966;
+  --map-county-line: #ffffff;
+  --map-match: #4caf6d;
+  --map-behind: #e8b04a;
+  --map-mismatch: #d0453a;
+  --map-not-known: #b9c7da;
+  --map-unreachable: #7a6f8f;
   --mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
 }
 
@@ -55,6 +77,25 @@
     --error-bg: #3a1714;
     --error-border: #a0463f;
     --code-bg: #262b34;
+    --banner-bg: #ffb4a8;
+    --banner-text: #1b0a07;
+    --map-n0: #1c2633;
+    --map-n1: #1f3b5c;
+    --map-n2: #275d8c;
+    --map-n3: #3f80bb;
+    --map-n4: #73a7dd;
+    --map-n5: #b3d3f5;
+    --map-none: #2a2f37;
+    --map-context: #262a31;
+    --map-state-bg: #1a1e24;
+    --map-line: #9aa4b1;
+    --map-edge: #a9b2bd;
+    --map-county-line: #14171c;
+    --map-match: #3f9a5c;
+    --map-behind: #b9862a;
+    --map-mismatch: #c2473e;
+    --map-not-known: #4a5a72;
+    --map-unreachable: #6d6386;
   }
 }
 
@@ -62,10 +103,42 @@
   box-sizing: border-box;
 }
 
+/* a #fragment jump (the skip link) must not land under the fixed SIMULATION banner */
+html {
+  scroll-padding-top: var(--banner-h);
+}
+
 body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
+  /* room for the fixed SIMULATION banner */
+  padding-top: var(--banner-h);
+}
+
+.sim-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--banner-h);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--banner-bg);
+  color: var(--banner-text);
+  font-size: 0.92rem;
+  letter-spacing: 0.02em;
+  overflow: hidden;
+}
+
+.sim-banner p {
+  margin: 0;
+  padding: 0 1rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 a {
@@ -106,10 +179,10 @@ code,
 .skip-link {
   position: absolute;
   left: -9999px;
-  top: 0;
+  top: var(--banner-h);
   background: var(--surface);
   padding: 0.5rem 1rem;
-  z-index: 10;
+  z-index: 30;
 }
 
 .skip-link:focus {
@@ -696,4 +769,257 @@ fieldset.choice legend {
 
 .radio label {
   font-weight: 400;
+}
+
+/* ---- tables grouped by state ---- */
+
+.data-table .group-row th {
+  background: var(--code-bg);
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 700;
+  padding-top: 0.4rem;
+  padding-bottom: 0.4rem;
+}
+
+/* ---- county map (DESIGN 15) ---- */
+
+.map {
+  margin: 1rem 0 1.5rem;
+}
+
+.map-caption {
+  font-weight: 600;
+  margin-bottom: 0.4rem;
+}
+
+.map-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.map-state-fill {
+  fill: var(--map-state-bg);
+  stroke: none;
+}
+
+.map-context {
+  fill: var(--map-context);
+  stroke: var(--surface);
+  stroke-width: 0.8;
+}
+
+.map-county-edge {
+  fill: none;
+  stroke: var(--map-edge);
+  stroke-width: 3;
+  stroke-linejoin: round;
+}
+
+.map-county {
+  cursor: pointer;
+}
+
+.map-county path {
+  stroke: var(--map-county-line);
+  stroke-width: 1;
+}
+
+.map-county:hover path,
+.map-county-selected path {
+  stroke: var(--text);
+  stroke-width: 2.5;
+}
+
+.map-county:focus {
+  outline: none;
+}
+
+.map-county:focus-visible path {
+  stroke: var(--focus);
+  stroke-width: 4;
+}
+
+.map-overlay {
+  pointer-events: none;
+}
+
+.map-state-line {
+  fill: none;
+  stroke: var(--map-line);
+  stroke-width: 1.6;
+  stroke-dasharray: 6 3;
+}
+
+.map-label {
+  font-size: 12px;
+  font-weight: 600;
+  fill: var(--text);
+  stroke: var(--surface);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  paint-order: stroke;
+}
+
+.map-fill-n0 {
+  fill: var(--map-n0);
+}
+.map-fill-n1 {
+  fill: var(--map-n1);
+}
+.map-fill-n2 {
+  fill: var(--map-n2);
+}
+.map-fill-n3 {
+  fill: var(--map-n3);
+}
+.map-fill-n4 {
+  fill: var(--map-n4);
+}
+.map-fill-n5 {
+  fill: var(--map-n5);
+}
+.map-fill-none,
+.map-fill-not_deployed {
+  fill: var(--map-none);
+}
+.map-fill-match {
+  fill: var(--map-match);
+}
+.map-fill-behind {
+  fill: var(--map-behind);
+}
+.map-fill-mismatch {
+  fill: var(--map-mismatch);
+}
+.map-fill-not_known {
+  fill: var(--map-not-known);
+}
+.map-fill-unreachable {
+  fill: var(--map-unreachable);
+}
+
+.map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+  margin-top: 0.5rem;
+  font-size: 0.92rem;
+}
+
+.map-legend-title {
+  font-weight: 600;
+}
+
+.map-legend ul {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.9rem;
+  margin: 0;
+  padding: 0;
+}
+
+.map-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.map-swatch {
+  width: 1rem;
+  height: 1rem;
+  vertical-align: -0.15rem;
+}
+
+.map-swatch rect {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.map-selected {
+  min-height: 1.6em;
+  margin: 0.4rem 0;
+}
+
+.map-table summary,
+.sim-voters summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* ---- test controls (local simulator) ---- */
+
+.test-controls {
+  border-style: dashed;
+  border-width: 2px;
+}
+
+.sim-actions {
+  list-style: none;
+  padding: 0;
+  margin: 0.75rem 0;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.sim-actions .hint {
+  margin: 0.2rem 0 0;
+}
+
+.sim-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.sim-scale {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.sim-scale input {
+  width: 5rem;
+}
+
+.sim-job {
+  border-top: 1px solid var(--border);
+  margin-top: 0.75rem;
+  padding-top: 0.5rem;
+}
+
+.sim-job p {
+  margin: 0.3rem 0;
+}
+
+.sim-progress progress {
+  width: min(20rem, 60%);
+  vertical-align: middle;
+}
+
+.sim-code {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.9rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.5rem;
+}
+
+.sim-code-value {
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  background: var(--code-bg);
+  border-radius: 6px;
+  padding: 0.1rem 0.5rem;
+  user-select: all;
 }

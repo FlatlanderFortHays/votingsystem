@@ -7,7 +7,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { REPO_ROOT } from '@vs/shared/node';
+import { REPO_ROOT, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { testDb, underHarness } from '@vs/test-harness/env';
 import { bootstrapAdmin, bootstrapPrincipal, bootstrapRegistrar } from '../../src/auth/index.js';
 import { bindDatabaseToTier, createPool } from '../../src/index.js';
@@ -33,7 +33,15 @@ function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr:
   return new Promise((resolvePromise, reject) => {
     const child = spawn(
       process.execPath,
-      ['--import', 'tsx', join(REPO_ROOT, 'tools/admin/src/bootstrap.ts'), ...args],
+      // Always the six-tier fixture (pine, aurora, ...), never the default 19-tier config.
+      [
+        '--import',
+        'tsx',
+        join(REPO_ROOT, 'tools/admin/src/bootstrap.ts'),
+        ...args,
+        '--config',
+        TEST_CONFIG_PATH,
+      ],
       { cwd: REPO_ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     let stdout = '';

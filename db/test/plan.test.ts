@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import {
   APP_GROUP_ROLE,
   buildBootstrapPlan,
@@ -14,7 +14,7 @@ import {
   scramSha256Verifier,
 } from '../plan.js';
 
-const cfg = loadJurisdictionsConfig();
+const cfg = loadJurisdictionsConfig(TEST_CONFIG_PATH);
 const FLAGS = 'NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS';
 const FIXED_SALT = Uint8Array.from({ length: 16 }, (_, i) => i);
 

@@ -3,24 +3,27 @@ import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 import {
   ConfigError,
-  demoBallotStyleSpec,
+  countyContestIds,
   envSuffix,
   findTier,
   getTier,
+  listCounties,
   listCountyIds,
   listTiers,
+  listTrustees,
+  MAX_CONTESTS_PER_STYLE,
   parseJurisdictionsConfig,
   peersForCounty,
   stateOfCounty,
   webSettings,
   type JurisdictionsConfig,
 } from '../src/index.js';
-import { DEFAULT_CONFIG_PATH, loadJurisdictionsConfig } from '../src/node/index.js';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '../src/node/index.js';
 
-const RAW = JSON.parse(readFileSync(DEFAULT_CONFIG_PATH, 'utf8')) as Record<string, unknown>;
-const cfg = loadJurisdictionsConfig();
+const RAW = JSON.parse(readFileSync(TEST_CONFIG_PATH, 'utf8')) as Record<string, unknown>;
+const cfg = loadJurisdictionsConfig(TEST_CONFIG_PATH);
 
-// A deep copy of the repo config to break in one place.
+// A deep copy of the fixture config to break in one place.
 function variant(mutate: (c: JurisdictionsConfig) => void): unknown {
   const c = structuredClone(RAW) as unknown as JurisdictionsConfig;
   mutate(c);
@@ -36,10 +39,18 @@ function rejects(name: string, mutate: (c: JurisdictionsConfig) => void, pattern
   });
 }
 
-describe('repo config', () => {
-  test('parses', () => {
-    assert.equal(cfg.version, 1);
-    assert.equal(cfg.demoElection.electionId, 'demo-2026');
+function accepts(name: string, mutate: (c: JurisdictionsConfig) => void): void {
+  test(`accepts: ${name}`, () => {
+    assert.doesNotThrow(() => parseJurisdictionsConfig(variant(mutate)));
+  });
+}
+
+describe('fixture config', () => {
+  test('parses as version 2 with trustees and a ballot template', () => {
+    assert.equal(cfg.version, 2);
+    assert.equal(cfg.ballotTemplate.title, 'Demo General Election 2026');
+    assert.equal(cfg.ballotTemplate.contests.length, 6);
+    assert.equal('demoElection' in cfg, false);
   });
 
   test('listTiers order and kinds', () => {
@@ -81,6 +92,7 @@ describe('repo config', () => {
 
   test('envSuffix and webSettings', () => {
     assert.equal(envSuffix('new-york'), 'NEW_YORK');
+    assert.equal(envSuffix('little-river'), 'LITTLE_RIVER');
     assert.equal(envSuffix('pine'), 'PINE');
     assert.deepEqual(webSettings(cfg, 'dev'), {
       origin: 'http://localhost:5173',
@@ -89,19 +101,103 @@ describe('repo config', () => {
     assert.equal(webSettings(cfg, 'production').origin.startsWith('https://'), true);
   });
 
-  test('demoBallotStyleSpec for pine', () => {
-    const style = demoBallotStyleSpec(cfg, 'pine');
-    assert.equal(style.styleId, 'pine');
-    assert.equal(style.countyId, 'pine');
+  test('listCounties: config order with state, fips and population (null in the fixture)', () => {
+    assert.deepEqual(listCounties(cfg), [
+      {
+        id: 'pine',
+        name: 'Pine County',
+        stateId: 'aurora',
+        stateName: 'State of Aurora',
+        devPort: 8611,
+        fips: null,
+        population: null,
+      },
+      {
+        id: 'cedar',
+        name: 'Cedar County',
+        stateId: 'aurora',
+        stateName: 'State of Aurora',
+        devPort: 8612,
+        fips: null,
+        population: null,
+      },
+      {
+        id: 'harbor',
+        name: 'Harbor County',
+        stateId: 'borealis',
+        stateName: 'State of Borealis',
+        devPort: 8621,
+        fips: null,
+        population: null,
+      },
+    ]);
+    const withFips = parseJurisdictionsConfig(
+      variant((c) => {
+        c.states[1]!.counties[0]!.fips = '48113';
+        c.states[1]!.counties[0]!.population = 2614000;
+      }),
+    );
+    const harbor = listCounties(withFips).find((x) => x.id === 'harbor')!;
+    assert.equal(harbor.fips, '48113');
+    assert.equal(harbor.population, 2614000);
+  });
+
+  test('listTrustees: config order, as copies', () => {
+    const trustees = listTrustees(cfg);
     assert.deepEqual(
-      style.contests.map((c) => c.contestId),
-      ['president', 'governor-aurora', 'sheriff-pine'],
+      trustees.map((t) => t.id),
+      ['federal', 'aurora', 'pine', 'cedar', 'borealis', 'harbor'],
     );
-    assert.equal(
-      style.contests.reduce((n, c) => n + c.options.length, 0),
-      11,
+    assert.equal(trustees[0]!.name, 'Federal');
+    trustees[0]!.name = 'changed';
+    assert.equal(cfg.trustees[0]!.name, 'Federal');
+  });
+
+  test('countyContestIds: federal, state, county; ConfigError for an unknown county', () => {
+    assert.deepEqual(countyContestIds(cfg, 'pine'), [
+      'president',
+      'governor-aurora',
+      'sheriff-pine',
+    ]);
+    assert.deepEqual(countyContestIds(cfg, 'harbor'), [
+      'president',
+      'governor-borealis',
+      'sheriff-harbor',
+    ]);
+    assert.throws(() => countyContestIds(cfg, 'aurora'), ConfigError);
+    assert.throws(() => countyContestIds(cfg, 'nowhere'), ConfigError);
+  });
+
+  test('countyContestIds keeps template order within a level', () => {
+    const two = parseJurisdictionsConfig(
+      variant((c) => {
+        c.ballotTemplate.contests.push({
+          contestId: 'senate',
+          jurisdiction: 'federal',
+          title: 'Senate',
+          selections: 1,
+          options: [
+            { optionId: 'x', label: 'X' },
+            { optionId: 'y', label: 'Y' },
+          ],
+        });
+      }),
     );
-    assert.deepEqual(style.contests[0]?.options, ['rivers', 'summit', 'meadow', 'skip']);
+    assert.deepEqual(countyContestIds(two, 'cedar'), [
+      'president',
+      'senate',
+      'governor-aurora',
+      'sheriff-cedar',
+    ]);
+  });
+
+  test('the president contest has Skip as an ordinary option and one optional option', () => {
+    const president = cfg.ballotTemplate.contests.find((c) => c.contestId === 'president')!;
+    assert.deepEqual(
+      president.options.map((o) => o.optionId),
+      ['rivers', 'summit', 'meadow', 'skip', 'vale'],
+    );
+    assert.equal(president.options.at(-1)!.optional, true);
   });
 
   test('loadJurisdictionsConfig names the path on failure', () => {
@@ -113,6 +209,12 @@ describe('repo config', () => {
 });
 
 describe('superRefine rules', () => {
+  rejects('version 1', (c) => ((c as { version: number }).version = 1), /version/);
+  rejects(
+    'a v1 demoElection key',
+    (c) => Object.assign(c, { demoElection: { electionId: 'demo-2026' } }),
+    /demoElection|Unrecognized/i,
+  );
   rejects('federal id not "federal"', (c) => (c.federal.id = 'nation'), /federal\.id/);
   rejects(
     'duplicate tier id',
@@ -142,41 +244,141 @@ describe('superRefine rules', () => {
     (c) => (c.federal.database = `vote_${'x'.repeat(51)}`),
     /federal\.database/,
   );
-  test('accepts the longest database name', () => {
+  accepts('the longest database name', (c) => (c.federal.database = `vote_${'x'.repeat(50)}`));
+
+  // Trustees.
+  rejects(
+    'duplicate trustee id',
+    (c) => (c.trustees[1]!.id = 'federal'),
+    /trustees\.1\.id: duplicate trustee id "federal"/,
+  );
+  rejects('no trustees', (c) => (c.trustees = []), /trustees/);
+  rejects(
+    'too many trustees',
+    (c) => (c.trustees = Array.from({ length: 17 }, (_, i) => ({ id: `t${i}`, name: `T${i}` }))),
+    /trustees/,
+  );
+  rejects('trustee id with a dot', (c) => (c.trustees[0]!.id = 'a.b'), /trustees\.0\.id/);
+  rejects('trustee id with a slash', (c) => (c.trustees[0]!.id = 'a/b'), /trustees\.0\.id/);
+  accepts('trustees that are not tiers', (c) => {
+    c.trustees = [
+      { id: 'federal', name: 'Federal election office' },
+      { id: 'team-a-observer', name: 'Team A observer' },
+    ];
+  });
+
+  // Ballot template.
+  test('accepts: Skip is an ordinary option (contests without one)', () => {
     assert.doesNotThrow(() =>
-      parseJurisdictionsConfig(variant((c) => (c.federal.database = `vote_${'x'.repeat(50)}`))),
+      parseJurisdictionsConfig(
+        variant((c) => {
+          for (const contest of c.ballotTemplate.contests) {
+            contest.options = contest.options.filter((o) => o.optionId !== 'skip');
+          }
+        }),
+      ),
     );
   });
   rejects(
-    'missing skip option',
-    (c) => {
-      const contest = c.demoElection.contests[0]!;
-      contest.options = contest.options.filter((o) => o.optionId !== 'skip');
-    },
-    /exactly one "skip"/,
+    'duplicate option id',
+    (c) => (c.ballotTemplate.contests[0]!.options[1]!.optionId = 'rivers'),
+    /duplicate option id "rivers"/,
   );
   rejects(
-    'duplicate option id',
-    (c) => (c.demoElection.contests[0]!.options[1]!.optionId = 'rivers'),
+    'duplicate option id between a required and an optional option',
+    (c) => (c.ballotTemplate.contests[0]!.options[4]!.optionId = 'rivers'),
     /duplicate option id "rivers"/,
   );
   rejects(
     'duplicate contest id',
-    (c) => (c.demoElection.contests[2]!.contestId = 'governor-aurora'),
+    (c) => (c.ballotTemplate.contests[2]!.contestId = 'governor-aurora'),
     /duplicate contest id/,
   );
   rejects(
     'contest with unknown jurisdiction',
-    (c) => (c.demoElection.contests[5]!.jurisdiction = 'atlantis'),
+    (c) => (c.ballotTemplate.contests[5]!.jurisdiction = 'atlantis'),
     /unknown jurisdiction "atlantis"/,
   );
   rejects(
-    'county without a sheriff contest',
+    'fewer than two options that are not optional',
     (c) => {
-      c.demoElection.contests = c.demoElection.contests.filter((x) => x.jurisdiction !== 'cedar');
+      const contest = c.ballotTemplate.contests[1]!;
+      contest.options = [
+        { optionId: 'frost', label: 'Dana Frost' },
+        { optionId: 'glacier', label: 'Ellis Glacier', optional: true },
+      ];
     },
-    /county "cedar" needs exactly one county contest, found 0/,
+    /contest "governor-aurora" needs at least two options that are not optional/,
   );
+  accepts('optional: false counts as required', (c) => {
+    c.ballotTemplate.contests[1]!.options = [
+      { optionId: 'frost', label: 'Dana Frost', optional: false },
+      { optionId: 'glacier', label: 'Ellis Glacier' },
+    ];
+  });
+  rejects(
+    'an unknown key on a template option',
+    (c) => {
+      Object.assign(c.ballotTemplate.contests[0]!.options[0]!, { extra: 1 });
+    },
+    /ballotTemplate/,
+  );
+  rejects('an empty template title', (c) => (c.ballotTemplate.title = ''), /ballotTemplate\.title/);
+
+  // Contests per county ballot: 1 to MAX_CONTESTS_PER_STYLE.
+  accepts('a county with no county contest (only federal and state contests)', (c) => {
+    c.ballotTemplate.contests = c.ballotTemplate.contests.filter((x) => x.jurisdiction !== 'cedar');
+  });
+  rejects(
+    'a county with no contest at all',
+    (c) => {
+      c.ballotTemplate.contests = c.ballotTemplate.contests.filter(
+        (x) => !['federal', 'borealis', 'harbor'].includes(x.jurisdiction),
+      );
+    },
+    /county "harbor" has 0 contests on its ballot/,
+  );
+  rejects(
+    'a county with too many contests',
+    (c) => {
+      for (let i = 0; i < MAX_CONTESTS_PER_STYLE; i++) {
+        c.ballotTemplate.contests.push({
+          contestId: `extra-${i}`,
+          jurisdiction: 'pine',
+          title: `Extra ${i}`,
+          selections: 1,
+          options: [
+            { optionId: 'yes', label: 'Yes' },
+            { optionId: 'no', label: 'No' },
+          ],
+        });
+      }
+    },
+    /county "pine" has 19 contests on its ballot \(1 to 16 allowed\)/,
+  );
+
+  // County fips and population.
+  accepts('fips and population on a county', (c) => {
+    c.states[0]!.counties[0]!.fips = '48113';
+    c.states[0]!.counties[0]!.population = 2614000;
+  });
+  rejects(
+    'duplicate fips',
+    (c) => {
+      c.states[0]!.counties[0]!.fips = '48113';
+      c.states[1]!.counties[0]!.fips = '48113';
+    },
+    /states\.1\.counties\.0\.fips: duplicate fips "48113"/,
+  );
+  rejects('a four-digit fips', (c) => (c.states[0]!.counties[0]!.fips = '5091'), /fips/);
+  rejects('a population of 0', (c) => (c.states[0]!.counties[0]!.population = 0), /population/);
+  rejects(
+    'a fractional population',
+    (c) => (c.states[0]!.counties[0]!.population = 1.5),
+    /population/,
+  );
+  rejects('fips on a state', (c) => Object.assign(c.states[0]!, { fips: '48000' }), /states\.0/);
+
   rejects(
     'http production origin',
     (c) => (c.web.production.origin = 'http://example.test'),

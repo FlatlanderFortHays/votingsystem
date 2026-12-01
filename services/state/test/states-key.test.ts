@@ -14,7 +14,7 @@ import {
   parseServerEnv,
 } from '@vs/server-core';
 import { getTier } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { createStateRegistryExtension, loadStatesFpKey } from '../src/extension.js';
 
 describe('loadStatesFpKey', () => {
@@ -102,7 +102,7 @@ describe('loadStatesFpKey', () => {
   });
 
   it('a state tier without K_states cannot be created', () => {
-    const cfg = loadJurisdictionsConfig();
+    const cfg = loadJurisdictionsConfig(TEST_CONFIG_PATH);
     const identity = identityFromSecretKey('aurora', 'state', ed25519Keygen().secretKey);
     const env = parseServerEnv({
       TIER_ID: 'aurora',

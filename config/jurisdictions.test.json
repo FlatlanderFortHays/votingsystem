@@ -1,0 +1,244 @@
+{
+  "version": 2,
+  "web": {
+    "dev": {
+      "origin": "http://localhost:5173",
+      "rpId": "localhost"
+    },
+    "production": {
+      "origin": "https://votingsystem-61a.pages.dev",
+      "rpId": "votingsystem-61a.pages.dev"
+    }
+  },
+  "federal": {
+    "id": "federal",
+    "name": "Federal",
+    "database": "vote_federal",
+    "devPort": 8600,
+    "publicUrl": null,
+    "publicKey": "vgePbCNjOy_MLqFZPoRYmzrHIPY4iZk1GbqHEeKOxhI"
+  },
+  "states": [
+    {
+      "id": "aurora",
+      "name": "State of Aurora",
+      "database": "vote_state_aurora",
+      "devPort": 8610,
+      "publicUrl": null,
+      "publicKey": "GpnJcPuZLQelbaA5ZuGYpTv1jvKfFZQm2uzDK4BVRgc",
+      "counties": [
+        {
+          "id": "pine",
+          "name": "Pine County",
+          "database": "vote_county_pine",
+          "devPort": 8611,
+          "publicUrl": null,
+          "publicKey": "GrtXBzkXB6Vzi8swjBvtBO2ThiJUOUb4qKsINWx1HIY"
+        },
+        {
+          "id": "cedar",
+          "name": "Cedar County",
+          "database": "vote_county_cedar",
+          "devPort": 8612,
+          "publicUrl": null,
+          "publicKey": "9fgaK1HjBZvdCgncDMRx-9EqIWkLsJp2ZW9iY9-xTpY"
+        }
+      ]
+    },
+    {
+      "id": "borealis",
+      "name": "State of Borealis",
+      "database": "vote_state_borealis",
+      "devPort": 8620,
+      "publicUrl": null,
+      "publicKey": "NgDEPRN50YlsBTuMuTilwmW6EqkWfRSgMibCugM68KU",
+      "counties": [
+        {
+          "id": "harbor",
+          "name": "Harbor County",
+          "database": "vote_county_harbor",
+          "devPort": 8621,
+          "publicUrl": null,
+          "publicKey": "RFFEDpTEoaB1LVW_ntCCfGUU-5KoAXAg0iEFYa2Qv04"
+        }
+      ]
+    }
+  ],
+  "testDatabases": {
+    "county": "vote_test_county",
+    "state": "vote_test_state",
+    "federal": "vote_test_federal"
+  },
+  "trustees": [
+    {
+      "id": "federal",
+      "name": "Federal"
+    },
+    {
+      "id": "aurora",
+      "name": "State of Aurora"
+    },
+    {
+      "id": "pine",
+      "name": "Pine County"
+    },
+    {
+      "id": "cedar",
+      "name": "Cedar County"
+    },
+    {
+      "id": "borealis",
+      "name": "State of Borealis"
+    },
+    {
+      "id": "harbor",
+      "name": "Harbor County"
+    }
+  ],
+  "ballotTemplate": {
+    "title": "Demo General Election 2026",
+    "contests": [
+      {
+        "contestId": "president",
+        "jurisdiction": "federal",
+        "title": "President",
+        "selections": 1,
+        "options": [
+          {
+            "optionId": "rivers",
+            "label": "Alex Rivers"
+          },
+          {
+            "optionId": "summit",
+            "label": "Blair Summit"
+          },
+          {
+            "optionId": "meadow",
+            "label": "Casey Meadow"
+          },
+          {
+            "optionId": "skip",
+            "label": "Skip this contest"
+          },
+          {
+            "optionId": "vale",
+            "label": "Robin Vale",
+            "optional": true
+          }
+        ]
+      },
+      {
+        "contestId": "governor-aurora",
+        "jurisdiction": "aurora",
+        "title": "Governor of Aurora",
+        "selections": 1,
+        "options": [
+          {
+            "optionId": "frost",
+            "label": "Dana Frost"
+          },
+          {
+            "optionId": "glacier",
+            "label": "Ellis Glacier"
+          },
+          {
+            "optionId": "skip",
+            "label": "Skip this contest"
+          }
+        ]
+      },
+      {
+        "contestId": "governor-borealis",
+        "jurisdiction": "borealis",
+        "title": "Governor of Borealis",
+        "selections": 1,
+        "options": [
+          {
+            "optionId": "tundra",
+            "label": "Gray Tundra"
+          },
+          {
+            "optionId": "fjord",
+            "label": "Harper Fjord"
+          },
+          {
+            "optionId": "skip",
+            "label": "Skip this contest"
+          }
+        ]
+      },
+      {
+        "contestId": "sheriff-pine",
+        "jurisdiction": "pine",
+        "title": "Sheriff of Pine County",
+        "selections": 1,
+        "options": [
+          {
+            "optionId": "spruce",
+            "label": "Indy Spruce"
+          },
+          {
+            "optionId": "bark",
+            "label": "Jules Bark"
+          },
+          {
+            "optionId": "needle",
+            "label": "Kit Needle"
+          },
+          {
+            "optionId": "skip",
+            "label": "Skip this contest"
+          }
+        ]
+      },
+      {
+        "contestId": "sheriff-cedar",
+        "jurisdiction": "cedar",
+        "title": "Sheriff of Cedar County",
+        "selections": 1,
+        "options": [
+          {
+            "optionId": "timber",
+            "label": "Lane Timber"
+          },
+          {
+            "optionId": "grove",
+            "label": "Morgan Grove"
+          },
+          {
+            "optionId": "ridge",
+            "label": "Noel Ridge"
+          },
+          {
+            "optionId": "skip",
+            "label": "Skip this contest"
+          }
+        ]
+      },
+      {
+        "contestId": "sheriff-harbor",
+        "jurisdiction": "harbor",
+        "title": "Sheriff of Harbor County",
+        "selections": 1,
+        "options": [
+          {
+            "optionId": "pier",
+            "label": "Oakley Pier"
+          },
+          {
+            "optionId": "tide",
+            "label": "Parker Tide"
+          },
+          {
+            "optionId": "anchor",
+            "label": "Quinn Anchor"
+          },
+          {
+            "optionId": "skip",
+            "label": "Skip this contest"
+          }
+        ]
+      }
+    ]
+  }
+}

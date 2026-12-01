@@ -9,6 +9,7 @@ import {
   SeqSchema,
   StyleIdSchema,
   TierIdSchema,
+  TrusteeIdSchema,
 } from './primitives.js';
 
 // Wire shapes must match packages/crypto/src/ballot/types.ts exactly (a type test checks both ways).
@@ -51,7 +52,7 @@ export const EncryptedBallotSchema = z.strictObject({
 export const SchnorrProofSchema = z.strictObject({ a: B64u32Schema, z: B64u32Schema });
 
 export const TrusteePublicKeySchema = z.strictObject({
-  trusteeId: TierIdSchema,
+  trusteeId: TrusteeIdSchema,
   publicKey: B64u32Schema,
   pok: SchnorrProofSchema,
 });
@@ -63,7 +64,7 @@ export const DecryptionProofSchema = z.strictObject({
 });
 
 export const DecryptionShareSchema = z.strictObject({
-  trusteeId: TierIdSchema,
+  trusteeId: TrusteeIdSchema,
   countyId: TierIdSchema,
   contestId: ContestIdSchema,
   optionId: OptionIdSchema,

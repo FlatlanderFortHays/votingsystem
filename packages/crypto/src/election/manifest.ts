@@ -3,15 +3,19 @@
 // the trustee CLI run against the federal key pinned in config. Browser-safe: no Node APIs.
 import {
   ConfigError,
-  demoBallotStyleSpec,
+  countyContestIds,
   ElectionManifestSchema,
   listCountyIds,
   listTiers,
+  listTrustees,
+  matchTemplateContests,
   SignedManifestSchema,
+  templateContests,
+  type BallotTemplateContest,
   type ElectionManifest,
   type JurisdictionsConfig,
   type ManifestBallotStyle,
-  type ManifestContest,
+  type OptionRef,
   type SignedManifest,
   type TierPublicKey,
   type TrusteePublicKeyWire,
@@ -32,6 +36,7 @@ export type ManifestErrorCode =
   | 'config_incomplete' // a tier public key in config is null
   | 'trustees_mismatch' // trustee ids are not exactly the configured ones
   | 'invalid_trustee_key' // combineJointKey refused a key (PoK, duplicate, identity)
+  | 'unknown_optional_option' // includeOptional names something the template cannot include
   | 'invalid_manifest'; // the result does not parse (e.g. opensAt >= closesAt)
 
 export class ManifestError extends Error {
@@ -48,10 +53,10 @@ export class ManifestError extends Error {
 export interface ManifestExpectations {
   electionId: string;
   federalPublicKey: string; // cfg.federal.publicKey: the pinned key
-  title: string; // cfg.demoElection.title
-  contests: ManifestContest[]; // cfg.demoElection.contests, same order and fields
-  ballotStyles: ManifestBallotStyle[]; // one per county, listCountyIds order
-  trusteeIds: string[]; // listTiers(cfg) ids, in that order (n-of-n, one per office)
+  title: string; // cfg.ballotTemplate.title
+  template: readonly BallotTemplateContest[]; // cfg.ballotTemplate.contests (optional flags kept)
+  ballotStyles: ManifestBallotStyle[]; // one per county, listCountyIds order, contestIds = countyContestIds
+  trusteeIds: string[]; // cfg.trustees ids, config order (n-of-n)
   tierPublicKeys: TierPublicKey[]; // listTiers(cfg) order: { tierId, publicKey }
 }
 
@@ -70,20 +75,17 @@ export function manifestExpectations(
   return {
     electionId,
     federalPublicKey,
-    title: cfg.demoElection.title,
-    contests: cfg.demoElection.contests.map((c) => ({
-      contestId: c.contestId,
-      jurisdiction: c.jurisdiction,
-      title: c.title,
-      selections: c.selections,
-      options: c.options.map((o) => ({ optionId: o.optionId, label: o.label })),
+    title: cfg.ballotTemplate.title,
+    template: cfg.ballotTemplate.contests.map((c) => ({
+      ...c,
+      options: c.options.map((o) => ({ ...o })),
     })),
     ballotStyles: listCountyIds(cfg).map((c) => ({
       styleId: c,
       countyId: c,
-      contestIds: demoBallotStyleSpec(cfg, c).contests.map((x) => x.contestId),
+      contestIds: countyContestIds(cfg, c),
     })),
-    trusteeIds: tiers.map((t) => t.id),
+    trusteeIds: listTrustees(cfg).map((t) => t.id),
     tierPublicKeys,
   };
 }
@@ -98,7 +100,8 @@ function issuesText(error: {
 
 /**
  * The manifest federal signs (D§7 step 3). Throws ManifestError. `trustees` may come in any order;
- * the manifest lists them in config order, as { trusteeId, publicKey, pok } copies.
+ * the manifest lists them in config.trustees order, as { trusteeId, publicKey, pok } copies. The
+ * contests are the ballot template with exactly the `includeOptional` optional options kept.
  */
 export function buildManifest(
   cfg: JurisdictionsConfig,
@@ -107,6 +110,7 @@ export function buildManifest(
     opensAt: string;
     closesAt: string;
     trustees: readonly TrusteePublicKeyWire[];
+    includeOptional?: readonly OptionRef[]; // default []
   },
 ): ElectionManifest {
   let exp: ManifestExpectations;
@@ -114,6 +118,16 @@ export function buildManifest(
     exp = manifestExpectations(cfg, input.electionId);
   } catch (error) {
     if (error instanceof ConfigError) throw new ManifestError('config_incomplete', error.message);
+    throw error;
+  }
+
+  let contests: ElectionManifest['contests'];
+  try {
+    contests = templateContests(exp.template, input.includeOptional ?? []);
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      throw new ManifestError('unknown_optional_option', error.message);
+    }
     throw error;
   }
 
@@ -157,7 +171,7 @@ export function buildManifest(
     title: exp.title,
     opensAt: input.opensAt,
     closesAt: input.closesAt,
-    contests: exp.contests,
+    contests,
     ballotStyles: exp.ballotStyles,
     trustees,
     jointKey,
@@ -272,8 +286,9 @@ export function verifySignedManifest(
     if (!sameJson(manifest.title, expected.title)) {
       return { ok: false, reason: 'title_mismatch', detail: 'the title differs from config' };
     }
-    if (!sameJson(manifest.contests, expected.contests)) {
-      return { ok: false, reason: 'contests_mismatch', detail: 'the contests differ from config' };
+    const contestsMatch = matchTemplateContests(expected.template, manifest.contests);
+    if (!contestsMatch.ok) {
+      return { ok: false, reason: 'contests_mismatch', detail: contestsMatch.detail };
     }
     if (!sameJson(manifest.ballotStyles, expected.ballotStyles)) {
       return {

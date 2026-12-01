@@ -1,5 +1,4 @@
-import type { BallotStyleSpec } from './ballot.js';
-import { ConfigError, type JurisdictionsConfig } from './config.js';
+import { ConfigError, type JurisdictionsConfig, type TrusteeConfig } from './config.js';
 import type { TierKind } from './primitives.js';
 
 export interface TierInfo {
@@ -97,17 +96,45 @@ export function webSettings(
   return { origin: w.origin, rpId: w.rpId };
 }
 
-// Demo ballot style: styleId = countyId; contests in level order federal, state, county.
-export function demoBallotStyleSpec(cfg: JurisdictionsConfig, countyId: string): BallotStyleSpec {
-  const stateId = stateOfCounty(cfg, countyId);
-  const contests = [cfg.federal.id, stateId, countyId].flatMap((jurisdiction) =>
-    cfg.demoElection.contests
-      .filter((c) => c.jurisdiction === jurisdiction)
-      .map((c) => ({
-        contestId: c.contestId,
-        selections: c.selections,
-        options: c.options.map((o) => o.optionId),
-      })),
+export interface CountyInfo {
+  id: string;
+  name: string;
+  stateId: string;
+  stateName: string;
+  devPort: number;
+  fips: string | null; // the map (DESIGN 15); null in the test fixture
+  population: number | null; // simulated-voter scaling (DESIGN 20); null in the test fixture
+}
+
+/** Every county in config order (states in config order). */
+export function listCounties(cfg: JurisdictionsConfig): CountyInfo[] {
+  return cfg.states.flatMap((state) =>
+    state.counties.map((county): CountyInfo => ({
+      id: county.id,
+      name: county.name,
+      stateId: state.id,
+      stateName: state.name,
+      devPort: county.devPort,
+      fips: county.fips ?? null,
+      population: county.population ?? null,
+    })),
   );
-  return { styleId: countyId, countyId, contests };
+}
+
+/** config.trustees, config order (the manifest's order), as copies. */
+export function listTrustees(cfg: JurisdictionsConfig): TrusteeConfig[] {
+  return cfg.trustees.map((t) => ({ id: t.id, name: t.name }));
+}
+
+/**
+ * The contest ids on a county's ballot: contests whose jurisdiction is federal, then its state,
+ * then the county itself; template order within a level. ConfigError for an unknown county.
+ */
+export function countyContestIds(cfg: JurisdictionsConfig, countyId: string): string[] {
+  const stateId = stateOfCounty(cfg, countyId);
+  return [cfg.federal.id, stateId, countyId].flatMap((jurisdiction) =>
+    cfg.ballotTemplate.contests
+      .filter((c) => c.jurisdiction === jurisdiction)
+      .map((c) => c.contestId),
+  );
 }

@@ -1,12 +1,14 @@
 // web/src/lib/election.ts (Phase 3 spec 14.2, 16.4): trustee .pub.json parsing (a secret share is
 // refused before anything is sent; S15: a key without a valid PoK for this election is refused),
 // the browser's own verification of federal's manifest and lifecycle records against the pinned
-// key, the six-tier rows, and the small formatting helpers.
+// key, the every-tier rows and their grouping by state, config.trustees (Phase 4a: trustees are
+// their own list, not the tiers), the create form's helpers, and the small formatting helpers.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   ElectionDetailSchema,
   listTiers,
+  listTrustees,
   type ElectionDetail,
   type ElectionRecord,
   type JurisdictionsConfig,
@@ -28,15 +30,22 @@ import {
 import { bytesToB64u, ed25519Keygen } from '@vs/crypto/ledger';
 import { ApiError } from '../src/lib/api.js';
 import {
+  countyStatuses,
   federalStateView,
+  includedOptionsText,
   isoToLocalInput,
   localInputToIso,
+  optionalOptionChoices,
   parseTrusteeKeyFile,
   recordRows,
   shortHash,
+  suggestElectionId,
   tierRow,
+  tierRowGroups,
+  trusteeName,
   verifyFederalDetail,
   type FederalVerification,
+  type TierRow,
 } from '../src/lib/election.js';
 import { TierNotDeployedError } from '../src/lib/tiers.js';
 import { cfg as repoCfg } from './helpers.js';
@@ -65,7 +74,8 @@ function testConfig(): { cfg: JurisdictionsConfig; federal: TaggedSigner } {
 
 const { cfg, federal } = testConfig();
 const tierIds = listTiers(cfg).map((t) => t.id);
-const trusteePairs = tierIds.map((id) => generateTrusteeKey(ELECTION, id));
+const trusteeIds = listTrustees(cfg).map((t) => t.id);
+const trusteePairs = trusteeIds.map((id) => generateTrusteeKey(ELECTION, id));
 const trusteeKeys: TrusteePublicKeyWire[] = trusteePairs.map((k) => k.json);
 
 const manifest = buildManifest(cfg, {
@@ -101,7 +111,8 @@ function detailWith(
   const last = recs[recs.length - 1]!.record;
   return ElectionDetailSchema.parse({
     electionId: ELECTION,
-    title: cfg.demoElection.title,
+    title: cfg.ballotTemplate.title,
+    includeOptional: [],
     state: last.to,
     createdAt: recs[0]!.record.at,
     updatedAt: last.at,
@@ -410,6 +421,158 @@ describe('tierRow', () => {
     const nd = tierRow(cfg, pine, fed, { ok: false, error: new TierNotDeployedError(pine) });
     assert.equal(nd.status, 'not_deployed');
     assert.equal(nd.state, null);
+  });
+});
+
+describe('trustees are config.trustees, not the tiers', () => {
+  // The default config's shape: four named trustees, none of them a state or county tier.
+  const fourCfg = structuredClone(cfg);
+  fourCfg.trustees = [
+    { id: 'federal', name: 'Federal election office' },
+    { id: 'team-a-observer', name: 'Team A observer' },
+    { id: 'team-b-observer', name: 'Team B observer' },
+    { id: 'auditor', name: 'Independent auditor' },
+  ];
+
+  it('accepts a configured trustee and refuses a tier id that is not one', () => {
+    const observer = generateTrusteeKey(ELECTION, 'team-a-observer').json;
+    assert.deepEqual(parseTrusteeKeyFile(fourCfg, ELECTION, JSON.stringify(observer)), {
+      ok: true,
+      key: observer,
+    });
+    for (const id of ['aurora', 'pine', 'mallory']) {
+      const k = generateTrusteeKey(ELECTION, id).json;
+      const r = parseTrusteeKeyFile(fourCfg, ELECTION, JSON.stringify(k));
+      assert.equal(!r.ok && r.code, 'unknown_trustee', id);
+    }
+  });
+
+  it('names trustees from config.trustees', () => {
+    assert.equal(trusteeName(fourCfg, 'auditor'), 'Independent auditor');
+    assert.equal(trusteeName(fourCfg, 'aurora'), 'aurora');
+  });
+
+  it('verifies a manifest whose trustees are the four, in config order', () => {
+    const keys = fourCfg.trustees.map((t) => generateTrusteeKey(ELECTION, t.id).json);
+    const m = buildManifest(fourCfg, {
+      electionId: ELECTION,
+      opensAt: OPENS,
+      closesAt: CLOSES,
+      trustees: keys,
+    });
+    assert.deepEqual(
+      m.trustees.map((t) => t.trusteeId),
+      fourCfg.trustees.map((t) => t.id),
+    );
+    const v = verifyFederalDetail(fourCfg, detailWith(records(2), signManifest(m, federal)));
+    // records(2) were built for the fixture manifest's hash, but they carry none before OPEN.
+    assert.ok(v.manifest?.ok);
+  });
+});
+
+describe('optional ballot options', () => {
+  it('verifies a manifest that includes an optional option (vale)', () => {
+    const m = buildManifest(cfg, {
+      electionId: ELECTION,
+      opensAt: OPENS,
+      closesAt: CLOSES,
+      trustees: trusteeKeys,
+      includeOptional: [{ contestId: 'president', optionId: 'vale' }],
+    });
+    const president = m.contests.find((c) => c.contestId === 'president');
+    assert.ok(president?.options.some((o) => o.optionId === 'vale'));
+    const v = verifyFederalDetail(cfg, detailWith(records(2), signManifest(m, federal)));
+    assert.ok(v.manifest?.ok);
+  });
+
+  it('refuses a manifest with an option the template does not have', () => {
+    const tampered = structuredClone(manifest);
+    tampered.contests[0]!.options.push({ optionId: 'mallory', label: 'Mallory' });
+    const v = verifyFederalDetail(cfg, detailWith(records(2), signManifest(tampered, federal)));
+    assert.equal(v.manifest?.ok === false && v.manifest.reason, 'contests_mismatch');
+  });
+
+  it('offers one checkbox per optional option, labelled with its contest', () => {
+    const choices = optionalOptionChoices(cfg.ballotTemplate.contests);
+    assert.deepEqual(choices, [
+      {
+        contestId: 'president',
+        optionId: 'vale',
+        key: 'president/vale',
+        label: 'Robin Vale (President)',
+      },
+    ]);
+    const teamC = optionalOptionChoices([
+      {
+        contestId: 'president',
+        jurisdiction: 'federal',
+        title: 'President',
+        selections: 1,
+        options: [
+          { optionId: 'team-a', label: 'Team A' },
+          { optionId: 'team-b', label: 'Team B' },
+          { optionId: 'team-c', label: 'Team C', optional: true },
+        ],
+      },
+    ]);
+    assert.equal(teamC[0]?.label, 'Team C (President)');
+    assert.equal(includedOptionsText(cfg.ballotTemplate.contests, []), 'None');
+    assert.equal(
+      includedOptionsText(cfg.ballotTemplate.contests, [
+        { contestId: 'president', optionId: 'vale' },
+      ]),
+      'Robin Vale (President)',
+    );
+  });
+
+  it('suggests election-YYYYMMDD-HHMMSS in UTC', () => {
+    assert.equal(
+      suggestElectionId(new Date('2026-12-01T09:05:07.900Z')),
+      'election-20261201-090507',
+    );
+  });
+});
+
+describe('tierRowGroups and countyStatuses', () => {
+  const rowOf = (tierId: string, status: TierRow['status']): TierRow => ({
+    tierId,
+    name: tierId,
+    kind: 'county',
+    state: null,
+    manifestHash: null,
+    recordSeq: null,
+    boardSeq: null,
+    status,
+    problem: null,
+  });
+
+  it('groups Federal, then each state followed by its counties, in config order', () => {
+    const rows = [...tierIds].reverse().map((id) => rowOf(id, 'match'));
+    const groups = tierRowGroups(cfg, rows);
+    assert.deepEqual(
+      groups.map((g) => g.label),
+      ['Federal', ...cfg.states.map((s) => s.name)],
+    );
+    assert.deepEqual(
+      groups.flatMap((g) => g.rows.map((r) => r.tierId)),
+      tierIds,
+    );
+    assert.deepEqual(
+      groups[1]?.rows.map((r) => r.tierId),
+      [cfg.states[0]!.id, ...cfg.states[0]!.counties.map((c) => c.id)],
+    );
+    assert.deepEqual(
+      tierRowGroups(cfg, [rowOf('pine', 'match')]).map((g) => g.id),
+      [cfg.states[0]!.id],
+    );
+  });
+
+  it('maps county tiers only to their status', () => {
+    const rows = tierIds.map((id) => rowOf(id, id === 'pine' ? 'mismatch' : 'match'));
+    const m = countyStatuses(cfg, rows);
+    assert.deepEqual([...m.keys()], ['pine', 'cedar', 'harbor']);
+    assert.equal(m.get('pine'), 'mismatch');
+    assert.equal(m.get('federal'), undefined);
   });
 });
 

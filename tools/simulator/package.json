@@ -1,0 +1,29 @@
+{
+  "name": "@vs/simulator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "14.1.0",
+    "@vs/crypto": "*",
+    "@vs/identities": "*",
+    "@vs/shared": "*",
+    "@vs/trustee": "*",
+    "@vs/virtual-authenticator": "*",
+    "fastify": "5.12.8",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@vs/e2e": "*",
+    "@vs/test-harness": "*"
+  }
+}

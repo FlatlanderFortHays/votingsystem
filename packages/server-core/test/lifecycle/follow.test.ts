@@ -4,6 +4,9 @@
 // Refusals: forged, tampered, regressed, replayed, gapped and unchained records; forged or
 // inconsistent manifests (THREAT_MODEL S15: a trustee key without a valid proof of knowledge);
 // equivocation (record_conflict, manifest_conflict). Nothing refused is ever written.
+// Phase 4a: the manifest's contests must be the ballot template with some subset of the optional
+// options removed (an included optional option is accepted; an extra, relabelled, reordered or
+// missing required option is contests_mismatch), and its trustees are config.trustees.
 import assert from 'node:assert/strict';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -16,8 +19,11 @@ import {
 } from '@vs/crypto/election';
 import {
   getTier,
+  listTrustees,
+  parseJurisdictionsConfig,
   SignedElectionRecordSchema,
   type ElectionManifest,
+  type ManifestContest,
   type JurisdictionsConfig,
   type SignedManifest,
 } from '@vs/shared';
@@ -571,6 +577,107 @@ describe('election follow loop', { skip: underHarness() ? false : 'run through n
       }),
     );
     assertRefused(r, f, { what: 'manifest', reason: 'joint_key_mismatch' });
+  });
+
+  // ---- the ballot template: some subset of the optional options, nothing else ----
+
+  const VALE = { contestId: 'president', optionId: 'vale' };
+  const presidentOf = (m: ElectionManifest): ManifestContest => {
+    const c = m.contests.find((x) => x.contestId === 'president');
+    if (c === undefined) throw new Error('fixture has no president contest');
+    return c;
+  };
+
+  it('accepts and stores a manifest that includes an optional option', async () => {
+    const f = await fresh('county');
+    const s = sim();
+    s.includeOptional = [VALE];
+    s.advanceTo('OPEN');
+    serve(s.detail());
+    const r = await sync(f);
+    assert.deepEqual(r.refused, []);
+    assert.deepEqual(await boardSummary(f.pool), FULL_OPEN_BOARD);
+    const head = await readElectionHead(f.pool, ELECTION_ID);
+    assert.equal(head?.state, 'OPEN');
+    assert.deepEqual(head?.manifest?.signed, s.manifest);
+    assert.deepEqual(
+      presidentOf(head!.manifest!.signed.manifest).options.map((o) => o.optionId),
+      ['rivers', 'summit', 'meadow', 'skip', 'vale'],
+    );
+  });
+
+  it('accepts and stores a manifest without the optional option', async () => {
+    const f = await fresh('county');
+    const s = sim().advanceTo('OPEN');
+    await catchUp(f, s);
+    const head = await readElectionHead(f.pool, ELECTION_ID);
+    assert.deepEqual(
+      presidentOf(head!.manifest!.signed.manifest).options.map((o) => o.optionId),
+      ['rivers', 'summit', 'meadow', 'skip'],
+    );
+  });
+
+  const contestCases: [string, (m: ElectionManifest) => void][] = [
+    [
+      'an option not in the template',
+      (m) => void presidentOf(m).options.push({ optionId: 'mallory', label: 'Mallory' }),
+    ],
+    ['a missing required option', (m) => void presidentOf(m).options.splice(1, 1)],
+    ['a relabelled option', (m) => void (presidentOf(m).options[0]!.label = 'Someone Else')],
+    ['reordered options', (m) => void presidentOf(m).options.reverse()],
+    [
+      'a relabelled optional option',
+      (m) => void presidentOf(m).options.push({ optionId: 'vale', label: 'Robin Vail' }),
+    ],
+    [
+      'an optional option out of template order',
+      (m) => void presidentOf(m).options.unshift({ optionId: 'vale', label: 'Robin Vale' }),
+    ],
+    ['a retitled contest', (m) => void (presidentOf(m).title = 'Supreme Leader')],
+  ];
+  for (const [what, change] of contestCases) {
+    it(`refuses a manifest with ${what} (contests_mismatch), nothing stored`, async () => {
+      const { f, r } = await manifestCase((s) => reSigned(s, change));
+      assertRefused(r, f, { what: 'manifest', reason: 'contests_mismatch', seq: null });
+    });
+  }
+
+  it('trustees are config.trustees: a four-trustee follower refuses the tiers and accepts its four', async () => {
+    const FOUR = [
+      { id: 'federal', name: 'Federal election office' },
+      { id: 'team-a-observer', name: 'Team A observer' },
+      { id: 'team-b-observer', name: 'Team B observer' },
+      { id: 'auditor', name: 'Independent auditor' },
+    ];
+    const four = parseJurisdictionsConfig({ ...structuredClone(cfg), trustees: FOUR });
+
+    // A federal-signed manifest whose trustees are the six fixture trustees (the tier ids).
+    const f = await fresh('state', { cfg: four });
+    const s = sim().advanceTo('KEY_CEREMONY');
+    await catchUp(f, s);
+    s.finalize();
+    serve(s.detail());
+    const r = await sync(f);
+    assertRefused(r, f, { what: 'manifest', reason: 'trustees_mismatch' });
+    assert.equal((await lifecycleCounts(f.pool)).manifests, 0);
+
+    // Federal with the four: the manifest lists them in config order and is applied.
+    stub.details.clear();
+    const g = await fresh('county', { cfg: four });
+    const s4 = new FederalSim(four, federalKey, 'four-trustees').advanceTo('OPEN');
+    serve(s4.detail(), 'four-trustees');
+    const r4 = await sync(g);
+    assert.deepEqual(r4.refused, []);
+    const head = await readElectionHead(g.pool, 'four-trustees');
+    assert.equal(head?.state, 'OPEN');
+    assert.deepEqual(
+      head?.manifest?.signed.manifest.trustees.map((t) => t.trusteeId),
+      listTrustees(four).map((t) => t.id),
+    );
+    assert.deepEqual(
+      listTrustees(four).map((t) => t.id),
+      ['federal', 'team-a-observer', 'team-b-observer', 'auditor'],
+    );
   });
 
   it('an OPEN record under a refused manifest is refused (manifest_mismatch)', async () => {

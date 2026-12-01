@@ -15,11 +15,13 @@ import {
   RegistrarActionResponseSchema,
   RegistrarQueueSchema,
   SessionViewSchema,
+  TierCountsSchema,
   TierElectionStatusSchema,
   VoterRegistrationViewSchema,
   type ApplicationCreated,
   type ApplicationStatusView,
   type AuthenticationResponseJson,
+  type CreateElectionRequestInput,
   type ElectionDetail,
   type ElectionList,
   type FinalizeManifestRequest,
@@ -36,6 +38,7 @@ import {
   type RegistrarRejectReason,
   type RegistrationResponseJson,
   type SessionView,
+  type TierCounts,
   type TierElectionStatus,
   type TrusteePublicKeyWire,
   type VoterRegistrationView,
@@ -64,11 +67,11 @@ export class ApiError extends Error {
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
 /** Structural view of a zod schema: only safeParse is used (web does not import zod itself). */
-interface Schema<T> {
+export interface Schema<T> {
   safeParse(data: unknown): { success: true; data: T } | { success: false };
 }
 
-interface CallOptions {
+export interface CallOptions {
   method: 'GET' | 'POST';
   body?: Record<string, unknown>;
   token?: string;
@@ -103,7 +106,8 @@ export async function errorFromResponse(res: Response): Promise<ApiError> {
   return new ApiError(res.status, code, message, parseRetryAfter(res.headers.get('retry-after')));
 }
 
-async function send<T>(
+/** Validates every answer with `schema`; any failure becomes an ApiError. Never logs. */
+export async function sendJson<T>(
   fetchFn: FetchLike,
   url: string,
   opts: CallOptions,
@@ -156,7 +160,7 @@ export function createApiClient(options: ApiClientOptions) {
   const county = <T>(countyId: string, path: string, opts: CallOptions, schema: Schema<T>) =>
     // tierBaseUrl may throw TierNotDeployedError; inside the async chain it becomes a rejection.
     Promise.resolve().then(() =>
-      send(fetchFn, `${tierBaseUrl(options.cfg, countyId, options.mode)}${path}`, opts, schema),
+      sendJson(fetchFn, `${tierBaseUrl(options.cfg, countyId, options.mode)}${path}`, opts, schema),
     );
   const id = (segment: string) => encodeURIComponent(segment);
   const FEDERAL = options.cfg.federal.id;
@@ -321,13 +325,16 @@ export function createApiClient(options: ApiClientOptions) {
         ElectionDetailSchema,
       );
     },
-    createElection(token: string, electionId?: string): Promise<ElectionDetail> {
-      return county(
-        FEDERAL,
-        '/elections',
-        { method: 'POST', body: electionId === undefined ? {} : { electionId }, token },
-        ElectionDetailSchema,
-      );
+    /** POST /elections: `{ electionId, includeOptional }` (DESIGN 7 step 1). */
+    createElection(token: string, request: CreateElectionRequestInput): Promise<ElectionDetail> {
+      const body: Record<string, unknown> = { electionId: request.electionId };
+      if (request.includeOptional !== undefined) {
+        body.includeOptional = request.includeOptional.map((r) => ({
+          contestId: r.contestId,
+          optionId: r.optionId,
+        }));
+      }
+      return county(FEDERAL, '/elections', { method: 'POST', body, token }, ElectionDetailSchema);
     },
     startCeremony(token: string, electionId: string): Promise<ElectionDetail> {
       return county(
@@ -390,6 +397,13 @@ export function createApiClient(options: ApiClientOptions) {
         { method: 'GET' },
         TierElectionStatusSchema,
       );
+    },
+
+    // ---- every tier: public counts (DESIGN 11.4, 14) ----
+    /** GET /counts[?election=<id>]: registered voters per county (federal: null), ballots. */
+    tierCounts(tierId: string, electionId?: string): Promise<TierCounts> {
+      const query = electionId === undefined ? '' : `?election=${id(electionId)}`;
+      return county(tierId, `/counts${query}`, { method: 'GET' }, TierCountsSchema);
     },
   };
 }

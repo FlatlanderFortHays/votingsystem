@@ -1,5 +1,6 @@
-// trustee:keygen (Phase 3 spec 13.2, 16.3; DESIGN 8.2): one trustee or all six (one custodian in
-// the demo, THREAT_MODEL R-11). Share files parse, match their public key and are owner-only; the
+// trustee:keygen (Phase 3 spec 13.2, 16.3; DESIGN 8.2): one trustee or all of config.trustees (one
+// custodian in the demo, THREAT_MODEL R-11). Trustee ids come from config.trustees, never the tiers
+// (Phase 4a): with a four-trustee config a tier id is refused. Share files parse, match their public key and are owner-only; the
 // public files carry a valid proof of knowledge (S15); nothing is ever overwritten; and the secret
 // scalar never reaches stdout or stderr.
 import assert from 'node:assert/strict';
@@ -9,17 +10,25 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { decodeScalar, encodePoint, mulBase, verifyTrusteePublicKey } from '@vs/crypto/ballot';
 import {
-  listTiers,
+  listTrustees,
   TrusteePublicKeySchema,
   TrusteeShareFileSchema,
   type TrusteeShareFile,
 } from '@vs/shared';
-import { DEFAULT_CONFIG_PATH, loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { runKeygen } from '../src/cli.js';
 
 const ELECTION = 'demo-2026';
 const FIXED = new Date('2026-12-01T12:00:00.000Z');
-const TRUSTEES = listTiers(loadJurisdictionsConfig(DEFAULT_CONFIG_PATH)).map((t) => t.id);
+const FIXTURE = loadJurisdictionsConfig(TEST_CONFIG_PATH);
+const TRUSTEES = listTrustees(FIXTURE).map((t) => t.id);
+// The default config's four trustees (DESIGN 8.2): none of them is a tier id except federal.
+const FOUR = [
+  { id: 'federal', name: 'Federal election office' },
+  { id: 'team-a-observer', name: 'Team A observer' },
+  { id: 'team-b-observer', name: 'Team B observer' },
+  { id: 'auditor', name: 'Independent auditor' },
+];
 
 interface Run {
   code: number;
@@ -27,11 +36,15 @@ interface Run {
   err: string[];
 }
 
+/** Runs keygen against the fixture config unless argv names another --config. */
 async function keygen(argv: string[]): Promise<Run> {
   const out: string[] = [];
   const err: string[] = [];
+  const args = argv.some((a) => a === '--config' || a.startsWith('--config='))
+    ? argv
+    : [...argv, '--config', TEST_CONFIG_PATH];
   const code = await runKeygen(
-    argv,
+    args,
     (l) => out.push(l),
     (l) => err.push(l),
     { now: () => FIXED },
@@ -128,7 +141,7 @@ describe('trustee:keygen', () => {
     assertNoSecret(r, [share.secretScalar]);
   });
 
-  it('--all: six trustees in config order, distinct keys, no secret printed (R-11)', async () => {
+  it('--all: the six fixture trustees in config order, distinct keys, no secret printed (R-11)', async () => {
     const dir = join(tmp, 'all');
     const r = await keygen(['--election', ELECTION, '--all', '--out', dir]);
     assert.equal(r.code, 0, r.err.join('\n'));
@@ -210,13 +223,16 @@ describe('trustee:keygen', () => {
       { argv: ['--election', 'a'.repeat(65), '--trustee', 'pine'], err: /invalid election id/ },
       {
         argv: ['--election', ELECTION, '--trustee', 'atlantis'],
-        err: /unknown trustee "atlantis"/,
+        err: /"atlantis" is not a configured trustee/,
       },
       {
         argv: ['--election', ELECTION, '--trustee', 'pine', '--all'],
         err: /--trustee and --all cannot be combined/,
       },
-      { argv: ['--election', ELECTION], err: /one of --trustee <tierId> or --all is required/ },
+      {
+        argv: ['--election', ELECTION],
+        err: /one of --trustee <trusteeId> or --all is required/,
+      },
       { argv: ['--election', ELECTION, '--all', '--bogus'], err: /usage: npm run trustee:keygen/ },
       { argv: ['--election', ELECTION, '--all', 'extra'], err: /usage: npm run trustee:keygen/ },
       {
@@ -232,5 +248,65 @@ describe('trustee:keygen', () => {
       assert.ok(r.err.every((l) => l.startsWith('trustee:keygen:') || l.startsWith('usage:')));
     }
     assert.deepEqual(await listDir(dir), []);
+  });
+  it('trustees come from config.trustees: --all writes exactly the four, a tier id is refused', async () => {
+    const cfgPath = join(tmp, 'four-trustees.json');
+    await writeFile(cfgPath, JSON.stringify({ ...structuredClone(FIXTURE), trustees: FOUR }));
+    const four = FOUR.map((t) => t.id);
+
+    const dir = join(tmp, 'four');
+    const r = await keygen(['--election', ELECTION, '--all', '--out', dir, '--config', cfgPath]);
+    assert.equal(r.code, 0, r.err.join('\n'));
+    assert.deepEqual(
+      r.out.filter((l) => l.startsWith('Trustee ')),
+      four.map((id) => `Trustee ${id}, election ${ELECTION}:`),
+    );
+    assert.deepEqual(
+      await listDir(dir),
+      four.flatMap((id) => [`${id}.pub.json`, `${id}.share.json`]).sort(),
+    );
+    for (const id of four) {
+      const pub = TrusteePublicKeySchema.parse(
+        JSON.parse(await readFile(join(dir, `${id}.pub.json`), 'utf8')),
+      );
+      assert.equal(pub.trusteeId, id);
+      assert.equal(verifyTrusteePublicKey(ELECTION, pub), true);
+    }
+    assertNoSecret(r, await secretsIn(dir));
+
+    // A tier id that is not a configured trustee is refused, and nothing is written.
+    const other = join(tmp, 'four-tier');
+    for (const id of ['aurora', 'pine', 'mallory']) {
+      const bad = await keygen([
+        '--election',
+        ELECTION,
+        '--trustee',
+        id,
+        '--out',
+        other,
+        '--config',
+        cfgPath,
+      ]);
+      assert.equal(bad.code, 1);
+      assert.deepEqual(bad.out, []);
+      assert.match(bad.err.join('\n'), new RegExp(`"${id}" is not a configured trustee`));
+      assert.match(
+        bad.err.join('\n'),
+        /one of: federal, team-a-observer, team-b-observer, auditor/,
+      );
+    }
+    assert.deepEqual(await listDir(other), []);
+    const one = await keygen([
+      '--election',
+      ELECTION,
+      '--trustee',
+      'auditor',
+      '--out',
+      other,
+      '--config',
+      cfgPath,
+    ]);
+    assert.equal(one.code, 0, one.err.join('\n'));
+    assert.deepEqual(await listDir(other), ['auditor.pub.json', 'auditor.share.json']);
   });
 });

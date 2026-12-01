@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { B64u32Schema, ElectionIdSchema, IsoTimestampSchema, TierIdSchema } from './primitives.js';
+import {
+  B64u32Schema,
+  ElectionIdSchema,
+  IsoTimestampSchema,
+  TierIdSchema,
+  TrusteeIdSchema,
+} from './primitives.js';
 
 // keys/<tierId>.key, JSON, mode 0600 where the OS supports it. Never committed (keys/ is gitignored).
 export const TierKeyFileSchema = z.strictObject({
@@ -30,7 +36,7 @@ export type StatesFpKeyFile = z.infer<typeof StatesFpKeyFileSchema>;
 export const TrusteeShareFileSchema = z.strictObject({
   format: z.literal('vs-trustee-share/v1'),
   electionId: ElectionIdSchema,
-  trusteeId: TierIdSchema,
+  trusteeId: TrusteeIdSchema,
   secretScalar: B64u32Schema, // s_i: 32-byte little-endian scalar in [1, l), canonical base64url
   publicKey: B64u32Schema, // K_i = s_i·G (ristretto255)
   createdAt: IsoTimestampSchema,

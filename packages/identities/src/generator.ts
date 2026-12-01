@@ -2,8 +2,20 @@
 // both call these functions, so the algorithm is exact: changing any draw order changes every
 // identity. All output is fictional; it still flows through the PII-handling paths unchanged.
 import { concatBytes, lpUtf8, sha256 } from '@vs/crypto/ledger';
-import type { IdentityInput, JurisdictionsConfig } from '@vs/shared';
-import { FAMILY_NAMES, GIVEN_NAMES, STREETS, STREET_SUFFIXES, TOWN_SUFFIXES } from './data.js';
+import {
+  SIM_MAX_VOTERS_PER_COUNTY,
+  SIM_VOTER_IDENTITY_OFFSET,
+  type IdentityInput,
+  type JurisdictionsConfig,
+} from '@vs/shared';
+import {
+  FAMILY_NAMES,
+  GIVEN_NAMES,
+  REAL_TOWNS,
+  STREETS,
+  STREET_SUFFIXES,
+  TOWN_SUFFIXES,
+} from './data.js';
 import { createRng, type Rng } from './rng.js';
 
 export interface FakeIdentity extends IdentityInput {
@@ -106,6 +118,10 @@ function drawAddress(
 ): { addressLine1: string; city: string; postalCode: string } {
   const addressLine1 = `${1 + rng.int(9899)} ${rng.pick(STREETS)} ${rng.pick(STREET_SUFFIXES)}`;
   const town = rng.int(5);
+  // The 15 real counties of the default map get real towns; every other county (the test
+  // fixture's) keeps the generated town, byte for byte. The draws are the same either way.
+  const real = REAL_TOWNS[`${stateId}/${countyId}`]?.[town];
+  if (real !== undefined) return { addressLine1, city: real.name, postalCode: real.postalCode };
   const city = `${titleCase(countyId)} ${TOWN_SUFFIXES[town] as string}`;
   const postalCode = String(countyPostalBase(stateId, countyId) + town);
   return { addressLine1, city, postalCode };
@@ -145,6 +161,21 @@ export function regularIdentity(
   const address = drawAddress(rng, layout.stateId, countyId);
   const licence = `${licencePrefix(layout.stateId)}${pad(ord, 2)}${pad(index, 6)}`;
   return assemble(layout.stateId, countyId, person, address, licence);
+}
+
+/**
+ * Simulated voter k (0 <= k < SIM_MAX_VOTERS_PER_COUNTY = 130) of a county (DESIGN 20):
+ * regularIdentity(layout, countyId, SIM_VOTER_IDENTITY_OFFSET + k), i.e. DMV regular indexes
+ * 70..199. The website's "regular" samples use 0..69, so a person trying the site never collides
+ * with a simulated voter. RangeError otherwise.
+ */
+export function simulatedVoterIdentity(
+  layout: StateLayout,
+  countyId: string,
+  k: number,
+): FakeIdentity {
+  checkIndex('simulatedVoterIdentity', k, SIM_MAX_VOTERS_PER_COUNTY);
+  return regularIdentity(layout, countyId, SIM_VOTER_IDENTITY_OFFSET + k);
 }
 
 /** Same name and date of birth as regularIdentity(county, index), different person. 0 <= index < 3. */

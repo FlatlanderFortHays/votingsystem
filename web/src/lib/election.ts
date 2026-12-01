@@ -1,15 +1,20 @@
 // Election page logic (Phase 3): trustee .pub.json parsing, datetime-local conversion, the
 // browser's own verification of federal's manifest and lifecycle records against the federal key
-// pinned in this site's config, and the six-tier comparison rows. Pure: no DOM, no Vite, so
-// web/test covers it under plain Node.
+// pinned in this site's config, and the every-tier comparison rows (19 tiers in the default config,
+// grouped Federal, then each state followed by its counties). Trustees are config.trustees, their
+// own list (Phase 4a), not the tiers. Pure: no DOM, no Vite, so web/test covers it under plain Node.
 import {
   findTier,
   listTiers,
+  listTrustees,
+  optionalOptionRefs,
   TrusteePublicKeySchema,
+  type BallotTemplateContest,
   type ElectionDetail,
   type ElectionRecord,
   type ElectionState,
   type JurisdictionsConfig,
+  type OptionRef,
   type TierElectionStatus,
   type TierKind,
   type TrusteePublicKeyWire,
@@ -93,7 +98,7 @@ export function parseTrusteeKeyFile(
     };
   }
   const key = parsed.data;
-  if (!listTiers(cfg).some((t) => t.id === key.trusteeId)) {
+  if (!listTrustees(cfg).some((t) => t.id === key.trusteeId)) {
     return {
       ok: false,
       code: 'unknown_trustee',
@@ -281,7 +286,54 @@ export function federalStateView(
   return { verified, claimed: detail.state, agrees: verified === detail.state };
 }
 
-// ---- the six-tier table ----
+// ---- creating an election ----
+
+/** The suggested id for a new election: 'election-YYYYMMDD-HHMMSS' in UTC. */
+export function suggestElectionId(now: Date): string {
+  const iso = now.toISOString(); // 2026-12-01T13:05:09.123Z
+  return `election-${iso.slice(0, 10).replace(/-/g, '')}-${iso.slice(11, 19).replace(/:/g, '')}`;
+}
+
+export interface OptionalOptionChoice extends OptionRef {
+  key: string; // 'president/team-c'
+  label: string; // 'Team C (President)'
+}
+
+/** One checkbox per optional template option, template order. */
+export function optionalOptionChoices(
+  template: readonly BallotTemplateContest[],
+): OptionalOptionChoice[] {
+  return optionalOptionRefs(template).map((r) => {
+    const contest = template.find((c) => c.contestId === r.contestId);
+    const option = contest?.options.find((o) => o.optionId === r.optionId);
+    return {
+      ...r,
+      key: `${r.contestId}/${r.optionId}`,
+      label: `${option?.label ?? r.optionId} (${contest?.title ?? r.contestId})`,
+    };
+  });
+}
+
+/** "Team C (President)" for each included ref; 'None' when the list is empty. */
+export function includedOptionsText(
+  template: readonly BallotTemplateContest[],
+  refs: readonly OptionRef[],
+): string {
+  if (refs.length === 0) return 'None';
+  const labels = new Map(optionalOptionChoices(template).map((c) => [c.key, c.label]));
+  return refs
+    .map((r) => labels.get(`${r.contestId}/${r.optionId}`) ?? `${r.contestId}/${r.optionId}`)
+    .join(', ');
+}
+
+// ---- trustees ----
+
+/** A configured trustee's display name (config.trustees), or the id itself if unknown. */
+export function trusteeName(cfg: JurisdictionsConfig, trusteeId: string): string {
+  return listTrustees(cfg).find((t) => t.id === trusteeId)?.name ?? trusteeId;
+}
+
+// ---- the every-tier table ----
 
 export type TierRowStatus =
   'match' | 'behind' | 'mismatch' | 'not_known' | 'unreachable' | 'not_deployed';
@@ -308,7 +360,7 @@ export interface TierRow {
 }
 
 /**
- * One row of the six-tier table. 'mismatch' if the tier's lastRecord fails
+ * One row of the every-tier table. 'mismatch' if the tier's lastRecord fails
  * verifyElectionRecordSignature with the pinned key, or its hash differs from federal's verified
  * record with the same seq, or its manifestHash differs from federal's verified manifest hash.
  * 'behind' if consistent but at a lower seq; 'match' if at federal's last verified seq;
@@ -413,3 +465,50 @@ export const STATE_LABELS: Record<ElectionState, string> = {
   TALLYING: 'Tallying',
   CERTIFIED: 'Certified',
 };
+
+export interface TierRowGroup {
+  id: string; // 'federal' or the state id
+  label: string; // "Federal" or the state's name
+  rows: TierRow[]; // federal: its row; a state: its own row, then its counties (config order)
+}
+
+/**
+ * The table's groups: Federal, then each state followed by its counties, in config order. Rows are
+ * matched by tier id; a tier without a row is left out.
+ */
+export function tierRowGroups(cfg: JurisdictionsConfig, rows: readonly TierRow[]): TierRowGroup[] {
+  const byId = new Map(rows.map((r) => [r.tierId, r]));
+  const pick = (ids: readonly string[]): TierRow[] =>
+    ids.flatMap((id) => {
+      const r = byId.get(id);
+      return r === undefined ? [] : [r];
+    });
+  const groups: TierRowGroup[] = [
+    { id: cfg.federal.id, label: 'Federal', rows: pick([cfg.federal.id]) },
+    ...cfg.states.map((s) => ({
+      id: s.id,
+      label: s.name,
+      rows: pick([s.id, ...s.counties.map((c) => c.id)]),
+    })),
+  ];
+  return groups.filter((g) => g.rows.length > 0);
+}
+
+/** Each county tier's row status, keyed by county id (the /election map's colours). */
+export function countyStatuses(
+  cfg: JurisdictionsConfig,
+  rows: readonly TierRow[],
+): Map<string, TierRowStatus> {
+  const counties = new Set(cfg.states.flatMap((s) => s.counties.map((c) => c.id)));
+  return new Map(rows.filter((r) => counties.has(r.tierId)).map((r) => [r.tierId, r.status]));
+}
+
+/** The order of the statuses in the /election map legend. */
+export const TIER_ROW_ORDER: readonly TierRowStatus[] = [
+  'match',
+  'behind',
+  'mismatch',
+  'not_known',
+  'unreachable',
+  'not_deployed',
+];

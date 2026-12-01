@@ -1,13 +1,14 @@
 // 0301_elections (Phase 3 spec 5.3, 16.2): federal's trustee keys and admin audit trail are
 // append-only (app role: no UPDATE/DELETE/TRUNCATE grant, 42501; owner: trigger VS001), hold no PII,
 // and their foreign keys and CHECKs refuse rows that do not belong to a known election, a known
-// admin, a configured-format trustee id or a canonical key.
+// admin, a configured-format trustee id or a canonical key. 0303_election_ballot_options (Phase 4a):
+// the create request's choice of optional ballot options, one append-only row per election.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
 import pg from 'pg';
 import { generateTrusteeKey } from '@vs/crypto/ballot';
-import { createPool, pgErrorCode, runMigrations, type Pool } from '@vs/server-core';
+import { createPool, listMigrations, pgErrorCode, runMigrations, type Pool } from '@vs/server-core';
 import { testDb, underHarness } from '@vs/test-harness/env';
 import { FEDERAL_MIGRATION_DIRS } from '../src/migrations.js';
 
@@ -140,5 +141,73 @@ describe('federal schema (0301)', { skip: underHarness() ? false : 'run through 
     // only the six lifecycle actions
     await expectCode(action('delete_everything'), '23514');
     for (const a of ['start_ceremony', 'finalize', 'open', 'close']) await action(a);
+  });
+
+  // ---- 0303_election_ballot_options ----
+
+  const ballotOptions = (json: string, electionId = E) =>
+    app.query(
+      `INSERT INTO election_ballot_options (election_id, include_optional, created_at)
+       VALUES ($1, $2::jsonb, $3)`,
+      [electionId, json, T0],
+    );
+
+  it('the federal migrations are 0300-0303, in order', async () => {
+    const files = await listMigrations(FEDERAL_MIGRATION_DIRS);
+    assert.deepEqual(
+      files.filter((f) => f.number >= 300).map((f) => f.version),
+      ['0300_fingerprints', '0301_elections', '0302_admin_roles', '0303_election_ballot_options'],
+    );
+  });
+
+  it('0303: no column can hold PII', async () => {
+    const { rows } = await owner.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'election_ballot_options'`,
+    );
+    assert.deepEqual(rows.map((r) => r.column_name).sort(), [
+      'created_at',
+      'election_id',
+      'include_optional',
+    ]);
+  });
+
+  it('0303 app role: INSERT and SELECT work; no UPDATE, DELETE or TRUNCATE (42501)', async () => {
+    await ballotOptions(JSON.stringify([{ contestId: 'president', optionId: 'vale' }]));
+    const { rows } = await app.query<{ include_optional: unknown }>(
+      'SELECT include_optional FROM election_ballot_options WHERE election_id = $1',
+      [E],
+    );
+    assert.deepEqual(rows[0]?.include_optional, [{ contestId: 'president', optionId: 'vale' }]);
+    for (const sql of [
+      "UPDATE election_ballot_options SET include_optional = '[]'::jsonb",
+      'DELETE FROM election_ballot_options',
+      'TRUNCATE election_ballot_options',
+    ]) {
+      await expectCode(app.query(sql), '42501');
+    }
+  });
+
+  it('0303 owner role: append-only (VS001)', async () => {
+    for (const sql of [
+      "UPDATE election_ballot_options SET include_optional = '[]'::jsonb",
+      'DELETE FROM election_ballot_options',
+      'TRUNCATE election_ballot_options',
+    ]) {
+      await expectCode(owner.query(sql), 'VS001');
+    }
+  });
+
+  it('0303: one row per known election, holding a JSON array', async () => {
+    await expectCode(ballotOptions('[]'), '23505'); // E already has its row
+    await expectCode(ballotOptions('[]', 'nope'), '23503');
+    await app.query(
+      "INSERT INTO election_state (election_id, state, updated_at) VALUES ('phase4-options', 'DRAFT', $1)",
+      [T0],
+    );
+    for (const notArray of ['{}', '"president/vale"', 'null', '1']) {
+      await expectCode(ballotOptions(notArray, 'phase4-options'), '23514');
+    }
+    await ballotOptions('[]', 'phase4-options');
   });
 });

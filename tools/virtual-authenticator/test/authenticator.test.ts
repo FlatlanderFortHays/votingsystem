@@ -9,7 +9,12 @@ import {
   type PublicKeyCredentialCreationOptionsJSON,
   type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/server';
-import { encodeCbor, VirtualAuthenticator } from '../src/index.js';
+import {
+  encodeCbor,
+  PERSISTED_PASSKEY_FORMAT,
+  VirtualAuthenticator,
+  type PersistedCredential,
+} from '../src/index.js';
 
 const ORIGIN = 'http://localhost:5173';
 const RP_ID = 'localhost';
@@ -252,5 +257,106 @@ describe('VirtualAuthenticator', () => {
       va.getAssertion({ ...options, allowCredentials: [{ id: first, type: 'public-key' }] }).id,
       first,
     );
+  });
+});
+
+describe('VirtualAuthenticator credential export and restore (sim-data, DESIGN 20)', () => {
+  it('exports every credential and a restored instance logs in with it', async () => {
+    const va = new VirtualAuthenticator({ origin: ORIGIN, rpId: RP_ID });
+    const { info } = await register(va);
+    const exported = va.exportCredentials();
+    assert.equal(exported.length, 1);
+    const [cred] = exported;
+    assert.ok(cred);
+    assert.equal(cred.format, PERSISTED_PASSKEY_FORMAT);
+    assert.equal(cred.rpId, RP_ID);
+    assert.equal(cred.credentialId, info.credential.id);
+    assert.equal(fromB64u(cred.secretKey).length, 32);
+    assert.deepEqual(fromB64u(cred.publicKeyCose), new Uint8Array(info.credential.publicKey));
+    // The public view still carries no secret.
+    assert.equal('secretKey' in (va.credentials[0] as object), false);
+
+    const restored = new VirtualAuthenticator({
+      origin: ORIGIN,
+      rpId: RP_ID,
+      credentials: JSON.parse(JSON.stringify(exported)) as PersistedCredential[],
+    });
+    assert.deepEqual(restored.exportCredentials(), exported);
+    const options = await authOptions();
+    const assertion = restored.getAssertion(options);
+    assert.equal(assertion.id, cred.credentialId);
+    const result = await verifyAuthenticationResponse({
+      response: assertion,
+      expectedChallenge: options.challenge,
+      expectedOrigin: ORIGIN,
+      expectedRPID: RP_ID,
+      credential: info.credential,
+      requireUserVerification: true,
+    });
+    assert.equal(result.verified, true);
+  });
+
+  it('keeps the order of several credentials (the newest is the discoverable default)', async () => {
+    const va = new VirtualAuthenticator({ origin: ORIGIN, rpId: RP_ID });
+    await register(va);
+    await register(va);
+    const exported = va.exportCredentials();
+    assert.equal(exported.length, 2);
+    const restored = new VirtualAuthenticator({ origin: ORIGIN, credentials: exported });
+    assert.deepEqual(
+      restored.credentials.map((c) => c.credentialId),
+      exported.map((c) => c.credentialId),
+    );
+    assert.equal(restored.getAssertion(await authOptions()).id, exported[1]?.credentialId);
+  });
+
+  it('refuses a tampered secret key, COSE key or field without echoing values', async () => {
+    const va = new VirtualAuthenticator({ origin: ORIGIN, rpId: RP_ID });
+    await register(va);
+    const [cred] = va.exportCredentials();
+    assert.ok(cred);
+    const other = new VirtualAuthenticator({ origin: ORIGIN, rpId: RP_ID });
+    await register(other);
+    const [otherCred] = other.exportCredentials();
+    assert.ok(otherCred);
+
+    const flip = (s: string): string => {
+      const bytes = fromB64u(s);
+      bytes[5] = (bytes[5] ?? 0) ^ 0xff;
+      return Buffer.from(bytes).toString('base64url');
+    };
+    const variants: Record<string, unknown>[] = [
+      { ...cred, secretKey: otherCred.secretKey }, // derives another public key
+      { ...cred, secretKey: flip(cred.secretKey) },
+      { ...cred, secretKey: Buffer.alloc(32).toString('base64url') }, // zero scalar
+      { ...cred, secretKey: cred.secretKey.slice(0, 20) },
+      { ...cred, publicKeyCose: otherCred.publicKeyCose },
+      { ...cred, publicKeyCose: flip(cred.publicKeyCose) },
+      { ...cred, credentialId: 'AAAA' }, // too short
+      { ...cred, credentialId: `${cred.credentialId}=` }, // not canonical
+      { ...cred, userHandle: '' },
+      { ...cred, rpId: '' },
+      { ...cred, signCount: -1 },
+      { ...cred, signCount: 1.5 },
+      { ...cred, format: 'vs-virtual-passkey/v2' },
+    ];
+    for (const bad of variants) {
+      assert.throws(
+        () =>
+          new VirtualAuthenticator({
+            origin: ORIGIN,
+            credentials: [cred, bad as unknown as PersistedCredential],
+          }),
+        (error: unknown) => {
+          assert.ok(error instanceof TypeError);
+          assert.equal(error.message, 'invalid persisted credential');
+          for (const value of [cred.secretKey, otherCred.secretKey, cred.publicKeyCose]) {
+            assert.equal(error.message.includes(value), false);
+            assert.equal(String(error.stack).includes(value), false);
+          }
+          return true;
+        },
+      );
+    }
   });
 });

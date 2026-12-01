@@ -1,5 +1,6 @@
-// Federal's election admin actions (DESIGN 7, 8.2; spec 9.3): create, start the key ceremony,
-// accept trustee public keys (each with a valid proof of knowledge, THREAT_MODEL S15), finalize the
+// Federal's election admin actions (DESIGN 7, 8.2; spec 9.3): create (with the ballot template's
+// optional options this election includes), start the key ceremony, accept trustee public keys
+// (config.trustees only, each with a valid proof of knowledge, THREAT_MODEL S15), finalize the
 // signed manifest, open and close. Each action is one transaction under ELECTION_LOCK_KEY: the
 // checks, federal's signed lifecycle record and its board entry (through the same writers the
 // followers use), and one attributable election_admin_actions row (THREAT_MODEL R-1).
@@ -29,13 +30,19 @@ import {
   type StoredElectionRecord,
 } from '@vs/server-core/lifecycle';
 import {
-  listTiers,
+  ConfigError,
+  listTrustees,
+  optionalOptionRefs,
+  templateContests,
   TrusteePublicKeySchema,
   type CreateElectionRequest,
   type ElectionManifest,
   type FinalizeManifestRequest,
+  type JurisdictionsConfig,
+  type OptionRef,
   type TrusteePublicKeyWire,
 } from '@vs/shared';
+import { readIncludeOptional } from './views.js';
 
 export type ElectionAdminAction =
   'create' | 'start_ceremony' | 'trustee_key' | 'finalize' | 'open' | 'close';
@@ -143,19 +150,54 @@ async function advance(
   return record.seq;
 }
 
-/** POST /elections: record 1 (DRAFT). */
-export function createElection(
+/**
+ * The create request's optional options, checked against config.ballotTemplate and put in template
+ * order (the order federal stores and reports). 400 unknown_optional_option for a ref the template
+ * cannot include: an unknown contest or option, an option that is not optional, or a duplicate.
+ */
+export function normalizeIncludeOptional(
+  cfg: JurisdictionsConfig,
+  refs: readonly OptionRef[],
+): OptionRef[] {
+  try {
+    templateContests(cfg.ballotTemplate.contests, refs);
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      throw new HttpError(400, 'unknown_optional_option', error.message);
+    }
+    throw error;
+  }
+  const wanted = new Set(refs.map((r) => `${r.contestId}/${r.optionId}`));
+  return optionalOptionRefs(cfg.ballotTemplate.contests).filter((r) =>
+    wanted.has(`${r.contestId}/${r.optionId}`),
+  );
+}
+
+/** POST /elections: record 1 (DRAFT), and the election's choice of optional ballot options. */
+export async function createElection(
   ctx: TierContext,
   actor: ElectionActor,
   body: CreateElectionRequest,
 ): Promise<string> {
-  const electionId = body.electionId ?? ctx.jurisdictions.demoElection.electionId;
+  const electionId = body.electionId;
+  // Checked before the transaction: a bad request takes no lock and writes nothing.
+  const includeOptional = normalizeIncludeOptional(ctx.jurisdictions, body.includeOptional);
   return runAction(ctx, actor, 'create', async (client, now) => {
     if ((await readElectionHead(client, electionId)) !== null) {
       throw new HttpError(409, 'election_exists', `election ${electionId} already exists`);
     }
     await advance(ctx, client, { electionId, prev: null, now, manifestHash: null });
-    return { electionId, detail: {} };
+    await client.query(
+      `INSERT INTO election_ballot_options (election_id, include_optional, created_at)
+       VALUES ($1, $2::jsonb, $3)`,
+      [electionId, JSON.stringify(includeOptional), now],
+    );
+    return {
+      electionId,
+      detail: {
+        includeOptional: includeOptional.map((r) => `${r.contestId}/${r.optionId}`).join(','),
+      },
+    };
   });
 }
 
@@ -187,12 +229,9 @@ export function uploadTrusteeKey(
 ): Promise<string> {
   return runAction(ctx, actor, 'trustee_key', async (client, now) => {
     const head = await lifecycleHead(client, electionId);
-    if (!listTiers(ctx.jurisdictions).some((t) => t.id === key.trusteeId)) {
-      throw new HttpError(
-        400,
-        'unknown_trustee',
-        `${key.trusteeId} is not a configured trustee (one per tier office)`,
-      );
+    // Only config.trustees (their own list, DESIGN 8.2): a tier id that is not one is refused.
+    if (!listTrustees(ctx.jurisdictions).some((t) => t.id === key.trusteeId)) {
+      throw new HttpError(400, 'unknown_trustee', `${key.trusteeId} is not a configured trustee`);
     }
     // Canonical non-identity point and a Schnorr proof bound to this election and trustee id: a
     // rogue key K' - sum(K_j), an identity key, or a key proven for another election or trustee is
@@ -250,7 +289,7 @@ export function finalizeManifest(
       [electionId],
     );
     const have = new Set(rows.map((r) => r.trustee_id));
-    const missing = listTiers(ctx.jurisdictions)
+    const missing = listTrustees(ctx.jurisdictions)
       .map((t) => t.id)
       .filter((id) => !have.has(id));
     if (missing.length > 0) {
@@ -259,6 +298,8 @@ export function finalizeManifest(
     if (Date.parse(window.closesAt) <= now.getTime()) {
       throw new HttpError(400, 'bad_window', 'closesAt must be in the future');
     }
+    // The create request's choice (none for an election created before 0303).
+    const includeOptional = await readIncludeOptional(client, electionId);
     let manifest: ElectionManifest;
     try {
       manifest = buildManifest(ctx.jurisdictions, {
@@ -266,10 +307,19 @@ export function finalizeManifest(
         opensAt: window.opensAt,
         closesAt: window.closesAt,
         trustees: rows.map((r) => TrusteePublicKeySchema.parse(r.trustee_key)),
+        includeOptional,
       });
     } catch (error) {
       if (error instanceof ManifestError && error.code === 'config_incomplete') {
         throw new HttpError(409, 'config_incomplete', error.message);
+      }
+      if (error instanceof ManifestError && error.code === 'unknown_optional_option') {
+        // The config's template changed since create: never sign a ballot it no longer allows.
+        throw new HttpError(
+          409,
+          'unknown_optional_option',
+          `the election's optional options no longer fit the config's ballot template: ${error.message}`,
+        );
       }
       throw error; // every key was verified on upload: anything else is a bug (500)
     }

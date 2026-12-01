@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { bytesToHex, concatBytes, lpUtf8, sha256, u32be } from '@vs/crypto/ledger';
-import { IdentityInputSchema, nameKey, type IdentityInput } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import {
+  CityNameSchema,
+  IdentityInputSchema,
+  nameKey,
+  PostalCodeSchema,
+  SIM_MAX_VOTERS_PER_COUNTY,
+  SIM_VOTER_IDENTITY_OFFSET,
+  type IdentityInput,
+} from '@vs/shared';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import {
   createRng,
   DMV_MOVERS,
@@ -15,16 +23,19 @@ import {
   moverIdentity,
   moverIndexesForCounty,
   namesakeIdentity,
+  REAL_TOWNS,
   regularIdentity,
   sampleIdentity,
+  simulatedVoterIdentity,
   stateLayouts,
   STREETS,
   STREET_SUFFIXES,
   TOWN_SUFFIXES,
   type FakeIdentity,
+  type StateLayout,
 } from '../src/index.js';
 
-const cfg = loadJurisdictionsConfig();
+const cfg = loadJurisdictionsConfig(TEST_CONFIG_PATH);
 const aurora = layoutOfCounty(cfg, 'pine');
 const borealis = layoutOfCounty(cfg, 'harbor');
 
@@ -250,5 +261,110 @@ describe('sampleIdentity', () => {
     assert.equal(sampleIdentity(lonely, 'f', 'mover', 0), null);
     assert.throws(() => sampleIdentity(aurora, 'pine', 'regular', -1), RangeError);
     assert.throws(() => sampleIdentity(aurora, 'pine', 'regular', 1.5), RangeError);
+  });
+});
+
+// The 15 real counties of the default map (DESIGN 3), laid out by hand: no config load.
+const REAL_LAYOUTS: StateLayout[] = [
+  { stateId: 'texas', counties: ['dallas', 'tarrant', 'collin', 'denton', 'rockwall'] },
+  { stateId: 'oklahoma', counties: ['love', 'carter', 'marshall', 'bryan', 'choctaw'] },
+  {
+    stateId: 'arkansas',
+    counties: ['miller', 'little-river', 'sevier', 'hempstead', 'lafayette'],
+  },
+];
+
+describe('real towns (the default map, DESIGN 20)', () => {
+  it('REAL_TOWNS has exactly 5 schema-valid towns for each of the 15 counties', () => {
+    const keys = REAL_LAYOUTS.flatMap((l) => l.counties.map((c) => `${l.stateId}/${c}`));
+    assert.deepEqual(Object.keys(REAL_TOWNS).sort(), [...keys].sort());
+    for (const key of keys) {
+      const towns = REAL_TOWNS[key];
+      assert.ok(towns, key);
+      assert.equal(towns.length, 5, key);
+      for (const t of towns) {
+        assert.ok(CityNameSchema.safeParse(t.name).success, `${key}: ${t.name}`);
+        assert.ok(PostalCodeSchema.safeParse(t.postalCode).success, `${key}: ${t.postalCode}`);
+      }
+    }
+  });
+
+  it('real counties use REAL_TOWNS with the same draws; fixture counties are unchanged', () => {
+    const dallas = REAL_LAYOUTS[0] as StateLayout;
+    const towns = REAL_TOWNS['texas/dallas'] ?? [];
+    for (let i = 0; i < 40; i++) {
+      const id = regularIdentity(dallas, 'dallas', i);
+      const town = towns.find((t) => t.name === id.city);
+      assert.ok(town, `dallas ${i}: ${id.city} is a real Dallas County town`);
+      assert.equal(id.postalCode, town.postalCode);
+      // Same draw: the town index is the one the generator would have used for a fictional name.
+      const rng = createRng(`regular/texas/dallas/${i}`);
+      for (let k = 0; k < 6; k++) rng.nextU32(); // given, family, dob, ssn4, number, street
+      rng.nextU32(); // suffix
+      assert.equal(towns[rng.int(5)]?.name, id.city);
+    }
+    // The fixture keeps the generated "<County> <suffix>" towns.
+    for (let i = 0; i < 20; i++) {
+      const id = regularIdentity(aurora, 'pine', i);
+      assert.match(id.city, /^Pine (Falls|Hollow|Crossing|Springs|Junction)$/);
+    }
+  });
+
+  for (const layout of REAL_LAYOUTS) {
+    it(`${layout.stateId}: every DMV seed record parses and lives in a real town of its county`, () => {
+      const seed = dmvSeed(layout);
+      assert.equal(
+        seed.length,
+        layout.counties.length * (DMV_REGULAR_PER_COUNTY + DMV_NAMESAKES_PER_COUNTY) + DMV_MOVERS,
+      );
+      const licences = new Set<string>();
+      for (const id of seed) {
+        const parsed = IdentityInputSchema.safeParse(identityOnly(id));
+        assert.ok(parsed.success, `${id.countyId} ${id.licenceNumber}`);
+        const towns = REAL_TOWNS[`${layout.stateId}/${id.countyId}`] ?? [];
+        assert.ok(
+          towns.some((t) => t.name === id.city && t.postalCode === id.postalCode),
+          `${id.licenceNumber}: town of ${id.countyId}`,
+        );
+        licences.add(id.licenceNumber);
+      }
+      assert.equal(licences.size, seed.length);
+    });
+  }
+});
+
+describe('simulatedVoterIdentity (DESIGN 20)', () => {
+  it('is the DMV regular identity SIM_VOTER_IDENTITY_OFFSET + k', () => {
+    assert.equal(SIM_VOTER_IDENTITY_OFFSET, 70);
+    for (const k of [0, 1, 59, SIM_MAX_VOTERS_PER_COUNTY - 1]) {
+      assert.deepEqual(
+        simulatedVoterIdentity(aurora, 'pine', k),
+        regularIdentity(aurora, 'pine', SIM_VOTER_IDENTITY_OFFSET + k),
+      );
+    }
+    const dallas = REAL_LAYOUTS[0] as StateLayout;
+    assert.deepEqual(
+      simulatedVoterIdentity(dallas, 'dallas', 3),
+      regularIdentity(dallas, 'dallas', 73),
+    );
+    // The last simulated voter is the last DMV regular identity.
+    assert.equal(SIM_VOTER_IDENTITY_OFFSET + SIM_MAX_VOTERS_PER_COUNTY, DMV_REGULAR_PER_COUNTY);
+  });
+
+  it('never overlaps the website regular samples 0..69', () => {
+    const samples = new Set<string>();
+    for (let i = 0; i < SIM_VOTER_IDENTITY_OFFSET; i++) {
+      samples.add(regularIdentity(aurora, 'pine', i).licenceNumber);
+    }
+    for (let k = 0; k < SIM_MAX_VOTERS_PER_COUNTY; k++) {
+      assert.equal(samples.has(simulatedVoterIdentity(aurora, 'pine', k).licenceNumber), false);
+    }
+  });
+
+  it('refuses k outside 0..129 and foreign counties', () => {
+    for (const k of [-1, SIM_MAX_VOTERS_PER_COUNTY, 1.5, Number.NaN]) {
+      assert.throws(() => simulatedVoterIdentity(aurora, 'pine', k), RangeError);
+    }
+    assert.throws(() => simulatedVoterIdentity(aurora, 'harbor', 0), /not in state/);
   });
 });

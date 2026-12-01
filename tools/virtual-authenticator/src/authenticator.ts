@@ -1,6 +1,8 @@
 // A software passkey authenticator (P-256 / ES256, "none" attestation) whose responses
 // @simplewebauthn/server verifies unchanged. Simulated voters, the e2e suite and the authn tests
-// use it; Phase 3 will sign ballot challenges with it. Secret keys never leave the instance.
+// use it; Phase 3 will sign ballot challenges with it. Secret keys leave the instance only through
+// exportCredentials(), which the local simulator uses to keep its simulated people's passkeys in
+// its private, gitignored sim-data/ (DESIGN 20); nothing else ever reads them.
 import { p256 } from '@noble/curves/nist.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { randomBytes } from '@noble/hashes/utils.js';
@@ -26,6 +28,21 @@ export interface VirtualAuthenticatorOptions {
   flags?: Partial<AuthenticatorFlags>; // default { up: true, uv: true, be: true, bs: true }
   aaguid?: Uint8Array; // 16 bytes, default zeros
   signCount?: 'zero' | 'increment'; // default 'zero' (synced passkeys report 0)
+  /** Credentials from exportCredentials(), restored in order (each is validated first). */
+  credentials?: readonly PersistedCredential[];
+}
+
+export const PERSISTED_PASSKEY_FORMAT = 'vs-virtual-passkey/v1';
+
+/** One credential with its secret key, as exportCredentials() returns it. SECRET: never print. */
+export interface PersistedCredential {
+  format: 'vs-virtual-passkey/v1';
+  credentialId: string; // b64u
+  rpId: string;
+  userHandle: string; // b64u
+  publicKeyCose: string; // b64u
+  signCount: number;
+  secretKey: string; // b64u 32-byte P-256 private scalar: SECRET, never printed
 }
 
 export interface CeremonyOverrides {
@@ -57,6 +74,8 @@ const TRANSPORTS = ['internal', 'hybrid'];
 
 const b64u = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64url');
 const fromB64u = (s: string): Uint8Array => new Uint8Array(Buffer.from(s, 'base64url'));
+const B64U_RE = /^[A-Za-z0-9_-]*$/;
+const MAX_SIGN_COUNT = 0xffffffff;
 const utf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 
 function concat(...parts: readonly Uint8Array[]): Uint8Array {
@@ -122,6 +141,56 @@ function clientData(
   );
 }
 
+/** Canonical unpadded base64url of `min`..`max` bytes, else null. */
+function strictB64u(value: unknown, min: number, max: number): Uint8Array | null {
+  if (typeof value !== 'string' || !B64U_RE.test(value)) return null;
+  const bytes = fromB64u(value);
+  if (bytes.length < min || bytes.length > max || b64u(bytes) !== value) return null;
+  return bytes;
+}
+
+/**
+ * Validates one persisted credential: field shapes and lengths, and that the secret key derives
+ * the stored COSE public key. Throws TypeError('invalid persisted credential') that never echoes
+ * any value.
+ */
+function restoreEntry(c: PersistedCredential): Entry {
+  const invalid = (): TypeError => new TypeError('invalid persisted credential');
+  if (typeof c !== 'object' || c === null || c.format !== PERSISTED_PASSKEY_FORMAT) throw invalid();
+  const credentialId = strictB64u(c.credentialId, 16, 1023);
+  const userHandle = strictB64u(c.userHandle, 1, 64);
+  const publicKeyCose = strictB64u(c.publicKeyCose, 1, 256);
+  const secretKey = strictB64u(c.secretKey, 32, 32);
+  if (
+    credentialId === null ||
+    userHandle === null ||
+    publicKeyCose === null ||
+    secretKey === null
+  ) {
+    throw invalid();
+  }
+  if (typeof c.rpId !== 'string' || c.rpId.length === 0 || c.rpId.length > 253) throw invalid();
+  if (!Number.isInteger(c.signCount) || c.signCount < 0 || c.signCount > MAX_SIGN_COUNT) {
+    throw invalid();
+  }
+  let derived: Uint8Array;
+  try {
+    if (!p256.utils.isValidSecretKey(secretKey)) throw invalid();
+    derived = coseKeyEs256(p256.getPublicKey(secretKey, false));
+  } catch {
+    throw invalid();
+  }
+  if (b64u(derived) !== c.publicKeyCose) throw invalid();
+  return {
+    credentialId: c.credentialId,
+    rpId: c.rpId,
+    userHandle: c.userHandle,
+    publicKeyCose: derived,
+    signCount: c.signCount,
+    secretKey,
+  };
+}
+
 export class VirtualAuthenticator {
   readonly #origin: string;
   readonly #rpId: string | undefined;
@@ -137,6 +206,25 @@ export class VirtualAuthenticator {
     this.#aaguid = options.aaguid ? Uint8Array.from(options.aaguid) : new Uint8Array(16);
     if (this.#aaguid.length !== 16) throw new RangeError('aaguid must be 16 bytes');
     this.#signCount = options.signCount ?? 'zero';
+    // Validate all before keeping any, so a bad list leaves nothing half-restored.
+    const restored = (options.credentials ?? []).map(restoreEntry);
+    this.#entries.push(...restored);
+  }
+
+  /**
+   * Every stored credential WITH its secret key, oldest first, for the simulator's private
+   * sim-data (DESIGN 20). The result is secret: never print or log it.
+   */
+  exportCredentials(): PersistedCredential[] {
+    return this.#entries.map((e) => ({
+      format: PERSISTED_PASSKEY_FORMAT,
+      credentialId: e.credentialId,
+      rpId: e.rpId,
+      userHandle: e.userHandle,
+      publicKeyCose: b64u(e.publicKeyCose),
+      signCount: e.signCount,
+      secretKey: b64u(e.secretKey),
+    }));
   }
 
   /** Public parts of every stored credential, oldest first (no secret keys). */

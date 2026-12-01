@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { b64uToBytes, bytesToB64u, ed25519Keygen, ed25519PublicKey } from '@vs/crypto/ledger';
 import { listTiers, parseJurisdictionsConfig, TierKeyFileSchema } from '@vs/shared';
-import { DEFAULT_CONFIG_PATH } from '@vs/shared/node';
+import { TEST_CONFIG_PATH } from '@vs/shared/node';
 import { generateMissingKeys } from '../src/keys.js';
 
 interface RawEndpoint {
@@ -39,7 +39,7 @@ describe('generateMissingKeys', () => {
     tmp = await mkdtemp(join(tmpdir(), 'vs-keys-'));
     configPath = join(tmp, 'jurisdictions.json');
     keysDir = join(tmp, 'keys');
-    const raw = JSON.parse(await readFile(DEFAULT_CONFIG_PATH, 'utf8')) as RawConfig;
+    const raw = JSON.parse(await readFile(TEST_CONFIG_PATH, 'utf8')) as RawConfig;
     for (const e of endpoints(raw)) e.publicKey = null;
     await writeFile(configPath, JSON.stringify(raw, null, 2) + '\n');
   });

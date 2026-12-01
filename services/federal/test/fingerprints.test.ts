@@ -27,7 +27,7 @@ import {
   listTiers,
   parseJurisdictionsConfig,
 } from '@vs/shared';
-import { loadJurisdictionsConfig } from '@vs/shared/node';
+import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { superuserUrlFor, testDb, underHarness } from '@vs/test-harness/env';
 import { createFederalFingerprintExtension } from '../src/extension.js';
 import { FEDERAL_MIGRATION_DIRS } from '../src/migrations.js';
@@ -37,7 +37,7 @@ function swid(n: number): string {
 }
 
 describe('federal fingerprints', { skip: underHarness() ? false : 'run through npm test' }, () => {
-  const base = loadJurisdictionsConfig();
+  const base = loadJurisdictionsConfig(TEST_CONFIG_PATH);
   const ids = new Map<string, TierIdentity>();
   for (const t of listTiers(base)) {
     ids.set(t.id, identityFromSecretKey(t.id, t.kind, ed25519Keygen().secretKey));
