@@ -356,7 +356,12 @@ describe('county registrar', { skip: underHarness() ? false : 'run through npm t
     assert.equal(q.countyId, 'pine');
     assert.ok(q.submitted.every((x) => x.status === 'submitted'));
     const ids = q.submitted.map((x) => x.applicationId);
-    assert.ok(ids.indexOf(a) >= 0 && ids.indexOf(a) < ids.indexOf(b));
+    assert.ok(ids.includes(a) && ids.includes(b), 'both are queued');
+    // Oldest first; two applications in the same millisecond fall back to id order (uuids compare
+    // like their lowercase hex text), so the test does not depend on the wall clock ticking.
+    const at = (id: string) => q.submitted.find((x) => x.applicationId === id)!.submittedAt;
+    const aFirst = at(a) < at(b) || (at(a) === at(b) && a < b);
+    assert.equal(ids.indexOf(a) < ids.indexOf(b), aFirst, JSON.stringify({ a, b, ids }));
     const submittedAt = q.submitted.map((x) => x.submittedAt);
     assert.deepEqual(submittedAt, [...submittedAt].sort());
     assert.ok(q.recent.length > 0 && q.recent.every((x) => x.status !== 'submitted'));

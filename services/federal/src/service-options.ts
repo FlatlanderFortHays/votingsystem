@@ -1,10 +1,23 @@
-// How the federal tier runs: the common + federal migrations and the cross-state fingerprint
-// routes. Federal never loads K_states and holds no PII.
+// How the federal tier runs: the common + federal migrations, the cross-state fingerprint routes,
+// the passkey/session routes for election admins (authn; the database holds admins only) and the
+// election lifecycle (Phase 3: public election reads, admin actions, the key ceremony and the
+// federal-signed manifest), sharing one AuthService. Federal never loads K_states, holds no PII and
+// follows no one: it signs the lifecycle records every other tier verifies.
 import type { RunTierServiceOptions } from '@vs/server-core';
-import { createFederalFingerprintExtension } from './extension.js';
+import { createAuthService } from '@vs/server-core/auth';
+import { createFederalElectionExtension, createFederalFingerprintExtension } from './extension.js';
 import { FEDERAL_MIGRATION_DIRS } from './migrations.js';
 
 export const federalServiceOptions: Pick<RunTierServiceOptions, 'migrationsDirs' | 'extensions'> = {
   migrationsDirs: FEDERAL_MIGRATION_DIRS,
-  extensions: [(ctx) => createFederalFingerprintExtension(ctx)],
+  extensions: [
+    (ctx) => {
+      const auth = createAuthService(ctx);
+      return [
+        createFederalFingerprintExtension(ctx),
+        auth.extension,
+        createFederalElectionExtension(ctx, { auth }),
+      ];
+    },
+  ],
 };

@@ -2,10 +2,15 @@
 // voter's registration view) and the county sync loop. Passkeys and sessions come from the
 // AuthService the integrator passes in.
 import type { FastifyInstance } from 'fastify';
-import type { AuthService, PeerClient, TierContext, TierExtension } from '@vs/server-core';
+import {
+  BackgroundLoop,
+  type AuthService,
+  type PeerClient,
+  type TierContext,
+  type TierExtension,
+} from '@vs/server-core';
 import { registerApplicationRoutes } from './registration/applications.js';
 import { makeDeps } from './registration/deps.js';
-import { BackgroundLoop } from './registration/loop.js';
 import { registerRegistrarRoutes } from './registration/registrar.js';
 import { runCountySync } from './registration/sync.js';
 import { registerVoterRoutes } from './registration/voter.js';

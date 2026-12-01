@@ -37,6 +37,8 @@ describe('parseServerEnv', () => {
       rateLimitMultiplier: 1,
       registrationSyncEnabled: true,
       registrationSyncIntervalMs: 5_000,
+      electionSyncEnabled: true,
+      electionSyncIntervalMs: 5_000,
     });
   });
 
@@ -66,6 +68,8 @@ describe('parseServerEnv', () => {
       RATE_LIMIT_MULTIPLIER: '100000',
       REGISTRATION_SYNC_ENABLED: 'false',
       REGISTRATION_SYNC_INTERVAL_MS: '100',
+      ELECTION_SYNC_ENABLED: 'false',
+      ELECTION_SYNC_INTERVAL_MS: '2147483647',
     });
     assert.equal(env.host, 'localhost');
     assert.equal(env.port, 0);
@@ -93,6 +97,8 @@ describe('parseServerEnv', () => {
     assert.equal(env.rateLimitMultiplier, 100_000);
     assert.equal(env.registrationSyncEnabled, false);
     assert.equal(env.registrationSyncIntervalMs, 100);
+    assert.equal(env.electionSyncEnabled, false);
+    assert.equal(env.electionSyncIntervalMs, 2_147_483_647);
   });
 
   it('treats empty strings as unset', () => {
@@ -152,6 +158,11 @@ describe('parseServerEnv', () => {
     ['REGISTRATION_SYNC_ENABLED', 'yes'],
     ['REGISTRATION_SYNC_INTERVAL_MS', '99'],
     ['REGISTRATION_SYNC_INTERVAL_MS', '2147483648'],
+    ['ELECTION_SYNC_ENABLED', 'yes'],
+    ['ELECTION_SYNC_ENABLED', 'TRUE'],
+    ['ELECTION_SYNC_INTERVAL_MS', '99'],
+    ['ELECTION_SYNC_INTERVAL_MS', '2147483648'],
+    ['ELECTION_SYNC_INTERVAL_MS', '1.5'],
   ];
   for (const [name, value] of failures) {
     it(`rejects ${name}=${JSON.stringify(value)}`, () => {

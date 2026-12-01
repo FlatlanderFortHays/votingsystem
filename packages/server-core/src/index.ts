@@ -45,6 +45,7 @@ export { HttpError, installErrorHandlers, parseOrBadRequest } from './http.js';
 export { buildTierApp } from './app.js';
 export type { TierAppDeps } from './app.js';
 export { runTierService } from './service.js';
+export { BackgroundLoop } from './background-loop.js';
 export type { RunTierServiceOptions, TierServiceHandle } from './service.js';
 export { createTierContext } from './extension.js';
 export type {

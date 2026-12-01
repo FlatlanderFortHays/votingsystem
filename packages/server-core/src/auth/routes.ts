@@ -1,4 +1,4 @@
-// The authn HTTP routes at a county tier (spec 9.1, 10.3): passkey enrollment (enrollment code or
+// The authn HTTP routes at a county or federal tier (spec 9.1, 10.3): passkey enrollment (enrollment code or
 // session), discoverable login, session view, logout and the passkey list.
 //
 // simplewebauthn verification does no I/O, but it always runs outside a transaction so a slow
@@ -67,7 +67,7 @@ import {
   verifyRegistration,
 } from './webauthn.js';
 
-const ANY_ROLE: readonly PrincipalRole[] = ['voter', 'registrar'];
+const ANY_ROLE: readonly PrincipalRole[] = ['voter', 'registrar', 'admin'];
 
 export type RequireSession = (
   request: FastifyRequest,

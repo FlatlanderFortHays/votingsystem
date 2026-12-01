@@ -9,8 +9,13 @@ import {
   UuidSchema,
 } from './primitives.js';
 
-export const PrincipalRoleSchema = z.enum(['voter', 'registrar']);
-export const EnrollmentPurposeSchema = z.enum(['initial', 'recovery', 'registrar_bootstrap']);
+export const PrincipalRoleSchema = z.enum(['voter', 'registrar', 'admin']);
+export const EnrollmentPurposeSchema = z.enum([
+  'initial',
+  'recovery',
+  'registrar_bootstrap',
+  'admin_bootstrap',
+]);
 export const CredentialEnrollViaSchema = z.enum([
   'enrollment_code',
   'recovery_code',
@@ -27,6 +32,7 @@ export const VIA_FOR_PURPOSE = {
   initial: 'enrollment_code',
   recovery: 'recovery_code',
   registrar_bootstrap: 'bootstrap_code',
+  admin_bootstrap: 'bootstrap_code',
 } as const;
 
 // What the server sends; the browser hands `options` to @simplewebauthn/browser unchanged.

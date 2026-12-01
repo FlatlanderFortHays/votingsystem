@@ -22,6 +22,8 @@
     "dev": "node --import tsx services/launcher/src/main.ts",
     "keys:generate": "node --import tsx tools/keys/src/generate.ts",
     "admin:bootstrap": "node --import tsx tools/admin/src/bootstrap.ts",
+    "trustee:keygen": "node --import tsx tools/trustee/src/keygen-main.ts",
+    "trustee:check": "node --import tsx tools/trustee/src/check-main.ts",
     "db:bootstrap-sql": "node --import tsx db/bootstrap.ts",
     "build": "npm run build --workspace web"
   },

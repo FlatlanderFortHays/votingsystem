@@ -1,8 +1,11 @@
-// Typed client for the county routes of spec §9.1 and §9.2. Every response is validated with the
-// shared zod schema; every non-2xx becomes an ApiError. Nothing here logs request or response data.
+// Typed client for the county routes of spec §9.1 and §9.2 and the Phase 3 election routes (federal
+// lifecycle and every tier's election status). Every response is validated with the shared zod
+// schema; every non-2xx becomes an ApiError. Nothing here logs request or response data.
 import {
   ApplicationCreatedSchema,
   ApplicationStatusViewSchema,
+  ElectionDetailSchema,
+  ElectionListSchema,
   LoginOptionsResponseSchema,
   LoginVerifyResponseSchema,
   OkSchema,
@@ -12,10 +15,14 @@ import {
   RegistrarActionResponseSchema,
   RegistrarQueueSchema,
   SessionViewSchema,
+  TierElectionStatusSchema,
   VoterRegistrationViewSchema,
   type ApplicationCreated,
   type ApplicationStatusView,
   type AuthenticationResponseJson,
+  type ElectionDetail,
+  type ElectionList,
+  type FinalizeManifestRequest,
   type IdentityInput,
   type JurisdictionsConfig,
   type LoginOptionsResponse,
@@ -29,6 +36,8 @@ import {
   type RegistrarRejectReason,
   type RegistrationResponseJson,
   type SessionView,
+  type TierElectionStatus,
+  type TrusteePublicKeyWire,
   type VoterRegistrationView,
 } from '@vs/shared';
 import { tierBaseUrl, type ApiMode } from './tiers.js';
@@ -141,7 +150,7 @@ export interface ApiClientOptions {
 
 export type RegisterOptionsAuth = { enrollmentCode: string } | { token: string };
 
-/** One typed function per county route. Base URLs come from tierBaseUrl (dev proxy or publicUrl). */
+/** One typed function per tier route. Base URLs come from tierBaseUrl (dev proxy or publicUrl). */
 export function createApiClient(options: ApiClientOptions) {
   const fetchFn: FetchLike = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
   const county = <T>(countyId: string, path: string, opts: CallOptions, schema: Schema<T>) =>
@@ -149,7 +158,8 @@ export function createApiClient(options: ApiClientOptions) {
     Promise.resolve().then(() =>
       send(fetchFn, `${tierBaseUrl(options.cfg, countyId, options.mode)}${path}`, opts, schema),
     );
-  const id = (applicationId: string) => encodeURIComponent(applicationId);
+  const id = (segment: string) => encodeURIComponent(segment);
+  const FEDERAL = options.cfg.federal.id;
 
   return {
     // ---- applicant (public) ----
@@ -296,6 +306,89 @@ export function createApiClient(options: ApiClientOptions) {
         `/registrar/applications/${id(applicationId)}/recovery`,
         { method: 'POST', body: { identityReverified: true }, token },
         RegistrarActionResponseSchema,
+      );
+    },
+
+    // ---- election lifecycle (federal; reads are public, actions need an admin session) ----
+    listElections(): Promise<ElectionList> {
+      return county(FEDERAL, '/elections', { method: 'GET' }, ElectionListSchema);
+    },
+    electionDetail(electionId: string): Promise<ElectionDetail> {
+      return county(
+        FEDERAL,
+        `/elections/${id(electionId)}`,
+        { method: 'GET' },
+        ElectionDetailSchema,
+      );
+    },
+    createElection(token: string, electionId?: string): Promise<ElectionDetail> {
+      return county(
+        FEDERAL,
+        '/elections',
+        { method: 'POST', body: electionId === undefined ? {} : { electionId }, token },
+        ElectionDetailSchema,
+      );
+    },
+    startCeremony(token: string, electionId: string): Promise<ElectionDetail> {
+      return county(
+        FEDERAL,
+        `/elections/${id(electionId)}/start-ceremony`,
+        { method: 'POST', body: {}, token },
+        ElectionDetailSchema,
+      );
+    },
+    uploadTrusteeKey(
+      token: string,
+      electionId: string,
+      key: TrusteePublicKeyWire,
+    ): Promise<ElectionDetail> {
+      return county(
+        FEDERAL,
+        `/elections/${id(electionId)}/trustees`,
+        {
+          method: 'POST',
+          body: { trusteeId: key.trusteeId, publicKey: key.publicKey, pok: { ...key.pok } },
+          token,
+        },
+        ElectionDetailSchema,
+      );
+    },
+    finalizeManifest(
+      token: string,
+      electionId: string,
+      window: FinalizeManifestRequest,
+    ): Promise<ElectionDetail> {
+      return county(
+        FEDERAL,
+        `/elections/${id(electionId)}/finalize`,
+        { method: 'POST', body: { opensAt: window.opensAt, closesAt: window.closesAt }, token },
+        ElectionDetailSchema,
+      );
+    },
+    openElection(token: string, electionId: string): Promise<ElectionDetail> {
+      return county(
+        FEDERAL,
+        `/elections/${id(electionId)}/open`,
+        { method: 'POST', body: {}, token },
+        ElectionDetailSchema,
+      );
+    },
+    closeElection(token: string, electionId: string): Promise<ElectionDetail> {
+      return county(
+        FEDERAL,
+        `/elections/${id(electionId)}/close`,
+        { method: 'POST', body: { confirm: true }, token },
+        ElectionDetailSchema,
+      );
+    },
+
+    // ---- every tier: its own view of an election ----
+    tierElectionStatus(tierId: string, electionId: string): Promise<TierElectionStatus> {
+      return county(
+        tierId,
+        `/election-status/${id(electionId)}`,
+        { method: 'GET' },
+        TierElectionStatusSchema,
       );
     },
   };

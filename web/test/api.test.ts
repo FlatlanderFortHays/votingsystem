@@ -216,3 +216,164 @@ describe('passkey error messages', () => {
     assert.equal(passkeyErrorMessage(new Error('other')), null);
   });
 });
+
+describe('election api client', () => {
+  const ELECTION = 'demo-2026';
+  const AT = '2026-12-01T00:00:00.000Z';
+  const SIG = 'A'.repeat(85) + 'A';
+  const HASH = 'B'.repeat(42) + 'A';
+
+  // Shape-valid (not cryptographically valid) answers: the client only checks the schema.
+  const record = {
+    record: {
+      version: 1,
+      electionId: ELECTION,
+      seq: 1,
+      from: null,
+      to: 'DRAFT',
+      at: AT,
+      manifestHash: null,
+      prevRecordHash: null,
+    },
+    signature: SIG,
+  };
+  const detail = {
+    electionId: ELECTION,
+    title: 'Demo election',
+    state: 'DRAFT',
+    createdAt: AT,
+    updatedAt: AT,
+    trustees: [{ trusteeId: 'federal', key: null, uploadedAt: null }],
+    manifest: null,
+    manifestHash: null,
+    records: [record],
+  };
+  const key = { trusteeId: 'pine', publicKey: HASH, pok: { a: HASH, z: HASH } };
+
+  it('reads the election list and detail from federal without a token', async () => {
+    const list = {
+      tier: 'federal',
+      elections: [
+        { electionId: ELECTION, state: 'DRAFT', manifestHash: null, createdAt: AT, updatedAt: AT },
+      ],
+    };
+    const { fetch, calls } = mockFetch((url) =>
+      url.endsWith('/elections') ? json(200, list) : json(200, detail),
+    );
+    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    assert.deepEqual(await api.listElections(), list);
+    assert.deepEqual(await api.electionDetail('a/b'), detail);
+    const [l, d] = calls as [Recorded, Recorded];
+    assert.equal(l.url, '/api/federal/elections');
+    assert.equal(l.init.method, 'GET');
+    assert.equal(headersOf(l.init).authorization, undefined);
+    assert.equal(d.url, '/api/federal/elections/a%2Fb');
+    assert.equal(d.init.method, 'GET');
+  });
+
+  it('sends each admin action to the right path with the body and Bearer token', async () => {
+    const { fetch, calls } = mockFetch(() => json(200, detail));
+    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    await api.createElection(TOKEN);
+    await api.createElection(TOKEN, ELECTION);
+    await api.startCeremony(TOKEN, ELECTION);
+    await api.uploadTrusteeKey(TOKEN, ELECTION, key);
+    await api.finalizeManifest(TOKEN, ELECTION, { opensAt: AT, closesAt: AT });
+    await api.openElection(TOKEN, ELECTION);
+    await api.closeElection(TOKEN, ELECTION);
+    const expected: [string, unknown][] = [
+      ['/api/federal/elections', {}],
+      ['/api/federal/elections', { electionId: ELECTION }],
+      [`/api/federal/elections/${ELECTION}/start-ceremony`, {}],
+      [`/api/federal/elections/${ELECTION}/trustees`, key],
+      [`/api/federal/elections/${ELECTION}/finalize`, { opensAt: AT, closesAt: AT }],
+      [`/api/federal/elections/${ELECTION}/open`, {}],
+      [`/api/federal/elections/${ELECTION}/close`, { confirm: true }],
+    ];
+    assert.equal(calls.length, expected.length);
+    calls.forEach((call, i) => {
+      const [url, body] = expected[i] as [string, unknown];
+      assert.equal(call.url, url);
+      assert.equal(call.init.method, 'POST');
+      assert.deepEqual(JSON.parse(call.init.body as string), body);
+      assert.equal(headersOf(call.init)['content-type'], 'application/json');
+      assert.equal(headersOf(call.init).authorization, `Bearer ${TOKEN}`);
+    });
+  });
+
+  it("reads each tier's own election status", async () => {
+    const status = {
+      tier: 'pine',
+      electionId: ELECTION,
+      state: null,
+      manifestHash: null,
+      lastRecord: null,
+      lastRecordBoardSeq: null,
+      updatedAt: null,
+    };
+    const { fetch, calls } = mockFetch(() => json(200, status));
+    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    assert.deepEqual(await api.tierElectionStatus('pine', ELECTION), status);
+    await api.tierElectionStatus('aurora', ELECTION).catch(() => undefined);
+    await api.tierElectionStatus('federal', ELECTION).catch(() => undefined);
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      [
+        `/api/county/pine/election-status/${ELECTION}`,
+        `/api/state/aurora/election-status/${ELECTION}`,
+        `/api/federal/election-status/${ELECTION}`,
+      ],
+    );
+    assert.equal(calls[0]?.init.method, 'GET');
+  });
+
+  it('rejects schema-invalid election answers as bad_response', async () => {
+    const { fetch } = mockFetch(() => json(200, { ...detail, records: [] }));
+    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    await rejectsWith(api.electionDetail(ELECTION), (e) => assert.equal(e.code, 'bad_response'));
+    await rejectsWith(api.openElection(TOKEN, ELECTION), (e) =>
+      assert.equal(e.code, 'bad_response'),
+    );
+    const { fetch: f2 } = mockFetch(() => json(200, { tier: 'pine', electionId: ELECTION }));
+    const api2 = createApiClient({ cfg, mode: 'dev', fetch: f2 });
+    await rejectsWith(api2.tierElectionStatus('pine', ELECTION), (e) =>
+      assert.equal(e.code, 'bad_response'),
+    );
+  });
+
+  it('uses the federal publicUrl in production and refuses an undeployed federal', async () => {
+    const { fetch, calls } = mockFetch(() => json(200, detail));
+    const prod = createApiClient({ cfg: deployedConfig(), mode: 'production', fetch });
+    await prod.electionDetail(ELECTION);
+    assert.equal(calls[0]?.url, `https://federal.tiers.example/elections/${ELECTION}`);
+    const notDeployed = createApiClient({
+      cfg: deployedConfig(['federal']),
+      mode: 'production',
+      fetch,
+    });
+    await assert.rejects(notDeployed.listElections(), TierNotDeployedError);
+    assert.equal(calls.length, 1);
+  });
+
+  it('describes the election error codes', () => {
+    const codes: [string, RegExp][] = [
+      ['unknown_election', /no election with this id/],
+      ['election_exists', /already exists/],
+      ['invalid_state', /not in the right state/],
+      ['unknown_trustee', /not configured/],
+      ['invalid_trustee_key', /proof of knowledge/],
+      ['trustee_exists', /already uploaded a key/],
+      ['duplicate_key', /same public key/],
+      ['manifest_exists', /already finalized/],
+      ['manifest_missing', /Finalize the manifest/],
+      ['manifest_finalized', /can no longer change/],
+      ['bad_window', /closing time/],
+      ['config_incomplete', /missing a tier public key/],
+    ];
+    for (const [code, re] of codes) {
+      assert.match(describeError(new ApiError(409, code, 'server text')), re, code);
+    }
+    const missing = new ApiError(409, 'trustees_missing', 'missing trustee keys: aurora, pine');
+    assert.match(describeError(missing), /missing trustee keys: aurora, pine/);
+  });
+});

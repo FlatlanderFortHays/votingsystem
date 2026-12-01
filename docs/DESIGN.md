@@ -1,11 +1,14 @@
 # VotingSystem: design
 
-Status, 2026-11-30: §18 Must items 1–3 are built.
+Status, 2026-12-01: §18 Must items 1–4 are built.
 - Built in Phase 1: the workspace skeleton, config and keys, bootstrap SQL, server-core, the signed
   board, the reconciler, and the ballot cryptography package.
 - Built in Phase 2: registration (§5), passkeys and sessions (§6), passkey recovery, and the
   register, enroll, login and registrar pages of the website.
-- Not built yet: the election lifecycle, voting, the tally and the simulator.
+- Built in Phase 3: the election lifecycle and the federal-signed manifest (§7), the trustee key
+  ceremony and the trustee CLI (§8.2), election admins at federal (§6), and the `/admin` and
+  `/election` pages.
+- Not built yet: voting, the tally and the simulator.
 
 This document is the source of truth for how the system works. When code and this document
 disagree, fix one of them on purpose.
@@ -103,7 +106,8 @@ only: no instance shares state with another.
 |---|---|---|---|
 | Voter applications + PII | own voters | registry copy (authoritative, HAVA-style [R19]) | **no PII**, only keyed fingerprints (§5) |
 | Simulated DMV records | – | yes (seeded) | – |
-| Passkeys, sessions, enrollment codes (§6) | own voters and registrars | – (tables exist for Phase 3 admins) | – (same) |
+| Passkeys, sessions, enrollment codes (§6) | own voters and registrars | – (tables exist, unused) | election admins only |
+| Election lifecycle (§7) | federal's signed records and manifest, verified and applied | same | the records and manifest it signs, trustee public keys, admin actions |
 | Alias roster (alias + passkey public keys) | own county (and the private alias→voter link) | its counties | all counties |
 | Ballots (full encrypted ballot, every contest) | own county | its counties | all counties |
 | Sealed running totals, per county | own county | each of its counties | each county |
@@ -164,8 +168,8 @@ retried by the same loops.
      `states_key_mismatch`). Without it, a state running with the wrong `K_states` would get
      `clear` for everyone and duplicate detection would stop silently.
    - If federal is down, the registration stays `pending_federal` and no enrollment code is issued.
-   - Phase 2 has no way to resolve `pending_review`. Phase 3 rosters include only `registered`
-     voters.
+   - Nothing resolves `pending_review` yet. Rosters (§10.1, built with voting) include only
+     `registered` voters.
 6. **Enrollment code.** Once the registration is `registered`, the registrar screen shows a
    one-time enrollment code (15-minute expiry, §6). The voter uses it to enroll their first passkey,
    which simulates doing it at the office. If federal later flags the voter, the county supersedes
@@ -202,9 +206,13 @@ retried by the same loops.
   passkeys, but gets no new code. Each enroll or revoke is a board entry with no PII (§13.2), so
   the per-county recovery count is public. The registrar who issued a code or ran a recovery is
   recorded in `application_events` (THREAT_MODEL R-1).
-- **Registrars and election admins** also use passkeys. The first registrar enrolls with a one-time
-  code printed by a CLI (`npm run admin:bootstrap -- --tier pine`). In Phase 2 the CLI supports
-  county tiers only. The tier must have started once, and running it again adds another registrar.
+- **Registrars and election admins** also use passkeys. A county's first registrar enrolls with a
+  one-time code printed by a CLI (`npm run admin:bootstrap -- --tier pine`). An election admin
+  enrolls at federal the same way (`npm run admin:bootstrap -- --tier federal`), choosing "Federal
+  election office" on `/enroll`. The tier must have started once, and running the CLI again adds
+  another registrar or admin. State tiers have neither. Each tier's database fixes the roles it
+  accepts: county migration 0101 allows voters and registrars only, and federal migration 0302
+  allows admins only, with admin bootstrap codes as the only enrollment codes.
 - **Rate limits** (in memory, per process): apply 5 per 10 minutes, application status 30 per
   10 minutes, enrollment code 10 per 10 minutes, login 20 per minute. The client key is the
   `cf-connecting-ip` header in production and the socket address in dev. IPv6 addresses are
@@ -216,22 +224,75 @@ retried by the same loops.
 
 ## 7. Election lifecycle and manifest
 
-`DRAFT → KEY_CEREMONY → OPEN → CLOSED → TALLYING → CERTIFIED`. Each step is a board entry at all three tiers.
+`DRAFT → KEY_CEREMONY → OPEN → CLOSED → TALLYING → CERTIFIED`. The lifecycle is linear and
+forward-only. Phase 3 built it up to CLOSED; TALLYING and CERTIFIED come with the tally (§12).
 
-1. **DRAFT.** The federal admin creates the election from config. Contests belong to a
-   jurisdiction. In the demo there is one federal contest (President), one state contest each
-   (Governor) and one county contest each (Sheriff). Every contest has a **Skip** option and
-   **exactly one** selection (§8.3).
-2. **KEY_CEREMONY.** Each trustee runs `tools/trustee keygen` (§8.2) and uploads their public key
-   plus a proof of knowledge to federal. Federal computes the joint key.
-3. **Manifest.** Federal signs the manifest: election id, contests, the ballot style for each county,
-   the trustee public keys and proofs, joint key `K`, the open and close times, and the tier public
-   keys. Every tier and the browser verify it against the **federal key pinned in config / the SPA build**.
-4. **OPEN.** Each county publishes its alias roster (§10.1). Each tier accepts ballots only inside the
-   manifest window and while its own state is OPEN.
-5. **CLOSED.** Tiers reject new ballots. The final reconciliation (§11) must show every county
-   matching at all three tiers **before** tallying can start.
+**Federal drives it, and signs every step.** An election admin (§6) runs each step on the `/admin`
+page. Each admin action is one transaction at federal, under an advisory lock, and records an
+`election_admin_actions` row naming the admin. A state change also writes a federal-signed
+**lifecycle record**, its `state_change` board entry and the `election_state` update in that same
+transaction. Finalize writes the signed manifest and its board entry instead. A lifecycle record is
+`{version, electionId, seq, from, to, at, manifestHash, prevRecordHash}`, signed under
+`vs/sig/election-state/v1` (§9). Record *n* moves the election into the *n*-th state, and
+`prevRecordHash` is the hash of record *n−1*, so one election's records form a hash chain. Records
+from OPEN on carry the manifest's hash.
+
+1. **DRAFT.** The admin creates the election. The id defaults to the config's demo election
+   (`demo-2026`) but can be changed, so the demo can be re-run. An id is never reused (409
+   `election_exists`), and old elections stay listed. The title and contests come from config.
+   Contests belong to a jurisdiction. In the demo there is one federal contest (President), one
+   state contest each (Governor) and one county contest each (Sheriff). Every contest has a
+   **Skip** option and **exactly one** selection (§8.3).
+2. **KEY_CEREMONY.** Each trustee runs `trustee:keygen` (§8.2) and gives the admin their public key
+   file, which the admin uploads. Federal accepts one key per configured trustee (the six tier ids),
+   and only with a valid proof of knowledge bound to this election and trustee. It refuses an
+   unknown trustee, a second key for the same trustee, and a public key another trustee already
+   uploaded.
+3. **Manifest** (still KEY_CEREMONY). The admin sets the open and close times and finalizes. That
+   needs all six keys and a close time in the future. Federal computes `K = ΣK_i`, which re-checks
+   every proof, then builds the manifest from config and signs it under `vs/sig/manifest/v1`. The
+   manifest holds the election id, title, open and close times, contests, one ballot style per
+   county, the trustee keys and proofs in config order, the joint key `K`, and the tier public
+   keys. It is stored append-only and published as a `manifest` board entry. It can't be
+   finalized twice, and no key can be uploaded after it.
+4. **OPEN.** Record 3 binds the manifest's hash. Open doesn't check the clock: intake enforces the
+   manifest window (voting phase). When voting is built, each county publishes its alias roster
+   here (§10.1), and each tier accepts ballots only inside the window and while its own state is
+   OPEN.
+5. **CLOSED.** The admin closes the election by hand, behind a confirm dialog. Tiers then reject
+   new ballots. The final reconciliation (§11) must show every county matching at all three tiers
+   **before** tallying can start.
 6. **TALLYING → CERTIFIED** (§12).
+
+**Every other tier follows by pull and verifies everything itself.** Every state and county runs a
+follow loop. Every `ELECTION_SYNC_INTERVAL_MS` (default 5 s) it reads federal's public
+`GET /elections` and `GET /elections/:id`, and trusts nothing it hasn't checked against the
+**federal key pinned in its own config**:
+- **The manifest** must be signed by that key and must equal what config says, field by field:
+  the title, every contest, every county's ballot style, every tier public key, and the trustee
+  ids in config order. Every trustee proof must verify, and the joint key must be the sum of the
+  trustee keys. The browser and the trustee CLI run the same check (`@vs/crypto/election`).
+- **New records** apply only as the valid next link after the tier's own head: the next `seq`, the
+  right previous hash, an allowed transition, and from OPEN on, the hash of the manifest this tier
+  verified. The longest valid prefix applies in one transaction. Each record becomes the tier's
+  own `state_change` board entry, carrying federal's signed record. The manifest is stored as soon
+  as federal publishes it, so every board reads DRAFT, KEY_CEREMONY, manifest, OPEN, CLOSED.
+- **A refused record or manifest** writes nothing and is logged as an error on every pass while it
+  persists. A forged, tampered, replayed or regressing record fails the signature or the chain
+  rules. A record or manifest that **does** carry federal's valid signature but differs from one
+  already applied is logged as equivocation (`record_conflict`, `manifest_conflict`). Federal is
+  blamed only for statements it really signed.
+- A tier that was down catches up when it returns. Federal lists only its 100 newest elections, so
+  a tier also fetches every election it already follows that isn't final.
+- `election_state.state` is only a cache of the signed chain. If the two ever disagree, the tier
+  refuses to act on either: a 500 at federal, an "apply failed" error in the loop.
+
+Every tier answers `GET /election-status/:id` with its own view: its state, the manifest hash it
+stored, and the last federal record it applied. The public `/election` page fetches all six,
+checks each tier's record against the pinned key, and shows whether they match federal.
+
+Neither Open nor the `/admin` page waits for the followers or for the trustees' checks (§8.2).
+They show the results, and the admin decides.
 
 ## 8. Ballot cryptography
 
@@ -265,9 +326,33 @@ pick a random `w`, set `A = w·G`, `c = H(vs/pok, electionId, i, K_i, A)` and `z
 slot holds the identity point. The **proof is required**: without it the last trustee could pick
 `K_n = K' − ΣK_j` and control the whole key (a rogue-key attack). The joint key is `K = Σ K_i`.
 
-The demo has one trustee per office: federal, aurora, borealis, pine, cedar and harbor. All six
-are needed to decrypt (n-of-n), and in the demo Patrick holds every key file. k-of-n with Pedersen
-DKG [R16] is Could (§18).
+The demo has one trustee per office. In config order (the order the manifest lists them) they are
+federal, aurora, pine, cedar, borealis and harbor. All six are needed to decrypt (n-of-n), and in
+the demo Patrick holds every key file. k-of-n with Pedersen DKG [R16] is Could (§18).
+
+**The trustee CLI** (`tools/trustee`, built in Phase 3) runs on the trustee's machine, never on a
+server.
+- `npm run trustee:keygen -- --election <id> --trustee <tierId>` (or `--all` for the demo) writes
+  two files to `trustees/<electionId>/` (gitignored; `--out` picks another folder):
+  - `<trustee>.share.json` holds the secret `s_i` (format `vs-trustee-share/v1`). It is created
+    with mode 0600 in a 0700 folder, is never overwritten, and its contents are never printed;
+  - `<trustee>.pub.json` holds `{trusteeId, publicKey, pok}`, the file the admin uploads.
+
+  The `/admin` page refuses a share file uploaded by mistake.
+- `npm run trustee:check -- --share <file> --federal <url>` (or `--manifest <file>`) lets a trustee
+  check the finalized manifest themselves. It must pass the full verification in §7, and it must
+  hold **this trustee's own key**, the one matching the secret in the share file. A federal admin who
+  uploaded a key in the trustee's name is caught here (`key_substituted`).
+  - The CLI also asks every state and county for its `/election-status` (always with `--federal`,
+    and with `--manifest --tiers`). Each tier must hold this same manifest.
+  - That second check matters because a dishonest federal can tell this unsigned CLI apart from
+    the tiers' signed requests. It could show trustees one validly signed manifest and the tiers
+    another. A tier holding a different manifest, or a federal record that binds one, fails with
+    `manifest_equivocation`.
+  - Exit codes: 0 means everything checked out. 2 means the manifest was refused. 1 means a usage
+    or I/O error, or that some tier was unreachable or hadn't synced yet. Trustees should run it
+    after finalize, once the tiers have synced, and before the admin opens the election.
+- Decryption shares are added with the tally (§12).
 
 ### 8.3 Encrypting a ballot
 For each contest `c` and option `o`, the browser encrypts `m ∈ {0,1}` with exponential ElGamal [R4]:
@@ -322,7 +407,7 @@ or baby-step giant-step. Combining refuses to run if:
 |---|---|---|---|
 | Tier signing key (Ed25519), one per tier instance | that tier | `keys/<tier>.key` (gitignored); root-only env file on the server | board entries, confirmations, registry records, manifests (federal) |
 | Tier public keys | everyone | `config/jurisdictions.json` → pinned in the SPA build | verifying all of the above |
-| Trustee share `s_i` | trustee (Patrick, in the demo) | `*.share.json`, **never on a server** | key ceremony, partial decryption |
+| Trustee share `s_i` | trustee (Patrick, in the demo) | `trustees/<electionId>/<trustee>.share.json` (gitignored), **never on a server** | key ceremony, `trustee:check`, partial decryption |
 | `K_states` (HMAC, 32 bytes) | state tiers only | `keys/states_fp.key` (gitignored), or `STATES_FP_KEY`, which wins | cross-state fingerprints (§5) |
 | DB passwords | each tier | `.env` (dev), root-only env file on the server | Postgres |
 
@@ -344,7 +429,12 @@ one purpose can never be replayed as another.
 | `vs/sig/board-entry/v1` | `entry_hash` (§13.2) |
 | `vs/sig/confirmation/v1` | `JCS(confirmation)` (§10.3) |
 | `vs/sig/manifest/v1` | `JCS(manifest)` (§7) |
+| `vs/sig/election-state/v1` | `JCS(record)`: federal's lifecycle records (§7) |
 | `vs/sig/request/v1` | tier-to-tier requests: `lp(method) ‖ lp(path) ‖ lp(sender) ‖ lp(audience) ‖ u64(timestampMs) ‖ SHA-256(body)` |
+
+Election hashes are tagged the same way: `SHA-256(lp(tag) ‖ JCS(value))`, with
+`vs/manifest-hash/v1` for the manifest hash that records carry from OPEN on, and
+`vs/election-record/v1` for the hash that links each lifecycle record to the one before it.
 
 Tier-to-tier requests carry their signature in the `x-vs-tier`, `x-vs-timestamp` and
 `x-vs-signature` headers. Receivers keep a replay cache. A request that has a body but no raw body
@@ -498,8 +588,9 @@ written after a superuser dropped a CHECK) is reported and left out of the diff.
 Known limits:
 - Episode state lives in memory, so after a restart an ongoing problem can be recorded once more.
   Alert dedup keys still collapse identical bodies.
-- A tier learns which elections exist only from its own `election_state` and `ballots`. Phase 3
-  must therefore write `election_state` at every tier when the manifest is published.
+- A tier learns which elections exist only from its own `election_state` and `ballots`. Every
+  tier writes `election_state` as it applies federal's lifecycle records (§7), so the reconciler
+  sees a new election at all six tiers, and a new election raises no alert (tested in e2e).
 
 The public dashboard shows all three tiers' numbers side by side, with alerts.
 
@@ -562,12 +653,26 @@ Phase 2 tables (column lists are the only columns the app role may `UPDATE`):
 | federal | `fingerprint_flags` (append-only) | `SELECT, INSERT` |
 | federal | `states_key_check` (one row, §5) | `SELECT, INSERT` |
 
-The auth tables are common so Phase 3 election admins can use them at the state and federal
-tiers. `application_events` also records registrar actions (`enrollment_code_issued`,
-`passkey_recovery`) with the acting registrar's id.
+The auth tables are common, and each tier type narrows the roles they accept (§6): common 0005
+widens the CHECKs to include `admin` and `admin_bootstrap`, then county 0101 allows only voters and
+registrars and federal 0302 allows only admins. `application_events` also records registrar
+actions (`enrollment_code_issued`, `passkey_recovery`) with the acting registrar's id.
+
+Phase 3 tables (all append-only, so the app role gets no `UPDATE`):
+
+| Where | Table | Privileges |
+|---|---|---|
+| every tier (0006) | `election_records`: federal's signed lifecycle records, as signed or as applied | `SELECT, INSERT` |
+| every tier | `election_manifests`: at most one signed manifest per election | `SELECT, INSERT` |
+| federal (0301) | `election_trustee_keys`: uploaded trustee public keys with their proofs | `SELECT, INSERT` |
+| federal | `election_admin_actions`: every admin action with the admin's principal id | `SELECT, INSERT` |
+
+`election_records` also has a CHECK that pins the linear lifecycle (record *n* moves into the
+*n*-th state) and ties the stored record's fields to its columns. A link trigger refuses a record
+whose predecessor is missing (SQLSTATE `VS003`).
 
 **Append-only.** `BEFORE UPDATE OR DELETE` row triggers and a `BEFORE TRUNCATE` statement trigger
-on `ballots` and `board_entries` raise SQLSTATE `VS001`. The app role has no privilege to drop or
+on `ballots`, `board_entries` and the append-only tables above raise SQLSTATE `VS001`. The app role has no privilege to drop or
 disable them, so a compromised app can't rewrite history. The triggers also fire for the owner
 role. However, the owner owns the tables and could disable them, so the owner credential is used
 only for migrations. A database superuser can also disable triggers. Both cases are the "insider
@@ -595,9 +700,13 @@ Entry types: `manifest`, `state_change`, `roster_entry`, `credential_enroll`, `c
 against its type's schema before it is appended.
 
 `credential_enroll` is `{countyId, role, via}`, where `via` is `enrollment_code`, `recovery_code`,
-`bootstrap_code` or `session`. `credential_revoke` is `{countyId, role, reason, credentials}`: one entry per action,
+`bootstrap_code` or `session`. At federal, `countyId` is `federal` and `role` is `admin`. `credential_revoke` is `{countyId, role, reason, credentials}`: one entry per action,
 giving the number of passkeys revoked. Neither carries a credential id or an alias, so the public
-enrollment and recovery counts can't be linked to Phase 3 roster aliases.
+enrollment and recovery counts can't be linked to roster aliases (§10.1).
+
+`state_change` is `{electionId, from, to, at, federal}`, where `federal` is federal's signed
+lifecycle record, so anyone reading any tier's board can verify the step against the federal key.
+`manifest` is the signed manifest itself. Neither holds any identity.
 
 A `ballot_cast` entry's body is `{electionId, alias, seq, tc, countyId}`. The ballot itself lives in
 `ballots`, and `tc` is its hash, so the chain still commits to it without storing every ballot
@@ -615,10 +724,15 @@ An advisory-locked runner applies `NNNN_name.sql` files from an ordered list of 
 `schema_migrations` stores each file's SHA-256, so editing a migration after it has run is refused
 instead of silently drifting.
 
+Built so far: common 0001–0006 (0004 auth, 0005 admin role, 0006 election lifecycle), county 0100
+(registration) and 0101 (roles), state 0200 (registry), and federal 0300 (fingerprints), 0301
+(elections) and 0302 (admin roles).
+
 ## 14. API sketch
 
 Paths are relative to the tier prefix (§3). Unless marked otherwise, endpoints require a voter
-session (V), a registrar or admin session (R), or a valid tier signature (T). The rest are public.
+session (V), a registrar session (R), an election admin session at federal (A), or a valid tier
+signature (T). The rest are public.
 
 | Tier | Method + path | Auth | Purpose |
 |---|---|---|---|
@@ -638,6 +752,14 @@ session (V), a registrar or admin session (R), or a valid tier signature (T). Th
 | state | `GET /registry/events?after=&limit=` | T (county) | status changes for that county's applications, by cursor (built) |
 | federal | `POST /fingerprints` | T (state) | cross-state duplicate check (built) |
 | federal | `GET /fingerprints/flags?after=&limit=` | T (state) | duplicate flags for that state, by cursor (built) |
+| federal | `POST /passkeys/register/{options,verify}`, `POST /login/{options,verify}`, `GET /session`, `POST /logout`, `GET /passkeys` | admin bootstrap code or A | election admin passkeys and sessions, the same routes as a county's (built) |
+| federal | `GET /elections`, `GET /elections/:id` | – | the 100 newest elections; one election with its trustee slots, signed manifest and signed lifecycle records. Followers, the website and `trustee:check` verify everything in it (built) |
+| federal | `POST /elections` | A | create (DRAFT); 409 `election_exists` (built) |
+| federal | `POST /elections/:id/start-ceremony` | A | DRAFT → KEY_CEREMONY (built) |
+| federal | `POST /elections/:id/trustees` | A | upload one trustee public key with its proof; 400 `invalid_trustee_key` or `unknown_trustee`, 409 `trustee_exists`, `duplicate_key` or `manifest_finalized` (built) |
+| federal | `POST /elections/:id/finalize` | A | `{opensAt, closesAt}` → the signed manifest; 409 `trustees_missing` or `manifest_exists`, 400 `bad_window` (built) |
+| federal | `POST /elections/:id/open`, `POST /elections/:id/close` | A | KEY_CEREMONY → OPEN (409 `manifest_missing` before finalize); OPEN → CLOSED (body `{confirm: true}`) (built) |
+| all | `GET /election-status/:id` | – | this tier's own view: state, stored manifest hash, last applied federal record; all nulls for an election it doesn't know yet (built) |
 | all | `POST /ballots` | ballot signature | cast (§10.3) |
 | all | `POST /ballots/spoiled` | – | post an audited ballot |
 | all | `GET /ballots/:tc` | – | Check my vote |
@@ -648,7 +770,6 @@ session (V), a registrar or admin session (R), or a valid tier signature (T). Th
 | all | `GET /reconcile/status`, `GET /alerts` | – | per-pair reconciler status and recorded alerts (built) |
 | all | `GET /counts`, `GET /results` | – | public data |
 | all | `POST /roster` | T (county) | roster entries |
-| federal | `POST /elections`, `POST /elections/:id/trustees`, `POST /elections/:id/{open,close}` | R | lifecycle |
 | all | `POST /elections/:id/shares` | trustee proof | decryption shares |
 
 ## 15. Website (Vite + React SPA)
@@ -657,13 +778,14 @@ session (V), a registrar or admin session (R), or a valid tier signature (T). Th
 |---|---|---|
 | `/` | anyone | home page with links (built) |
 | `/register` | voter | apply with a generated sample identity, see status (built) |
-| `/enroll` | voter | enrollment code → passkey (built) |
+| `/enroll` | voter, registrar, election admin | enrollment code → passkey; "Federal election office" for an admin (built) |
 | `/login` | voter, registrar | passkey sign-in, session status, extra passkeys (built) |
+| `/election` | public | the election at all six tiers side by side: state, manifest hash, last record, Match / Catching up / Mismatch. The browser verifies federal's manifest and records against the pinned key and re-checks each tier's record itself (built) |
 | `/vote` | voter | ballot → tracking code → Cast or Audit → **3-line confirmation** |
 | `/check` | anyone with a receipt | 3-line status from `tc` |
 | `/audit` | voter | shows the audited ballot's selections (§8.5) |
 | `/registrar` | registrar | queue, approve, reject, enrollment codes, recovery (built) |
-| `/admin` | election admin | lifecycle, key ceremony status, tally |
+| `/admin` | election admin | passkey sign-in at federal; create, start the key ceremony, upload trustee `.pub.json` files (checked in the browser first), finalize with the voting window, open, close behind a confirm dialog (built). Tally later |
 | `/dashboard` | public | live ballot counts per county **at all 3 tiers side by side**, sealed-total match ✓/✗, alerts |
 | `/results` | public | county / state / federal results side by side |
 | `/outbox` | dev | simulated email: vote notices, enrollment letters (Should) |
@@ -681,24 +803,28 @@ config/jurisdictions.json        states, counties, contests, ports, origins, tie
 packages/crypto/                 pure TS, no I/O, browser + Node; tsconfig forbids Buffer/TextEncoder/WebCrypto
   src/ledger/                    JCS, hashes, tagged Ed25519, board chain, tracking code, reconcile hashes
   src/ballot/                    ElGamal, proofs, ballot encrypt/verify/audit, tally and decryption
+  src/election/                  manifest build/sign/verify, lifecycle records and chain checks
+                                 (@vs/crypto/election; used by tiers, the browser and tools/trustee)
 packages/shared/                 zod schemas: config, API bodies, manifest, ballot, confirmation, board
                                  entries, alerts, reconcile; Node-only helpers under @vs/shared/node
 packages/identities/             deterministic fake identities (regulars, cross-state movers, namesakes)
 packages/server-core/            Fastify app, env config, pg pool, migrations (+ common SQL), board store,
                                  tier identity/binding, tier request signing, signed peer client,
-                                 CORS, rate limits, reconciler; auth/ (passkeys, sessions, codes);
-                                 later intake and catch-up
+                                 CORS, rate limits, reconciler, BackgroundLoop; auth/ (passkeys,
+                                 sessions, codes); lifecycle/ (election store, follow loop,
+                                 per-tier status); later intake and catch-up
 services/county/                 applications, registrar routes, sync with the state
 services/state/                  DMV seed and check, registry, fingerprints, sync with federal
-services/federal/                fingerprints and flags
+services/federal/                fingerprints and flags; elections/ (lifecycle admin routes)
 services/launcher/               starts every tier instance in config (dev); only it reads .env
-web/                             the SPA: register, enroll, login, registrar pages
+web/                             the SPA: register, enroll, login, registrar, admin, election pages
 db/                              plan.ts + bootstrap.ts: emit bootstrap SQL (roles, databases, grants)
 tools/keys/                      keys:generate (tier keys and K_states)
-tools/admin/                     admin:bootstrap (first registrar's enrollment code)
+tools/admin/                     admin:bootstrap (first registrar's or election admin's code)
 tools/e2e/                       cross-tier end-to-end tests (all six tiers in-process)
 tools/test-harness/              npm test: embedded throwaway Postgres + every workspace's tests
-tools/trustee/                   keygen, decryption shares (keys stay off-server)
+tools/trustee/                   trustee:keygen and trustee:check (built); decryption shares later
+                                 (keys stay off-server)
 tools/verifier/                  independent verifier (packages/crypto only)
 tools/simulator/                 voters, turnout, attacks, scorecard
 tools/virtual-authenticator/     software WebAuthn authenticator (built)
@@ -758,7 +884,8 @@ Solo project; Patrick manages the timeline. Build in this order, so the walkthro
 1. Workspace skeleton, config, key generation, bootstrap SQL, server-core, launcher, migrations, health checks. **Done (Phase 1)**, including the signed board and the reconciler from item 6.
 2. `packages/crypto`: ElGamal, both proofs, tracking code, decryption shares, PoK, tests (§19). **Done (Phase 1).**
 3. Registration: DMV seed, apply → approve → state registry → federal fingerprints; enrollment code; passkeys (voter and registrar). **Done (Phase 2)**, including passkey recovery from the Should list.
-4. Election lifecycle and manifest, trustee keygen CLI.
+4. Election lifecycle and manifest, trustee keygen CLI. **Done (Phase 3)**, with the trustee's
+   manifest check, election admins at federal, and the `/admin` and `/election` pages.
 5. Voting: roster, shared intake, **three-way cast, the 3-line confirmation screen**, Check my vote, Benaloh audit.
 6. Sealed running totals, reconciler and alerts, dashboard.
 7. Tally: trustee decryption CLI, results at all three tiers, certification check.
@@ -785,7 +912,8 @@ Solo project; Patrick manages the timeline. Build in this order, so the walkthro
 ## 19. Testing
 
 `npm test` runs every workspace's tests with `node --test`, plus `web/test` and `tools/e2e`. After
-Phase 2 there are 738 tests; one is skipped on Windows (the POSIX key-file permission check).
+Phase 3 there are 977 tests; one is skipped on Windows (the POSIX key-file permission check). The
+trustee CLI's file-mode checks are skipped on Windows too.
 
 - **Crypto:**
   - encrypt/decrypt round trip, and every proof verifies;
@@ -804,7 +932,7 @@ Phase 2 there are 738 tests; one is skipped on Windows (the POSIX key-file permi
 - **Services** (integration): `npm test` starts an **embedded throwaway PostgreSQL 18** on a free
   local port, applies the real bootstrap plan, and removes it afterwards. The host's `vote_test_*`
   databases exist, but local tests don't need the tunnel. Coverage:
-  - the intake rules in §10.3 one by one (Phase 3);
+  - the intake rules in §10.3 one by one (with voting);
   - UPDATE, DELETE, TRUNCATE and `DISABLE TRIGGER` are refused for the app role (no privilege,
     42501). For the owner role, UPDATE, DELETE and TRUNCATE are refused by the triggers (VS001);
   - a role can't connect to another `vote_*` database;
@@ -821,12 +949,35 @@ Phase 2 there are 738 tests; one is skipped on Windows (the POSIX key-file permi
   - rate limits, including IPv6 /64 grouping, the DMV `no_match` budget and an empty DMV
     (503, not `no_match`);
   - federal holds no `K_states`, refuses a mismatched `keyCheck`, and flags both sides of a
-    duplicate.
+    duplicate;
+  - election lifecycle: every federal admin route refuses a missing, garbage, voter, registrar or
+    other-tier session; transitions run forward only; trustee keys without a valid proof, for an
+    unknown trustee, repeated, or after finalize are refused (S15); every admin action is recorded
+    with the admin's id;
+  - follow loop: a record signed by another key, tampered, replayed, out of order, regressing
+    (OPEN → DRAFT) or off the chain is refused, and only the valid prefix applies. A forged or
+    config-mismatched manifest (title, contests, tier keys, trustees, a rogue key, a wrong joint
+    key) is refused. A validly signed but different record or manifest is reported as
+    equivocation, and an unsigned one is not. A tier catches up after an outage, and an election
+    dropped from federal's list still propagates. A cache that disagrees with the signed chain
+    stops everything;
+  - trustee CLI: share files are never overwritten or printed. `trustee:check` catches a
+    substituted key, a wrong joint key, a bad signature and a federal that shows trustees a
+    different manifest from the tiers;
+  - the website's verification marks a record verified by its hash (a forged copy of a verified
+    record shows as not verified) and shows federal's unsigned state only as a claim.
 - **Registration end to end** (`tools/e2e`): all six tiers run in-process over real HTTP with the
   virtual authenticator. The 11 scenarios cover the happy path (apply, approve, enroll, login, a
   second passkey), code expiry and replay, S11 (same licence), the namesake `pending_review` case,
   S10 (cross-state mover), county scope and role checks, tier-signature checks, a state or federal
   outage with recovery afterwards, passkey recovery, and a final scan that no board holds PII.
+- **Election lifecycle end to end** (`tools/e2e`, 12 scenarios): admin bootstrap and passkey login
+  at federal; admin route refusals; create and key ceremony; `trustee:keygen --all`; the S15 cases
+  at upload; finalize, then `trustee:check` for all six trustees (a second share for the same
+  trustee is caught as `key_substituted`); open with one county down, then that county catching
+  up; a stub federal serving forged, mismatched and equivocating manifests and records, which every
+  follower refuses; no reconciler alert for the new election; close, with every tier ending
+  CLOSED under the same manifest and every board chain valid.
 - **End to end (voting):**
   - the simulator casts about 200 ballots across all counties;
   - county, state and federal results equal each other **and** the simulator's ground truth;

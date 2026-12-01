@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { B64u32Schema, IsoTimestampSchema, TierIdSchema } from './primitives.js';
+import { B64u32Schema, ElectionIdSchema, IsoTimestampSchema, TierIdSchema } from './primitives.js';
 
 // keys/<tierId>.key, JSON, mode 0600 where the OS supports it. Never committed (keys/ is gitignored).
 export const TierKeyFileSchema = z.strictObject({
@@ -23,3 +23,16 @@ export const StatesFpKeyFileSchema = z.strictObject({
 });
 
 export type StatesFpKeyFile = z.infer<typeof StatesFpKeyFileSchema>;
+
+// trustees/<electionId>/<trusteeId>.share.json (gitignored; DESIGN 8.2, 9): one trustee's secret
+// key share s_i for one election. Written once (flag wx, mode 0600) by `npm run trustee:keygen`;
+// never on a server, never uploaded, never printed.
+export const TrusteeShareFileSchema = z.strictObject({
+  format: z.literal('vs-trustee-share/v1'),
+  electionId: ElectionIdSchema,
+  trusteeId: TierIdSchema,
+  secretScalar: B64u32Schema, // s_i: 32-byte little-endian scalar in [1, l), canonical base64url
+  publicKey: B64u32Schema, // K_i = s_i·G (ristretto255)
+  createdAt: IsoTimestampSchema,
+});
+export type TrusteeShareFile = z.infer<typeof TrusteeShareFileSchema>;

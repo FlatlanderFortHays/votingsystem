@@ -7,7 +7,14 @@ import { testDb, underHarness } from '@vs/test-harness/env';
 import { COMMON_MIGRATIONS_DIR, createPool, listMigrations, runMigrations } from '../src/index.js';
 import { migrate, resetSchema } from './helpers/db.js';
 
-const ALL = ['0001_board', '0002_ballots', '0003_mutable_state', '0004_auth'];
+const ALL = [
+  '0001_board',
+  '0002_ballots',
+  '0003_mutable_state',
+  '0004_auth',
+  '0005_admin_role',
+  '0006_election_lifecycle',
+];
 
 describe('listMigrations (files only)', () => {
   let tmp: string;
@@ -27,6 +34,8 @@ describe('listMigrations (files only)', () => {
         ['0002_ballots', 2],
         ['0003_mutable_state', 3],
         ['0004_auth', 4],
+        ['0005_admin_role', 5],
+        ['0006_election_lifecycle', 6],
       ],
     );
     for (const f of files) assert.match(f.checksum, /^[0-9a-f]{64}$/);
@@ -94,6 +103,8 @@ describe('runMigrations', { skip: underHarness() ? false : 'run through npm test
       'applied 0002_ballots',
       'applied 0003_mutable_state',
       'applied 0004_auth',
+      'applied 0005_admin_role',
+      'applied 0006_election_lifecycle',
       'database is up to date',
     ]);
   });
@@ -140,7 +151,7 @@ describe('runMigrations', { skip: underHarness() ? false : 'run through npm test
       const { rows } = await owner.query("SELECT to_regclass('public.ok_part') AS t");
       assert.equal((rows[0] as { t: unknown }).t, null);
       const applied = await owner.query('SELECT version FROM schema_migrations');
-      assert.equal(applied.rowCount, 4);
+      assert.equal(applied.rowCount, ALL.length);
     } finally {
       await owner.end();
     }
@@ -159,7 +170,7 @@ describe('runMigrations', { skip: underHarness() ? false : 'run through npm test
       ]);
       assert.deepEqual([...ra, ...rb].sort(), ALL);
       const { rows } = await a.query('SELECT version FROM schema_migrations');
-      assert.equal(rows.length, 4);
+      assert.equal(rows.length, ALL.length);
     } finally {
       await a.end();
       await b.end();

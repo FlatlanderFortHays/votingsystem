@@ -43,6 +43,8 @@ export interface ServerEnv {
   rateLimitMultiplier: number;
   registrationSyncEnabled: boolean;
   registrationSyncIntervalMs: number;
+  electionSyncEnabled: boolean;
+  electionSyncIntervalMs: number;
 }
 
 // Tiers are only ever reached through the local tunnel end or a reverse proxy on the same host,
@@ -166,6 +168,8 @@ export function parseServerEnv(env: NodeJS.ProcessEnv): ServerEnv {
     rateLimitMultiplier: int('RATE_LIMIT_MULTIPLIER', 1, 1, 100_000),
     registrationSyncEnabled: bool('REGISTRATION_SYNC_ENABLED', true),
     registrationSyncIntervalMs: int('REGISTRATION_SYNC_INTERVAL_MS', 5_000, 100, MAX_TIMER_MS),
+    electionSyncEnabled: bool('ELECTION_SYNC_ENABLED', true),
+    electionSyncIntervalMs: int('ELECTION_SYNC_INTERVAL_MS', 5_000, 100, MAX_TIMER_MS),
   };
   if (problems.length > 0) throw new Error(`Invalid configuration: ${problems.join('; ')}`);
   return result;

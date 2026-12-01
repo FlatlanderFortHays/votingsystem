@@ -208,7 +208,7 @@ describe(
         await handle.close();
       }
       assert.deepEqual(events, [
-        'hook:pine:4',
+        'hook:pine:6',
         'factory:a',
         'factory:b',
         'register:a',

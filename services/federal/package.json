@@ -25,6 +25,7 @@
   "devDependencies": {
     "@types/pg": "8.23.1",
     "@vs/test-harness": "*",
+    "@vs/virtual-authenticator": "*",
     "pg": "8.23.1"
   }
 }

@@ -1,6 +1,6 @@
-// Shared setup for the authn tests: a pine county app on the throwaway county test database with
-// the auth extension, a controllable clock, and helpers that drive the HTTP ceremonies with the
-// virtual authenticator.
+// Shared setup for the authn tests: a pine county app on the throwaway county test database (or the
+// federal app on the federal test database) with the auth extension, a controllable clock, and
+// helpers that drive the HTTP ceremonies with the virtual authenticator.
 import assert from 'node:assert/strict';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import {
@@ -74,17 +74,27 @@ export interface AuthHarness extends AuthApp {
 // Rate limits are lifted by default; the rate-limit tests build an app with the real limits.
 const DEFAULT_ENV = { RATE_LIMIT_MULTIPLIER: '1000' };
 
-export async function setupAuth(): Promise<AuthHarness> {
+/**
+ * Default: the pine county app on the county test database (common migrations only). `tierId:
+ * 'federal'` gives the federal app on the federal test database instead (election admins); `dirs`
+ * replaces the migration directories (e.g. FEDERAL_MIGRATION_DIRS).
+ */
+export async function setupAuth(
+  options: { tierId?: 'pine' | 'federal'; dirs?: readonly string[] } = {},
+): Promise<AuthHarness> {
   const cfg = repoConfig();
-  const pool = await resetTestDatabase('county');
-  const identity = randomIdentity('pine', 'county');
+  const mainTierId = options.tierId ?? 'pine';
+  const kind = getTier(cfg, mainTierId).kind;
+  const dbKind = kind === 'federal' ? 'federal' : 'county';
+  const pool = await resetTestDatabase(dbKind, options.dirs);
+  const identity = randomIdentity(mainTierId, kind);
   const board = createBoardStore(identity);
   const clock = new TestClock();
   const apps: FastifyInstance[] = [];
 
   const makeApp = async (
     env: Record<string, string> = {},
-    tierId = 'pine',
+    tierId: string = mainTierId,
     appPool: Pool = pool,
   ): Promise<AuthApp> => {
     const ctx = createTierContext({
@@ -95,7 +105,7 @@ export async function setupAuth(): Promise<AuthHarness> {
       board,
       env: parseServerEnv({
         TIER_ID: tierId,
-        DATABASE_URL: testDb('county').app,
+        DATABASE_URL: testDb(dbKind).app,
         ...DEFAULT_ENV,
         ...env,
       }),
@@ -190,7 +200,11 @@ export function expectError(res: LightMyRequestResponse, status: number, error: 
 export async function newPrincipalWithCode(
   h: AuthApp,
   role: PrincipalRole = 'voter',
-  purpose: EnrollmentPurpose = role === 'voter' ? 'initial' : 'registrar_bootstrap',
+  purpose: EnrollmentPurpose = role === 'voter'
+    ? 'initial'
+    : role === 'admin'
+      ? 'admin_bootstrap'
+      : 'registrar_bootstrap',
 ): Promise<{ principalId: string; code: string; expiresAt: Date }> {
   return withTransaction(h.ctx.pool, async (client) => {
     const { principalId } = await h.auth.createPrincipal(client, { role });

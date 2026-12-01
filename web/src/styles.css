@@ -570,3 +570,130 @@ dialog::backdrop {
 dialog h2 {
   margin-top: 0;
 }
+
+/* ---- election pages ---- */
+
+.muted {
+  color: var(--muted);
+}
+
+.block {
+  display: block;
+}
+
+.hash {
+  white-space: nowrap;
+}
+
+.table-wrap {
+  overflow-x: auto;
+  margin: 0.75rem 0;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+  font-size: 0.95rem;
+}
+
+.data-table th,
+.data-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.5rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.data-table thead th {
+  color: var(--muted);
+  font-size: 0.85rem;
+  border-bottom-width: 2px;
+}
+
+.data-table tbody th {
+  font-weight: 600;
+}
+
+.data-table .hint {
+  font-weight: 400;
+  font-size: 0.85rem;
+}
+
+.badge-tier-match,
+.badge-ok,
+.badge-state-OPEN {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+}
+
+.badge-tier-behind,
+.badge-tier-not_known,
+.badge-waiting,
+.badge-state-KEY_CEREMONY {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+}
+
+.badge-tier-mismatch,
+.badge-tier-unreachable {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+}
+
+.badge-state-DRAFT,
+.badge-state-CLOSED {
+  background: var(--info-bg);
+  border-color: var(--info-border);
+}
+
+.trustee-slot {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.5rem;
+}
+
+.trustee-slot p {
+  margin: 0.25rem 0;
+}
+
+.command {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.35rem;
+}
+
+.command .code-block {
+  flex: 1 1 20rem;
+  font-size: 0.85rem;
+}
+
+fieldset.choice {
+  border: none;
+  padding: 0;
+  margin: 0.75rem 0;
+}
+
+fieldset.choice legend {
+  font-weight: 600;
+  padding: 0;
+  margin-bottom: 0.25rem;
+}
+
+.radio {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.25rem 0;
+}
+
+.radio input {
+  width: 1.15rem;
+  height: 1.15rem;
+  min-height: 0;
+}
+
+.radio label {
+  font-weight: 400;
+}

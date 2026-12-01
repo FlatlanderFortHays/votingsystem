@@ -12,6 +12,7 @@ export const ROLE_FOR_PURPOSE: Readonly<Record<EnrollmentPurpose, PrincipalRole>
   initial: 'voter',
   recovery: 'voter',
   registrar_bootstrap: 'registrar',
+  admin_bootstrap: 'admin',
 };
 
 export interface EnrollmentCodeRow {

@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@simplewebauthn/browser": "14.0.0",
+    "@vs/crypto": "*",
     "@vs/identities": "*",
     "@vs/shared": "*",
     "react": "19.3.1",

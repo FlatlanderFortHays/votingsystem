@@ -179,7 +179,25 @@ const alerts = {
 const credential = { credentialId: 'abc', publicKey: 'pQECAyYgASFY', algorithm: -7 };
 const boardBodies: Record<BoardEntryType, unknown> = {
   manifest: { manifest, signature: SIG },
-  state_change: { electionId: 'demo-2026', from: null, to: 'DRAFT', at: T0 },
+  state_change: {
+    electionId: 'demo-2026',
+    from: null,
+    to: 'DRAFT',
+    at: T0,
+    federal: {
+      record: {
+        version: 1,
+        electionId: 'demo-2026',
+        seq: 1,
+        from: null,
+        to: 'DRAFT',
+        at: T0,
+        manifestHash: null,
+        prevRecordHash: null,
+      },
+      signature: SIG,
+    },
+  },
   roster_entry: {
     electionId: 'demo-2026',
     countyId: 'pine',

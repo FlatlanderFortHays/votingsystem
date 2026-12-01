@@ -35,6 +35,21 @@ export function HomePage() {
           </h2>
           <p>County staff: check IDs, approve applications and hand out enrollment codes.</p>
         </li>
+        <li className="card">
+          <h2>
+            <Link to="/election">Election status</Link>
+          </h2>
+          <p>
+            Public: all six tiers side by side, with federal's signed manifest verified in your
+            browser.
+          </p>
+        </li>
+        <li className="card">
+          <h2>
+            <Link to="/admin">Election admin</Link>
+          </h2>
+          <p>Federal election office: create the election, run the key ceremony, open and close.</p>
+        </li>
       </ul>
 
       <section aria-labelledby="how">

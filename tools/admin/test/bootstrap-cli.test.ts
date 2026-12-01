@@ -1,5 +1,7 @@
-// admin:bootstrap argument, config and environment handling (runBootstrap in process). The spawned
-// CLI end to end (code enrolls a registrar) is in packages/server-core/test/auth/bootstrap.test.ts.
+// admin:bootstrap argument, config and environment handling (runBootstrap in process): county
+// tiers get a registrar, federal an election admin, state tiers are refused. The spawned CLI end
+// to end (the code enrolls a registrar or an admin) is in
+// packages/server-core/test/auth/bootstrap.test.ts.
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -37,25 +39,43 @@ describe('admin:bootstrap arguments', () => {
   it('requires --tier', async () => {
     const r = await run(['--no-env-file']);
     assert.equal(r.code, 1);
-    assert.match(r.err.join('\n'), /--tier <countyId> is required/);
+    assert.deepEqual(r.err, ['admin:bootstrap: --tier <countyId|federal> is required']);
   });
 
   it('rejects unknown options and --env-file with --no-env-file', async () => {
     const r1 = await run(['--tier', 'pine', '--bogus']);
     assert.equal(r1.code, 1);
-    assert.match(r1.err.join('\n'), /usage: npm run admin:bootstrap/);
+    assert.equal(
+      r1.err.at(-1),
+      'usage: npm run admin:bootstrap -- --tier <countyId|federal> [--config <path>] [--env-file <path> | --no-env-file]',
+    );
     const r2 = await run(['--tier', 'pine', '--env-file', 'x.env', '--no-env-file']);
     assert.equal(r2.code, 1);
     assert.match(r2.err.join('\n'), /cannot be combined/);
   });
 
-  it('supports county tiers only', async () => {
-    for (const tier of ['aurora', 'borealis', 'federal']) {
-      const r = await run(['--tier', tier, '--no-env-file'], { DATABASE_URL_AURORA: 'x' });
+  it('refuses state tiers', async () => {
+    for (const tier of ['aurora', 'borealis']) {
+      const r = await run(['--tier', tier, '--no-env-file'], {
+        DATABASE_URL_AURORA: 'x',
+        DATABASE_URL_BOREALIS: 'x',
+      });
       assert.equal(r.code, 1);
-      assert.deepEqual(r.err, ['admin:bootstrap: Phase 2 supports county tiers only']);
+      assert.deepEqual(r.err, ['admin:bootstrap: state tiers have no admins or registrars']);
       assert.deepEqual(r.out, []);
     }
+  });
+
+  it('accepts the federal tier (and names its database variable)', async () => {
+    const r = await run(['--tier', 'federal', '--no-env-file'], {});
+    assert.equal(r.code, 1);
+    assert.deepEqual(r.err, [
+      'admin:bootstrap: DATABASE_URL_FEDERAL is not set (in the environment or the env file)',
+    ]);
+    assert.deepEqual(r.out, []);
+  });
+
+  it('refuses an unknown tier', async () => {
     const unknown = await run(['--tier', 'atlantis', '--no-env-file']);
     assert.equal(unknown.code, 1);
     assert.match(unknown.err.join('\n'), /unknown tier "atlantis"/);

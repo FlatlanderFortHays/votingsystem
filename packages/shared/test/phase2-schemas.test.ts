@@ -268,7 +268,7 @@ describe('auth wire shapes', () => {
     bad(LoginVerifyRequestSchema, { challengeId: 'x', response: authenticationResponse });
     bad(LoginOptionsRequestSchema, { username: 'x' });
     bad(LoginVerifyResponseSchema, { token: 'short', session });
-    bad(SessionViewSchema, { ...session, role: 'admin' });
+    bad(SessionViewSchema, { ...session, role: 'root' });
     bad(SessionViewSchema, { ...session, label: 'Ada Lovelace' });
     bad(PasskeyListSchema, {
       passkeys: Array.from({ length: 11 }, () => ({

@@ -6,6 +6,7 @@ import {
   PrincipalRoleSchema,
 } from './auth.js';
 import { DecryptionShareSchema } from './ballot.js';
+import { SignedElectionRecordSchema } from './election.js';
 import { SignedManifestSchema } from './manifest.js';
 import {
   AliasSchema,
@@ -47,12 +48,26 @@ const CredentialSchema = z.strictObject({
 
 export const BoardBodySchemas = {
   manifest: SignedManifestSchema,
-  state_change: z.strictObject({
-    electionId: ElectionIdSchema,
-    from: ElectionStateSchema.nullable(),
-    to: ElectionStateSchema,
-    at: IsoTimestampSchema,
-  }),
+  // One entry per lifecycle step, at every tier (DESIGN 7). `federal` is federal's signed lifecycle
+  // record the entry applies: evidence anyone can check against the pinned federal key.
+  state_change: z
+    .strictObject({
+      electionId: ElectionIdSchema,
+      from: ElectionStateSchema.nullable(),
+      to: ElectionStateSchema,
+      at: IsoTimestampSchema,
+      federal: SignedElectionRecordSchema,
+    })
+    .superRefine((b, ctx) => {
+      const r = b.federal.record;
+      if (r.electionId !== b.electionId || r.from !== b.from || r.to !== b.to || r.at !== b.at) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['federal', 'record'],
+          message: 'the federal record must match electionId, from, to and at',
+        });
+      }
+    }),
   roster_entry: z.strictObject({
     electionId: ElectionIdSchema,
     countyId: TierIdSchema,

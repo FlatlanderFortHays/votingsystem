@@ -1,4 +1,7 @@
-// The contract between authn (createAuthService) and county registration. Types only.
+// The contract between authn (createAuthService) and its consumers: county registration (voters
+// and registrars) and federal's election routes (election admins). Auth runs at county and federal
+// tiers only; each tier type's migrations restrict the roles and purposes its database accepts
+// (county 0101: voter, registrar; federal 0302: admin). Types only.
 import type { FastifyRequest } from 'fastify';
 import type { EnrollmentPurpose, PrincipalRole } from '@vs/shared';
 import type { PoolClient, Queryable } from '../db.js';
@@ -10,7 +13,7 @@ export interface SessionInfo {
   sessionId: string; // uuid
   principalId: string; // uuid
   role: PrincipalRole;
-  countyId: string; // always ctx.tier.id
+  countyId: string; // always ctx.tier.id (the tier id; 'federal' for an election admin)
   label: string;
   createdAt: Date;
   expiresAt: Date; // absolute expiry
@@ -28,9 +31,12 @@ export interface PrincipalSummary {
   activeCodeExpiresAt: Date | null; // latest usable code (unused, unsuperseded, unexpired, attempts < 5)
 }
 
-/** Implemented by createAuthService (authn); consumed by county registration (registration). */
+/**
+ * Implemented by createAuthService (authn); consumed by county registration and by federal's
+ * election lifecycle routes.
+ */
 export interface AuthService {
-  /** The authn HTTP routes (§9.1); register it on the county app. */
+  /** The authn HTTP routes (§9.1); register it on the county or federal app. */
   readonly extension: TierExtension;
   /**
    * Reads `Authorization: Bearer <token>`. Throws HttpError:
@@ -40,15 +46,16 @@ export interface AuthService {
    * On success it refreshes last_seen_at when it is >= 60 s old.
    */
   requireSession(request: FastifyRequest, roles: readonly PrincipalRole[]): Promise<SessionInfo>;
-  /** New principal at this county (random user handle and label). Runs in the caller's transaction. */
+  /** New principal at this tier (random user handle and label). Runs in the caller's transaction. */
   createPrincipal(
     client: PoolClient,
     input: { role: PrincipalRole },
   ): Promise<{ principalId: string }>;
   /**
    * Supersedes the principal's unused codes and issues a new one (TTL env.enrollmentCodeTtlMs).
-   * purpose 'initial' | 'recovery' need a voter; 'registrar_bootstrap' needs a registrar; otherwise,
-   * or for an unknown / disabled principal, it throws Error (a programming error, not an HTTP error).
+   * purpose 'initial' | 'recovery' need a voter; 'registrar_bootstrap' needs a registrar;
+   * 'admin_bootstrap' needs an admin (ROLE_FOR_PURPOSE). Otherwise, or for an unknown / disabled
+   * principal, it throws Error (a programming error, not an HTTP error).
    */
   issueEnrollmentCode(
     client: PoolClient,

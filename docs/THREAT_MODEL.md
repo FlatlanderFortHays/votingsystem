@@ -1,7 +1,8 @@
 # VotingSystem: threat model and scorecard
 
-Status, 2026-11-30: written in Phase 0. S10 and S11 are covered by Phase 2 tests; the other
-scenarios wait for voting and the simulator. This document defines what "more secure than mail-in
+Status, 2026-12-01: written in Phase 0. S10 and S11 are covered by Phase 2 tests, and S15 and
+S20–S22 (the election lifecycle and key ceremony) by Phase 3 tests. The other scenarios wait for
+voting and the simulator. This document defines what "more secure than mail-in
 voting" means for this project, and how the simulator checks it. Design details are in [DESIGN.md](DESIGN.md),
 and sources ([R#]) are in [REFERENCES.md](REFERENCES.md).
 
@@ -62,7 +63,7 @@ before it goes into the final report.
 | 1 | Who is voting | Envelope signature matched by staff: subjective, and varies between jurisdictions | Passkey (UV required) enrolled after an ID check; **each ballot is signed by it** | S08, S13 | **Yes** |
 | 2 | Ballot in transit | Ballots can be stolen, intercepted or lost in the mail; absentee ballots are called the largest source of potential fraud [R22] | Nothing physical in transit; signed, replay-proof submission; a vote notice and re-voting override a thief | S07, S08, S13 | **Yes** |
 | 3 | Voter can verify | At best, "ballot received" tracking | Tracking code, **3 signed confirmations at cast time**, Check my vote, a public board | S02, S04, S05 | **Yes** |
-| 4 | Secrecy | Depends on staff separating envelope from ballot | Ballot encrypted in the browser; key split across every office (n-of-n); only totals decrypted | crypto tests, S15, S16 | **Yes** |
+| 4 | Secrecy | Depends on staff separating envelope from ballot | Ballot encrypted in the browser; key split across every office (n-of-n); only totals decrypted | crypto tests, S15, S16, S21, S22 | **Yes** |
 | 5 | Custody between offices | Procedure and chain-of-custody forms | **Every ballot held by 3 independent databases**; continuous comparison; append-only, signed boards | S01, S02, S03, S04 | **Yes** |
 | 6 | Double voting | Manual roll cross-checks, often after the fact | Proofs stop overvotes; `(alias, seq)` rules; in-state dedup plus a federal cross-state fingerprint match | S06, S09, S10, S11 | **Yes** |
 | 7 | Coercion / vote buying | Voted at home, so a coercer can watch | Re-vote until close, and the receipt doesn't reveal the vote. A coercer who holds the credential until close still wins | S13 | **≈ Equal** |
@@ -86,16 +87,19 @@ regresses. **Must** scenarios are needed for the walkthrough (DESIGN §18).
 | S07 | Must | Replay of an accepted cast request | **No effect** | idempotent intake | same confirmation returned; count unchanged |
 | S08 | Must | Cast request re-pointed at another county, election or alias | **Blocked** | the passkey challenge binds election, alias, seq and `tc` | WebAuthn verification fails at every tier |
 | S09 | Must | Voter submits a second ballot with the same `seq` | **Blocked** + alert | `(alias, seq)` rule | 409 plus an equivocation alert; first ballot stands |
-| S10 | Must | Same person registers in Aurora and Borealis | **Detected** | federal fingerprint match | both registrations `pending_review` (`cross_state_match`); the first county's unused enrollment code is superseded; Phase 3 rosters take only `registered` voters. Tested: e2e 5, federal and state tests |
+| S10 | Must | Same person registers in Aurora and Borealis | **Detected** | federal fingerprint match | both registrations `pending_review` (`cross_state_match`); the first county's unused enrollment code is superseded; rosters (built with voting) take only `registered` voters. Tested: e2e 5, federal and state tests |
 | S11 | Must | Same person registers twice in one state | **Blocked** | state dedup | second application rejected (`already_registered`, same licence). Same name and birth date with a different licence is held as `pending_review` instead. Tested: e2e 3 and 4, state registry tests |
 | S12 | Must | Device malware flips selections; voters audit with probability p | **Detected** at the expected rate | Benaloh audit | measured detection rate within the confidence interval of `1 − (1−p)^k` |
 | S13 | Should | A stolen passkey casts a ballot | **Detected + overridden** | vote notice, re-vote | final tally has the real voter's choice; notice sent |
 | S14 | Should | A county pads its roster with fake aliases | **Detected** | roster size vs state registry count | alert at the state |
-| S15 | Must | Rogue trustee key with no valid proof of knowledge | **Blocked** | PoK check | key rejected; ceremony can't finish |
+| S15 | Must | Rogue trustee key with no valid proof of knowledge | **Blocked** | PoK check at upload, and again in the manifest by every tier, the browser and `trustee:check` | key rejected; ceremony can't finish. A rogue key `K' − ΣK_j` with a copied proof, the identity key, a key proven for another election or trustee, and a manifest carrying a rogue key are all refused. Tested: election e2e 5 and 6, federal election route tests, follow tests, crypto and web election tests |
 | S16 | Must | Trustee publishes a false decryption share | **Blocked** | decryption proof checked at every tier | share rejected; not certified |
 | S17 | Could | Mass fake recoveries in one county | **Detected** | recovery-rate anomaly | alert |
 | S18 | Could | A tier rewrites its own history and re-signs the chain | Partly detected (ballot sets diverge); fully with countersigned checkpoints | reconciler; checkpoints | alert |
 | S19 | – | DoS on one tier | **Not mitigated**: confirmation blocked | – | documented only (R-4) |
+| S20 | Should | A forged, tampered, replayed or regressing lifecycle record or manifest (network attacker, or an impostor at federal's address) | **Blocked** | the federal key pinned in config; sequence, chain and transition rules at every state and county and in the browser | nothing past the valid prefix is applied, the refusal is logged at every pass, and `/election` marks the record not verified. Tested: election e2e 9, follow tests, crypto record tests, web election tests |
+| S21 | Should | A federal admin uploads a key in a trustee's name (key substitution) | **Detected** before Open, if the trustee runs the check | `trustee:check` compares the manifest's key with the trustee's own share | `key_substituted`, exit 2. Tested: election e2e 6, trustee check tests |
+| S22 | Should | A dishonest federal signs two manifests and shows trustees one and the tiers the other (equivocation) | **Detected** | `trustee:check` asks every state and county which manifest it holds; followers compare federal-signed copies | `manifest_equivocation`, exit 2; a follower logs `record_conflict` / `manifest_conflict`, but never for an unsigned copy. Tested: trustee check tests, follow tests |
 
 ### 5.1 Device-malware detection math (S12)
 The device shows the tracking code **before** it learns whether the voter will cast or audit, so
@@ -146,3 +150,11 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
   fingerprints by trying every identity. "Federal never holds `K_states`" holds at code level: no
   federal or county code loads it, and the launcher passes it to state tiers only. A real deployment
   needs a separate keys directory and OS user per tier.
+- **R-14 The ceremony checks are up to the trustees.** Key substitution (S21) and manifest
+  equivocation (S22) are caught only if each trustee runs `trustee:check` after finalize and
+  before Open. Federal doesn't wait for those checks before it opens, and the `/admin` page shows
+  its own verification without blocking Open. A dishonest federal that skips the ceremony can
+  therefore open an election under keys it controls. Every honest trustee who runs the check would
+  see it fail, and the public `/election` page would show any tier holding a different manifest.
+  A real system would require a signed acknowledgement from every trustee before Open. In the
+  demo, one person holds every key anyway (R-11).

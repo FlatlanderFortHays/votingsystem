@@ -31,7 +31,28 @@ const API_MESSAGES: Record<string, string> = {
   not_registered: 'This application is not registered (yet), so no enrollment code can be issued.',
   already_enrolled: 'This voter already has a passkey. Use passkey recovery if they lost it.',
   not_enrolled: 'This voter has no passkey yet. Issue an enrollment code instead.',
+  // election lifecycle (federal admin routes)
+  unknown_election: 'There is no election with this id at the federal tier.',
+  election_exists: 'An election with this id already exists. Election ids are never reused.',
+  invalid_state:
+    'The election is not in the right state for this step (someone may have moved it on). ' +
+    'Refresh and try again.',
+  unknown_trustee: 'This key is for a trustee that is not configured for this election.',
+  invalid_trustee_key:
+    'The federal tier refused this trustee key: its proof of knowledge does not verify for this ' +
+    'election and trustee.',
+  trustee_exists: 'This trustee has already uploaded a key. Keys cannot be replaced.',
+  duplicate_key: 'Another trustee already uploaded this same public key.',
+  manifest_exists: 'The manifest is already finalized for this election.',
+  manifest_missing: 'Finalize the manifest before opening the election.',
+  manifest_finalized: 'The manifest is already finalized, so trustee keys can no longer change.',
+  bad_window: 'The closing time must be in the future.',
+  config_incomplete:
+    "The federal tier's config is missing a tier public key, so the manifest cannot be built.",
 };
+
+/** Codes whose server message carries the useful detail (it is shown, escaped, as text). */
+const SERVER_DETAIL_CODES: ReadonlySet<string> = new Set(['trustees_missing']);
 
 /** Friendly text for a WebAuthn ceremony error (DOMException name or @simplewebauthn code). */
 export function passkeyErrorMessage(err: unknown): string | null {
@@ -72,6 +93,9 @@ export function describeError(err: unknown): string {
       return err.retryAfterSeconds !== null
         ? `Too many attempts. Please wait ${err.retryAfterSeconds} seconds and try again.`
         : 'Too many attempts. Please wait a few minutes and try again.';
+    }
+    if (SERVER_DETAIL_CODES.has(err.code)) {
+      return `Not every trustee has uploaded a key yet (${err.message}).`;
     }
     const known = API_MESSAGES[err.code];
     if (known !== undefined) return known;

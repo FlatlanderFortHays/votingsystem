@@ -9,16 +9,15 @@
   "exports": {
     ".": "./src/index.ts",
     "./ledger": "./src/ledger/index.ts",
-    "./ballot": "./src/ballot/index.ts"
+    "./ballot": "./src/ballot/index.ts",
+    "./election": "./src/election/index.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json"
   },
   "dependencies": {
     "@noble/curves": "2.4.0",
-    "@noble/hashes": "2.4.0"
-  },
-  "devDependencies": {
+    "@noble/hashes": "2.4.0",
     "@vs/shared": "*"
   }
 }

@@ -188,7 +188,7 @@ describe('0004_auth schema', { skip: underHarness() ? false : 'run through npm t
     await expectCode(
       app.query(
         'INSERT INTO principals (id, role, county_id, user_handle, label) VALUES ($1, $2, $3, $4, $5)',
-        [randomUUID(), 'admin', 'pine', randomBytes(32), 'x'],
+        [randomUUID(), 'root', 'pine', randomBytes(32), 'x'],
       ),
       '23514',
     );
@@ -246,6 +246,32 @@ describe('0004_auth schema', { skip: underHarness() ? false : 'run through npm t
         `INSERT INTO sessions (token_hash, id, principal_id, role, county_id, created_at,
            last_seen_at, expires_at) VALUES ($1, $2, $3, 'voter', 'pine', $4, $4, $5)`,
         [randomBytes(16), randomUUID(), p, T0, T1],
+      ),
+      '23514',
+    );
+  });
+
+  it('0005: the common tables accept admin principals, sessions and admin_bootstrap codes', async () => {
+    // The common CHECKs allow every role and purpose; each tier type narrows them (county 0101,
+    // federal 0302), and those migrations are not applied here.
+    const p = await principal('admin');
+    await app.query(
+      `INSERT INTO enrollment_codes (id, principal_id, code_hash, purpose, created_at, expires_at)
+       VALUES ($1, $2, $3, 'admin_bootstrap', $4, $5)`,
+      [randomUUID(), p, randomBytes(32), T0, T1],
+    );
+    await app.query(
+      `INSERT INTO sessions (token_hash, id, principal_id, role, county_id, created_at,
+         last_seen_at, expires_at)
+       VALUES ($1, $2, $3, 'admin', 'pine', $4, $4, $5)`,
+      [randomBytes(32), randomUUID(), p, T0, T1],
+    );
+    // Unknown roles are still refused by the widened CHECKs.
+    await expectCode(
+      app.query(
+        `INSERT INTO sessions (token_hash, id, principal_id, role, county_id, created_at,
+           last_seen_at, expires_at) VALUES ($1, $2, $3, 'root', 'pine', $4, $4, $5)`,
+        [randomBytes(32), randomUUID(), p, T0, T1],
       ),
       '23514',
     );

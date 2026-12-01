@@ -21,12 +21,29 @@ import { resetTestDatabase } from './helpers/db.js';
 import { ELECTION, randomIdentity } from './helpers/fixtures.js';
 
 const T0 = Date.parse('2026-12-01T00:00:00.000Z');
-const stateChange = (i: number) => ({
-  electionId: ELECTION,
-  from: null,
-  to: 'DRAFT',
-  at: new Date(T0 + i * 1000).toISOString(),
-});
+// Schema-valid only: the board checks the body's shape, never federal's signature.
+const stateChange = (i: number) => {
+  const at = new Date(T0 + i * 1000).toISOString();
+  return {
+    electionId: ELECTION,
+    from: null,
+    to: 'DRAFT',
+    at,
+    federal: {
+      record: {
+        version: 1,
+        electionId: ELECTION,
+        seq: 1,
+        from: null,
+        to: 'DRAFT',
+        at,
+        manifestHash: null,
+        prevRecordHash: null,
+      },
+      signature: 'A'.repeat(86),
+    },
+  };
+};
 
 // A client that fails the test if any SQL reaches it.
 const noSqlClient = {

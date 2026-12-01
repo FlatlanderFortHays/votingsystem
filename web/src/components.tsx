@@ -1,7 +1,9 @@
 // Small shared UI pieces. All server-provided text is rendered as React text (escaped).
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import type { ElectionSummary } from '@vs/shared';
 import { useApp } from './app-context.js';
 import { useQueryParam } from './router.js';
+import { STATE_LABELS, type FederalVerification } from './lib/election.js';
 import { countyChoices, isTierDeployed, NOT_DEPLOYED_MESSAGE } from './lib/tiers.js';
 
 /** The selected county, kept in the `?county=` query parameter so links can carry it. */
@@ -143,6 +145,176 @@ export function formatRemaining(ms: number): string {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+/** A hash shown short ('abcd-efgh-ijkl') with the full value in a tooltip and for screen readers. */
+export function HashText({ hash, short }: { hash: string | null; short: string }) {
+  if (hash === null) return <span className="muted">{short}</span>;
+  return (
+    <span className="mono hash" title={hash}>
+      {short}
+      <span className="visually-hidden"> (full hash {hash})</span>
+    </span>
+  );
+}
+
+/**
+ * A modal <dialog> asking the user to confirm a final action. `open` drives showModal/close;
+ * Escape and Cancel call `onCancel`.
+ */
+export function ConfirmDialog({
+  open,
+  title,
+  confirmLabel,
+  onCancel,
+  onConfirm,
+  children,
+}: {
+  open: boolean;
+  title: string;
+  confirmLabel: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const id = useId();
+  useEffect(() => {
+    const dialog = ref.current;
+    if (dialog === null) return;
+    if (open && !dialog.open) dialog.showModal();
+    else if (!open && dialog.open) dialog.close();
+  }, [open]);
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={`${id}-title`}
+      onCancel={(e) => {
+        e.preventDefault();
+        onCancel();
+      }}
+    >
+      {open && (
+        <form
+          method="dialog"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onConfirm();
+          }}
+        >
+          <h2 id={`${id}-title`}>{title}</h2>
+          {children}
+          <div className="actions">
+            <button type="submit" className="button-danger">
+              {confirmLabel}
+            </button>
+            <button type="button" className="button-secondary" onClick={onCancel}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+    </dialog>
+  );
+}
+
+/** Chooser for an election from federal's list (newest first). */
+export function ElectionSelect({
+  elections,
+  value,
+  onChange,
+  disabled = false,
+}: {
+  elections: readonly ElectionSummary[];
+  value: string;
+  onChange: (electionId: string) => void;
+  disabled?: boolean;
+}) {
+  const id = useId();
+  const known = elections.some((e) => e.electionId === value);
+  return (
+    <div className="field">
+      <label htmlFor={id}>Election</label>
+      <select id={id} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
+        {!known && value !== '' && <option value={value}>{value}</option>}
+        {elections.map((e) => (
+          <option key={e.electionId} value={e.electionId}>
+            {e.electionId} ({STATE_LABELS[e.state]})
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+/**
+ * What this browser verified about federal's election detail, against the federal key pinned in
+ * this site's build: the manifest signature and contents, and the lifecycle record chain.
+ */
+export function VerificationSummary({
+  verification,
+  recordCount,
+}: {
+  verification: FederalVerification;
+  recordCount: number;
+}) {
+  const { manifest, records, pinnedKey } = verification;
+  if (!pinnedKey) {
+    return (
+      <Alert tone="error" title="Cannot verify">
+        <p>
+          This site's build has no pinned federal key, so nothing federal says can be verified in
+          this browser.
+        </p>
+      </Alert>
+    );
+  }
+  return (
+    <>
+      {manifest === null ? (
+        <Alert tone="info" title="Manifest not finalized yet">
+          <p>
+            Federal has not published a signed manifest for this election yet. It is finalized
+            during the key ceremony, once all trustees have uploaded their public keys.
+          </p>
+        </Alert>
+      ) : manifest.ok ? (
+        <Alert tone="success" title="Manifest verified in this browser">
+          <p>
+            Federal's manifest signature verified in this browser against the federal key pinned in
+            this site's build. The title, contests, ballot styles, tier keys and trustee list match
+            the site's config, every trustee key has a valid proof of knowledge, and the joint key
+            is their sum.
+          </p>
+          <p>
+            Manifest hash: <code className="code-block">{manifest.manifestHash}</code>
+          </p>
+        </Alert>
+      ) : (
+        <Alert tone="error" title={`Manifest refused (${manifest.reason})`}>
+          <p>{manifest.detail}</p>
+        </Alert>
+      )}
+      {records.ok ? (
+        <Alert tone="success" title="Lifecycle records verified">
+          <p>
+            All {recordCount} lifecycle record{recordCount === 1 ? '' : 's'} carry a valid federal
+            signature, follow each other in sequence and form an unbroken hash chain.
+          </p>
+        </Alert>
+      ) : (
+        <Alert
+          tone="error"
+          title={`Lifecycle record ${records.index + 1} refused (${records.reason})`}
+        >
+          <p>{records.detail}</p>
+          <p>
+            {records.verified.length} of {recordCount} records verified before it.
+          </p>
+        </Alert>
+      )}
+    </>
+  );
 }
 
 /** Disables its button while `onClick` runs. */

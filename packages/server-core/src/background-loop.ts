@@ -1,6 +1,6 @@
 // A background loop: one run at a time, a fixed pause between runs, a run never throws, and stop()
 // waits for the run in flight.
-import type { ExtensionLog } from '@vs/server-core';
+import type { ExtensionLog } from './extension.js';
 
 export class BackgroundLoop {
   private timer: NodeJS.Timeout | null = null;

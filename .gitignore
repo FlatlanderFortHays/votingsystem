@@ -10,6 +10,8 @@ dist/
 # Tier signing keys and trustee key shares never go in git (docs/DESIGN.md §9)
 keys/
 *.share.json
+# Trustee key shares and public keys written by npm run trustee:keygen (docs/DESIGN.md §8.2)
+/trustees/
 *.pem
 *.key
 

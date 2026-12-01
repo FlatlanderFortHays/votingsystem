@@ -1,9 +1,11 @@
 // The Fastify app every tier runs: the Phase 1 public, read-only routes plus any extensions.
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
+import { z } from 'zod';
 import { bytesToB64u, GENESIS_HASH } from '@vs/crypto/ledger';
 import {
   AlertQuerySchema,
   BoardQuerySchema,
+  ElectionIdSchema,
   ReconcileQuerySchema,
   type AlertList,
   type BoardHead as BoardHeadWire,
@@ -11,6 +13,7 @@ import {
   type Health,
   type JurisdictionsConfig,
   type ReconcileStatus,
+  type TierElectionStatus,
   type TierInfo,
 } from '@vs/shared';
 import { listAlerts } from './alerts.js';
@@ -20,6 +23,7 @@ import { withTransaction, type Pool } from './db.js';
 import type { TierExtension } from './extension.js';
 import { HttpError, installErrorHandlers, parseOrBadRequest } from './http.js';
 import type { TierIdentity } from './identity.js';
+import { readTierElectionStatus } from './lifecycle/status.js';
 import type { Reconciler } from './reconcile/reconciler.js';
 import { computeReconcileSnapshot, computeReconcileTcList } from './reconcile/snapshot.js';
 import { registerRawBody } from './request-signing.js';
@@ -38,6 +42,7 @@ export interface TierAppDeps {
 }
 
 const READ_ONLY = { isolation: 'repeatable read', readOnly: true } as const;
+const ElectionParamsSchema = z.strictObject({ electionId: ElectionIdSchema });
 
 export function buildTierApp(deps: TierAppDeps): FastifyInstance {
   const { tier, pool, board } = deps;
@@ -145,6 +150,17 @@ export function buildTierApp(deps: TierAppDeps): FastifyInstance {
     if (q.election !== undefined) filter.electionId = q.election;
     if (q.county !== undefined) filter.countyId = q.county;
     return { tier: tier.id, alerts: await listAlerts(pool, filter) };
+  });
+
+  // This tier's own view of an election (spec 11): what it verified and applied from federal's
+  // signed records. An unknown election answers 200 with nulls, so a lagging tier shows "not yet".
+  app.get('/election-status/:electionId', async (request): Promise<TierElectionStatus> => {
+    const { electionId } = parseOrBadRequest(ElectionParamsSchema, request.params);
+    return withTransaction(
+      pool,
+      (client) => readTierElectionStatus(client, tier.id, electionId),
+      READ_ONLY,
+    );
   });
 
   for (const ext of deps.extensions ?? []) ext.register(app);

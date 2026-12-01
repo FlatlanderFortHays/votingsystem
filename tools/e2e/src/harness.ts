@@ -1,4 +1,4 @@
-// Cross-tier end-to-end harness (Phase 2 spec 13.3): the six demo tiers (federal, aurora, borealis,
+// Cross-tier end-to-end harness (Phase 2 spec 13.3, Phase 3 spec 15.2): the six demo tiers (federal, aurora, borealis,
 // pine, cedar, harbor) run in this process through runTierService with their real service options,
 // on the `npm test` cluster's demo databases. One controllable clock drives every tier; background
 // work runs only when a test calls runOnce. Only ever used against the throwaway test cluster.
@@ -20,7 +20,7 @@ import {
   type TierIdentity,
   type TierServiceHandle,
 } from '@vs/server-core';
-import { bootstrapRegistrar } from '@vs/server-core/auth';
+import { bootstrapAdmin, bootstrapRegistrar } from '@vs/server-core/auth';
 import {
   getTier,
   IDENTITY_FIELDS,
@@ -72,6 +72,8 @@ export interface E2eTier {
 
 export interface E2eCluster {
   readonly cfg: JurisdictionsConfig;
+  /** The temp config every tier runs with (fresh keys, free ports); CLI tools take it as --config. */
+  readonly configPath: string;
   readonly clock: E2eClock;
   readonly keysDir: string;
   readonly federalKeysDir: string;
@@ -88,6 +90,8 @@ export interface E2eCluster {
   ): Promise<R[]>;
   /** A registrar enrollment code from bootstrapRegistrar (what `npm run admin:bootstrap` prints). */
   bootstrapRegistrar(countyId: string): Promise<{ principalId: string; code: string }>;
+  /** An election admin enrollment code at federal (`npm run admin:bootstrap -- --tier federal`). */
+  bootstrapAdmin(): Promise<{ principalId: string; code: string }>;
   request<T = unknown>(
     tierId: string,
     method: 'GET' | 'POST',
@@ -204,6 +208,7 @@ export async function startCluster(): Promise<E2eCluster> {
         VS_KEYS_DIR: info.kind === 'federal' ? federalKeysDir : keysDir,
         RECONCILE_ENABLED: 'false',
         REGISTRATION_SYNC_ENABLED: 'false',
+        ELECTION_SYNC_ENABLED: 'false',
         RATE_LIMIT_MULTIPLIER: '100',
         LOG_LEVEL: 'silent',
         VS_WEB_MODE: 'dev',
@@ -270,6 +275,7 @@ export async function startCluster(): Promise<E2eCluster> {
 
     const cluster: E2eCluster = {
       cfg,
+      configPath,
       clock,
       keysDir,
       federalKeysDir,
@@ -311,6 +317,15 @@ export async function startCluster(): Promise<E2eCluster> {
             codeTtlMs: 900_000,
             now: clock.now,
           });
+          return { principalId: out.principalId, code: out.code };
+        } finally {
+          await pool.end();
+        }
+      },
+      async bootstrapAdmin() {
+        const pool = createPool(superuserUrlFor(demoDb(cfg.federal.id).database), 1);
+        try {
+          const out = await bootstrapAdmin(pool, { codeTtlMs: 900_000, now: clock.now });
           return { principalId: out.principalId, code: out.code };
         } finally {
           await pool.end();

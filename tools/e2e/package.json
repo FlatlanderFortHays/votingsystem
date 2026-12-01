@@ -21,6 +21,7 @@
     "@vs/shared": "*",
     "@vs/state": "*",
     "@vs/test-harness": "*",
+    "@vs/trustee": "*",
     "@vs/virtual-authenticator": "*",
     "pg": "8.23.1"
   }

@@ -1,4 +1,6 @@
-// The first registrar of a county: bootstrapRegistrar and the admin:bootstrap CLI (spec 10.3, 10.4).
+// The first registrar of a county and the first election admin at federal: bootstrapRegistrar,
+// bootstrapAdmin, bootstrapPrincipal and the admin:bootstrap CLI (spec 10.3, 10.4; Phase 3 spec
+// 12.1, 12.2).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -7,9 +9,9 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { REPO_ROOT } from '@vs/shared/node';
 import { testDb, underHarness } from '@vs/test-harness/env';
-import { bootstrapRegistrar } from '../../src/auth/index.js';
+import { bootstrapAdmin, bootstrapPrincipal, bootstrapRegistrar } from '../../src/auth/index.js';
 import { bindDatabaseToTier, createPool } from '../../src/index.js';
-import { resetSchema } from '../helpers/db.js';
+import { resetSchema, resetTestDatabase } from '../helpers/db.js';
 import {
   boardBodies,
   createWith,
@@ -22,6 +24,10 @@ import {
 } from './helpers.js';
 
 const UNBOUND = { message: 'database is not bound to county pine; start the tier once first' };
+const FEDERAL_UNBOUND = {
+  message: 'database is not bound to the federal tier; start the tier once first',
+};
+const CODE_RE = /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/;
 
 function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolvePromise, reject) => {
@@ -59,6 +65,7 @@ describe('registrar bootstrap', { skip: underHarness() ? false : 'run through np
         bootstrapRegistrar(pool, { countyId: 'pine', codeTtlMs: 900_000 }),
         UNBOUND,
       );
+      await assert.rejects(bootstrapAdmin(pool, { codeTtlMs: 900_000 }), FEDERAL_UNBOUND);
     } finally {
       await pool.end();
     }
@@ -78,16 +85,22 @@ describe('registrar bootstrap', { skip: underHarness() ? false : 'run through np
     assert.equal(rows.length, 0);
   });
 
+  it('bootstrapAdmin refuses a county-bound database (admins exist only at federal)', async () => {
+    await assert.rejects(bootstrapAdmin(h.pool, { codeTtlMs: 900_000 }), FEDERAL_UNBOUND);
+    await assert.rejects(bootstrapPrincipal(h.pool, { tierId: 'cedar', codeTtlMs: 900_000 }), {
+      message: 'database is not bound to tier cedar; start the tier once first',
+    });
+    const { rows } = await h.pool.query('SELECT 1 FROM principals');
+    assert.equal(rows.length, 0);
+  });
+
   it('creates a registrar whose code enrolls a registrar passkey', async () => {
     const result = await bootstrapRegistrar(h.pool, {
       countyId: 'pine',
       codeTtlMs: 600_000,
       now: h.clock.now,
     });
-    assert.match(
-      result.code,
-      /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/,
-    );
+    assert.match(result.code, CODE_RE);
     assert.equal(result.expiresAt.getTime(), h.clock.ms + 600_000);
     const { rows } = await h.pool.query<{ role: string; county_id: string; purpose: string }>(
       `SELECT p.role, p.county_id, c.purpose FROM principals p
@@ -107,6 +120,22 @@ describe('registrar bootstrap', { skip: underHarness() ? false : 'run through np
     const { session } = await login(h.app, va);
     assert.equal(session.role, 'registrar');
     assert.equal(session.countyId, 'pine');
+  });
+
+  it('bootstrapPrincipal on a county creates a registrar', async () => {
+    const result = await bootstrapPrincipal(h.pool, {
+      tierId: 'pine',
+      codeTtlMs: 600_000,
+      now: h.clock.now,
+    });
+    assert.equal(result.role, 'registrar');
+    assert.match(result.code, CODE_RE);
+    const { rows } = await h.pool.query<{ role: string; purpose: string }>(
+      `SELECT p.role, c.purpose FROM principals p
+         JOIN enrollment_codes c ON c.principal_id = p.id WHERE p.id = $1`,
+      [result.principalId],
+    );
+    assert.deepEqual(rows, [{ role: 'registrar', purpose: 'registrar_bootstrap' }]);
   });
 
   it('the CLI prints a code that enrolls a registrar, and never the database URL', async () => {
@@ -151,6 +180,144 @@ describe('registrar bootstrap', { skip: underHarness() ? false : 'run through np
     const { code, stdout, stderr } = await runCli(['--tier', 'aurora', '--env-file', envFile]);
     assert.equal(code, 1);
     assert.equal(stdout, '');
-    assert.match(stderr, /admin:bootstrap: Phase 2 supports county tiers only/);
+    assert.equal(stderr.trim(), 'admin:bootstrap: state tiers have no admins or registrars');
+  });
+});
+
+describe('admin bootstrap', { skip: underHarness() ? false : 'run through npm test' }, () => {
+  let h: AuthHarness;
+  let tmp: string;
+
+  before(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'vs-bootstrap-admin-'));
+  });
+  after(async () => {
+    await h?.close();
+    await rm(tmp, { recursive: true, force: true });
+  });
+
+  it('refuses a federal database that never ran the migrations', async () => {
+    await resetSchema('federal');
+    const pool = createPool(testDb('federal').app, 1);
+    try {
+      await assert.rejects(bootstrapAdmin(pool, { codeTtlMs: 900_000 }), FEDERAL_UNBOUND);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it('refuses a migrated federal database that is not bound yet', async () => {
+    h = await setupAuth({ tierId: 'federal' });
+    await assert.rejects(bootstrapAdmin(h.pool, { codeTtlMs: 900_000 }), FEDERAL_UNBOUND);
+    await assert.rejects(bootstrapPrincipal(h.pool, { tierId: 'federal', codeTtlMs: 900_000 }), {
+      message: 'database is not bound to tier federal; start the tier once first',
+    });
+    const { rows } = await h.pool.query('SELECT 1 FROM principals');
+    assert.equal(rows.length, 0);
+  });
+
+  it('creates an admin whose code enrolls an admin passkey at federal', async () => {
+    await bindDatabaseToTier(h.pool, 'federal', 'federal');
+    // A registrar cannot be bootstrapped on the federal database.
+    await assert.rejects(bootstrapRegistrar(h.pool, { countyId: 'federal', codeTtlMs: 900_000 }), {
+      message: 'database is not bound to county federal; start the tier once first',
+    });
+
+    const result = await bootstrapAdmin(h.pool, { codeTtlMs: 600_000, now: h.clock.now });
+    assert.match(result.code, CODE_RE);
+    assert.equal(result.expiresAt.getTime(), h.clock.ms + 600_000);
+    const { rows } = await h.pool.query<{
+      role: string;
+      county_id: string;
+      label: string;
+      purpose: string;
+    }>(
+      `SELECT p.role, p.county_id, p.label, c.purpose FROM principals p
+         JOIN enrollment_codes c ON c.principal_id = p.id WHERE p.id = $1`,
+      [result.principalId],
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.role, 'admin');
+    assert.equal(rows[0]?.county_id, 'federal');
+    assert.equal(rows[0]?.purpose, 'admin_bootstrap');
+    assert.match(rows[0]?.label ?? '', /^federal-admin-[0-9a-z]{8}$/);
+
+    const va = newAuthenticator();
+    const options = await registerOptions(h.app, { code: result.code });
+    assert.equal(options.role, 'admin');
+    assert.equal(options.via, 'bootstrap_code');
+    const res = await registerVerify(h.app, options.challengeId, createWith(va, options));
+    assert.equal(res.statusCode, 200, res.body);
+    const { session } = await login(h.app, va);
+    assert.equal(session.role, 'admin');
+    assert.equal(session.countyId, 'federal');
+    const last = (await boardBodies(h.pool, 'credential_enroll')).at(-1);
+    assert.deepEqual(last?.body, { countyId: 'federal', role: 'admin', via: 'bootstrap_code' });
+  });
+
+  it('bootstrapPrincipal on federal creates an admin', async () => {
+    const result = await bootstrapPrincipal(h.pool, {
+      tierId: 'federal',
+      codeTtlMs: 600_000,
+      now: h.clock.now,
+    });
+    assert.equal(result.role, 'admin');
+    const { rows } = await h.pool.query<{ role: string; purpose: string }>(
+      `SELECT p.role, c.purpose FROM principals p
+         JOIN enrollment_codes c ON c.principal_id = p.id WHERE p.id = $1`,
+      [result.principalId],
+    );
+    assert.deepEqual(rows, [{ role: 'admin', purpose: 'admin_bootstrap' }]);
+  });
+
+  it('bootstrapPrincipal refuses a state tier', async () => {
+    const pool = await resetTestDatabase('state');
+    try {
+      await bindDatabaseToTier(pool, 'aurora', 'state');
+      await assert.rejects(bootstrapPrincipal(pool, { tierId: 'aurora', codeTtlMs: 900_000 }), {
+        message: 'aurora is a state tier; state tiers have no admins or registrars',
+      });
+      await assert.rejects(bootstrapAdmin(pool, { codeTtlMs: 900_000 }), FEDERAL_UNBOUND);
+      const { rows } = await pool.query('SELECT 1 FROM principals');
+      assert.equal(rows.length, 0);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it('the CLI with --tier federal prints a code that enrolls an admin', async () => {
+    const url = testDb('federal').app;
+    const password = decodeURIComponent(new URL(url).password);
+    const envFile = join(tmp, 'federal.env');
+    await writeFile(envFile, `DATABASE_URL_FEDERAL=${url}\n`);
+    const { code, stdout, stderr } = await runCli(['--tier', 'federal', '--env-file', envFile]);
+    assert.equal(code, 0, stderr);
+    assert.equal(stderr, '');
+    for (const text of [stdout, stderr]) {
+      assert.ok(!text.includes(url), 'URL printed');
+      assert.ok(!text.includes(password), 'password printed');
+    }
+    const lines = stdout.trim().split(/\r?\n/);
+    assert.equal(lines.length, 3, stdout);
+    const m =
+      /^Election admin enrollment code for Federal: ([0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4})$/.exec(
+        lines[0] ?? '',
+      );
+    assert.ok(m, lines[0]);
+    assert.match(lines[1] ?? '', /^It expires at \d{2}:\d{2} \(in 15 minutes\) and works once\.$/);
+    assert.equal(
+      lines[2],
+      `Open the website's /enroll page, choose "Federal election office" and enter the code.`,
+    );
+
+    h.clock.ms = Date.now();
+    const va = newAuthenticator();
+    const options = await registerOptions(h.app, { code: m[1] as string });
+    assert.equal(options.role, 'admin');
+    const res = await registerVerify(h.app, options.challengeId, createWith(va, options));
+    assert.equal(res.statusCode, 200, res.body);
+    const { session } = await login(h.app, va);
+    assert.equal(session.role, 'admin');
+    assert.equal(session.countyId, 'federal');
   });
 });

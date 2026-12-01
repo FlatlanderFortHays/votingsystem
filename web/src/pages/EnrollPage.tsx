@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent } from 'react';
-import { parseEnrollmentCode, type PasskeyRegisterVerifyResponse } from '@vs/shared';
+import { findTier, parseEnrollmentCode, type PasskeyRegisterVerifyResponse } from '@vs/shared';
 import { useApp } from '../app-context.js';
 import {
   Alert,
@@ -10,22 +10,25 @@ import {
   useCounty,
   useTierDeployed,
 } from '../components.js';
-import { Link } from '../router.js';
+import { Link, useQueryParam } from '../router.js';
 import { formatEnrollmentCodeInput } from '../lib/codes.js';
 import { describeError } from '../lib/messages.js';
-import { countyName } from '../lib/tiers.js';
 import { createPasskey, passkeysSupported } from '../lib/webauthn.js';
 
 export function EnrollPage() {
   const { cfg, api } = useApp();
   const id = useId();
   const [countyId, setCountyId] = useCounty();
-  const deployed = useTierDeployed(countyId);
+  // Where the code came from: a county registrar (default) or the federal election office.
+  const [tierParam, setTierParam] = useQueryParam('tier');
+  const federal = tierParam === cfg.federal.id;
+  const tierId = federal ? cfg.federal.id : countyId;
+  const deployed = useTierDeployed(tierId);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<{
-    countyId: string;
+    tierId: string;
     result: PasskeyRegisterVerifyResponse;
   } | null>(null);
 
@@ -37,13 +40,13 @@ export function EnrollPage() {
       return;
     }
     try {
-      const { challengeId, options } = await api.passkeyRegisterOptions(countyId, {
+      const { challengeId, options } = await api.passkeyRegisterOptions(tierId, {
         enrollmentCode: formatEnrollmentCodeInput(canonical),
       });
       const response = await createPasskey(options);
-      const result = await api.passkeyRegisterVerify(countyId, challengeId, response);
+      const result = await api.passkeyRegisterVerify(tierId, challengeId, response);
       setCode(''); // single use: never kept
-      setDone({ countyId, result });
+      setDone({ tierId, result });
     } catch (err) {
       setError(describeError(err));
     }
@@ -58,14 +61,24 @@ export function EnrollPage() {
 
   if (done !== null) {
     const { result } = done;
-    const next = result.role === 'registrar' ? '/registrar' : '/login';
+    const tierName = findTier(cfg, done.tierId)?.name ?? done.tierId;
+    const next =
+      result.role === 'admin'
+        ? '/admin'
+        : `${result.role === 'registrar' ? '/registrar' : '/login'}?county=${done.tierId}`;
+    const nextLabel =
+      result.role === 'admin'
+        ? 'Go to the election admin page'
+        : result.role === 'registrar'
+          ? 'Go to the registrar page'
+          : 'Sign in with your passkey';
     return (
       <>
         <PageTitle>Passkey created</PageTitle>
         <Alert tone="success" title="Passkey created">
           <p>
-            Passkey created for your {result.role} account at {countyName(cfg, done.countyId)}. It
-            is recorded on the county's public board as entry #{result.boardSeq}.
+            Passkey created for your {result.role} account at {tierName}. It is recorded on{' '}
+            {tierName}'s public board as entry #{result.boardSeq}.
           </p>
           <p className="hint">
             The board entry says only that a {result.role} passkey was enrolled; it contains no
@@ -73,8 +86,8 @@ export function EnrollPage() {
           </p>
         </Alert>
         <p>
-          <Link className="button" to={`${next}?county=${done.countyId}`}>
-            {result.role === 'registrar' ? 'Go to the registrar page' : 'Sign in with your passkey'}
+          <Link className="button" to={next}>
+            {nextLabel}
           </Link>
         </p>
       </>
@@ -85,11 +98,35 @@ export function EnrollPage() {
     <>
       <PageTitle>Create your passkey</PageTitle>
       <p className="lead">
-        Enter the one-time enrollment code your county registrar gave you. Your device will then
-        create a passkey for this site, protected by your PIN, fingerprint or face. Codes work once
-        and expire 15 minutes after they are issued.
+        Enter the one-time enrollment code your county registrar (or, for election admins, the
+        federal election office) gave you. Your device will then create a passkey for this site,
+        protected by your PIN, fingerprint or face. Codes work once and expire 15 minutes after they
+        are issued.
       </p>
-      <CountySelect value={countyId} onChange={setCountyId} />
+      <fieldset className="choice">
+        <legend>Where did you get the code?</legend>
+        <div className="radio">
+          <input
+            id={`${id}-county`}
+            type="radio"
+            name={`${id}-where`}
+            checked={!federal}
+            onChange={() => setTierParam('county')}
+          />
+          <label htmlFor={`${id}-county`}>My county registrar</label>
+        </div>
+        <div className="radio">
+          <input
+            id={`${id}-federal`}
+            type="radio"
+            name={`${id}-where`}
+            checked={federal}
+            onChange={() => setTierParam(cfg.federal.id)}
+          />
+          <label htmlFor={`${id}-federal`}>Federal election office</label>
+        </div>
+      </fieldset>
+      {!federal && <CountySelect value={countyId} onChange={setCountyId} />}
       {!deployed ? (
         <NotDeployedNotice />
       ) : !passkeysSupported() ? (

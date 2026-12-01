@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react';
 import { Link, useLocation } from './router.js';
+import { AdminPage } from './pages/AdminPage.js';
+import { ElectionPage } from './pages/ElectionPage.js';
 import { EnrollPage } from './pages/EnrollPage.js';
 import { HomePage, NotFoundPage } from './pages/HomePage.js';
 import { LoginPage } from './pages/LoginPage.js';
@@ -12,6 +14,8 @@ const ROUTES: Record<string, () => ReactNode> = {
   '/enroll': () => <EnrollPage />,
   '/login': () => <LoginPage />,
   '/registrar': () => <RegistrarPage />,
+  '/election': () => <ElectionPage />,
+  '/admin': () => <AdminPage />,
 };
 
 const NAV: readonly { to: string; label: string }[] = [
@@ -19,6 +23,8 @@ const NAV: readonly { to: string; label: string }[] = [
   { to: '/enroll', label: 'Create passkey' },
   { to: '/login', label: 'Sign in' },
   { to: '/registrar', label: 'Registrar' },
+  { to: '/election', label: 'Election' },
+  { to: '/admin', label: 'Admin' },
 ];
 
 export function App() {

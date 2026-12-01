@@ -8,6 +8,7 @@ export const SIG_TAGS = {
   confirmation: 'vs/sig/confirmation/v1',
   manifest: 'vs/sig/manifest/v1',
   request: 'vs/sig/request/v1',
+  electionState: 'vs/sig/election-state/v1',
 } as const;
 export type SigTag = (typeof SIG_TAGS)[keyof typeof SIG_TAGS];
 

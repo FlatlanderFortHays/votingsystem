@@ -1,7 +1,10 @@
-// How a county tier runs: the common + county migrations, the passkey/session routes (authn) and
-// voter registration (applications, registrar portal, the county sync loop) sharing one AuthService.
+// How a county tier runs: the common + county migrations, the passkey/session routes (authn),
+// voter registration (applications, registrar portal, the county sync loop) sharing one
+// AuthService, and the election follow loop (Phase 3: verifies and applies federal's signed
+// lifecycle records and manifest against the federal key pinned in config).
 import type { RunTierServiceOptions } from '@vs/server-core';
 import { createAuthService } from '@vs/server-core/auth';
+import { createElectionFollowExtension } from '@vs/server-core/lifecycle';
 import { createCountyRegistrationExtension } from './extension.js';
 import { COUNTY_MIGRATION_DIRS } from './migrations.js';
 
@@ -10,7 +13,11 @@ export const countyServiceOptions: Pick<RunTierServiceOptions, 'migrationsDirs' 
   extensions: [
     (ctx) => {
       const auth = createAuthService(ctx);
-      return [auth.extension, createCountyRegistrationExtension(ctx, { auth })];
+      return [
+        auth.extension,
+        createCountyRegistrationExtension(ctx, { auth }),
+        createElectionFollowExtension(ctx),
+      ];
     },
   ],
 };

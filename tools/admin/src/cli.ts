@@ -1,6 +1,8 @@
-// npm run admin:bootstrap -- --tier <countyId> [--config <path>] [--env-file <path> | --no-env-file]
+// npm run admin:bootstrap -- --tier <countyId|federal> [--config <path>] [--env-file <path> | --no-env-file]
 //
-// Creates a registrar for a county and prints a one-time registrar enrollment code (spec 10.4).
+// County tier: creates a registrar and prints a one-time registrar enrollment code (spec 10.4).
+// Federal tier: creates an election admin and prints a one-time admin enrollment code (Phase 3
+// spec 12.2). State tiers have neither (refused).
 // The database URL is found exactly like the launcher finds it (DATABASE_URL_<TIER>, real
 // environment over the env file). Nothing secret is printed except the code itself; the database
 // URL never is.
@@ -10,7 +12,7 @@ import { parseArgs, parseEnv } from 'node:util';
 import { envSuffix, findTier } from '@vs/shared';
 import { DEFAULT_CONFIG_PATH, loadJurisdictionsConfig, REPO_ROOT } from '@vs/shared/node';
 import { createPool } from '@vs/server-core';
-import { bootstrapRegistrar } from '@vs/server-core/auth';
+import { bootstrapAdmin, bootstrapRegistrar } from '@vs/server-core/auth';
 
 const PREFIX = 'admin:bootstrap:';
 export const DEFAULT_CODE_TTL_MS = 900_000;
@@ -18,6 +20,9 @@ const TTL_MIN_MS = 1_000;
 const TTL_MAX_MS = 86_400_000;
 
 type Line = (line: string) => void;
+
+const USAGE =
+  'usage: npm run admin:bootstrap -- --tier <countyId|federal> [--config <path>] [--env-file <path> | --no-env-file]';
 
 function readEnvFile(path: string, err: Line): Record<string, string> {
   let text: string;
@@ -96,13 +101,11 @@ export async function runBootstrap(
     }));
   } catch (error) {
     err(`${PREFIX} ${(error as Error).message}`);
-    err(
-      'usage: npm run admin:bootstrap -- --tier <countyId> [--config <path>] [--env-file <path> | --no-env-file]',
-    );
+    err(USAGE);
     return 1;
   }
   if (values.tier === undefined || values.tier === '') {
-    err(`${PREFIX} --tier <countyId> is required`);
+    err(`${PREFIX} --tier <countyId|federal> is required`);
     return 1;
   }
   if (values['no-env-file'] === true && values['env-file'] !== undefined) {
@@ -111,7 +114,8 @@ export async function runBootstrap(
   }
 
   const tierId = values.tier;
-  let countyName: string;
+  let tierName: string;
+  let tierKind: 'county' | 'federal';
   try {
     const cfg = loadJurisdictionsConfig(resolve(values.config ?? DEFAULT_CONFIG_PATH));
     const tier = findTier(cfg, tierId);
@@ -119,11 +123,12 @@ export async function runBootstrap(
       err(`${PREFIX} unknown tier "${tierId}"`);
       return 1;
     }
-    if (tier.kind !== 'county') {
-      err(`${PREFIX} Phase 2 supports county tiers only`);
+    if (tier.kind === 'state') {
+      err(`${PREFIX} state tiers have no admins or registrars`);
       return 1;
     }
-    countyName = tier.name;
+    tierName = tier.name;
+    tierKind = tier.kind;
   } catch (error) {
     err(`${PREFIX} ${(error as Error).message}`);
     return 1;
@@ -151,10 +156,17 @@ export async function runBootstrap(
 
   const pool = createPool(databaseUrl, 1);
   try {
+    if (tierKind === 'federal') {
+      const result = await bootstrapAdmin(pool, { codeTtlMs: ttlMs });
+      out(`Election admin enrollment code for ${tierName}: ${result.code}`);
+      out(`It expires at ${clockTime(result.expiresAt)} (in ${inMinutes(ttlMs)}) and works once.`);
+      out(`Open the website's /enroll page, choose "Federal election office" and enter the code.`);
+      return 0;
+    }
     const result = await bootstrapRegistrar(pool, { countyId: tierId, codeTtlMs: ttlMs });
-    out(`Registrar enrollment code for ${countyName}: ${result.code}`);
+    out(`Registrar enrollment code for ${tierName}: ${result.code}`);
     out(`It expires at ${clockTime(result.expiresAt)} (in ${inMinutes(ttlMs)}) and works once.`);
-    out(`Open the website's /enroll page, choose ${countyName} and enter the code.`);
+    out(`Open the website's /enroll page, choose ${tierName} and enter the code.`);
     return 0;
   } catch (error) {
     err(`${PREFIX} ${redact((error as Error).message, databaseUrl)}`);

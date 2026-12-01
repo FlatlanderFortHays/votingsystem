@@ -2,6 +2,7 @@
 // the federal sync loop) plus the pieces the integrator and the e2e suite use.
 import type { FastifyInstance } from 'fastify';
 import {
+  BackgroundLoop,
   parseOrBadRequest,
   type PeerClient,
   type TierContext,
@@ -19,7 +20,6 @@ import { dmvCheck } from './dmv.js';
 import { createDmvGuard, dmvUnavailable } from './dmv-guard.js';
 import { listRegistryEvents } from './events.js';
 import { runFederalSync } from './federal-sync.js';
-import { BackgroundLoop } from './loop.js';
 import { submitToRegistry, type RegistryDeps } from './registry.js';
 import { countyOfThisState, countySignatureCheck, requireSameCounty } from './signed.js';
 import { loadStatesFpKey } from './states-key.js';
