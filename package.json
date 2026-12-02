@@ -27,6 +27,7 @@
     "trustee:check": "node --import tsx tools/trustee/src/check-main.ts",
     "db:bootstrap-sql": "node --import tsx db/bootstrap.ts",
     "map:generate": "node --import tsx tools/map/src/generate.ts",
+    "schema:generate": "node --import tsx tools/schema/src/generate.ts",
     "build": "npm run build --workspace web"
   },
   "devDependencies": {

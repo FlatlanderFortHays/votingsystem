@@ -900,6 +900,18 @@ Built so far: common 0001–0006 (0004 auth, 0005 admin role, 0006 election life
 (elections), 0302 (admin roles) and 0303 (`election_ballot_options`, append-only: which optional
 template options an election includes).
 
+**The full schema is published** (added 2026-12-02), because nobody outside can look inside the
+databases. `npm run schema:generate` builds one database of each tier type from the bootstrap plan
+and the migrations on a throwaway local PostgreSQL, reads the result back from the catalog, and
+writes:
+- `db/schema/county.sql`, `state.sql` and `federal.sql`: the final DDL, grants and triggers;
+- `docs/SCHEMA.md`: every table, function and grant, plus what each table holds and what protects
+  it. The explanations live in `tools/schema/src/notes.ts`.
+
+A test fails when the committed files no longer match the migrations, or when a table has no
+explanation. The tool refuses to run when a migration adds an object it can't show yet (a view, a
+type, a policy), so nothing is left out silently. Role passwords appear only as a placeholder.
+
 ## 14. API sketch
 
 Paths are relative to the tier prefix (§3). Unless marked otherwise, endpoints require a voter
@@ -1022,7 +1034,8 @@ services/launcher/               starts every tier instance in config (dev); onl
                                  (the demo uses it as a library and never does)
 web/                             the SPA: register, enroll, login, registrar, admin, election pages;
                                  the county map (generated SVG shapes) and the test-controls panel
-db/                              plan.ts + bootstrap.ts: emit bootstrap SQL (roles, databases, grants)
+db/                              plan.ts + bootstrap.ts: emit bootstrap SQL (roles, databases, grants);
+                                 schema/: the generated schema of each tier type (county, state, federal)
 tools/keys/                      keys:generate (tier keys and K_states)
 tools/admin/                     admin:bootstrap (first registrar's or election admin's code)
 tools/e2e/                       cross-tier end-to-end tests (all six tiers in-process); exports its
@@ -1036,12 +1049,14 @@ tools/simulator/                 local test-controls service (127.0.0.1:8700), r
                                  randomize, simulated registration, approve pending (built); voting,
                                  close, count, cheating, scorecard later (§20). Imports no database code
 tools/map/                       npm run map:generate: Census county shapes → web's generated SVG (built)
+tools/schema/                    npm run schema:generate: migrations → db/schema/*.sql and docs/SCHEMA.md,
+                                 read back from the PostgreSQL catalog (§13.3)
 tools/demo/                      npm run demo: local embedded Postgres + all tiers + simulator + Vite
                                  (built, §17)
 tools/virtual-authenticator/     software WebAuthn authenticator (built); can export and restore its
                                  credentials, so the simulator keeps voters' passkeys in sim-data/
 demo-data/, sim-data/, trustees/ local state of the demo, the simulator and the trustees (gitignored)
-docs/                            this file, THREAT_MODEL.md, REFERENCES.md
+docs/                            this file, THREAT_MODEL.md, REFERENCES.md, SCHEMA.md (generated)
 ```
 
 The server plumbing (pool, transactions, advisory-locked migration runner, zod env loading, test
@@ -1215,6 +1230,9 @@ load the 19-tier default on purpose.
     42501). For the owner role, UPDATE, DELETE and TRUNCATE are refused by the triggers (VS001);
   - a role can't connect to another `vote_*` database;
   - hash-chain verification catches an entry edited by a superuser with triggers disabled;
+  - the published schema (`db/schema/`, `docs/SCHEMA.md`) matches what the migrations build, the
+    schema tool refuses an object it can't render, and its role example carries no password
+    verifier (§13.3);
   - the reconciler finds missing, extra and conflicting ballots and tampered totals. It also handles
     lying, flapping and unreachable peers;
   - a dropped database connection doesn't crash the process;

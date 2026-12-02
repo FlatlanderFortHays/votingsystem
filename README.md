@@ -10,6 +10,8 @@ The goal is to show, with a threat scorecard and a simulator of real attacks, wh
 
 - [docs/DESIGN.md](docs/DESIGN.md): how it works (source of truth)
 - [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md): claims, scorecard, attack scenarios, residual risks
+- [docs/SCHEMA.md](docs/SCHEMA.md): every database table, what it holds and what protects it
+  (generated from the migrations; plain SQL in [db/schema/](db/schema/))
 - [docs/REFERENCES.md](docs/REFERENCES.md): sources
 
 ## Status (2026-12-01)
@@ -79,6 +81,7 @@ npm run admin:bootstrap -- --tier federal      # prints a one-time code for the 
 npm run trustee:keygen -- --election demo-2026 --all       # trustee key files in trustees/ (gitignored)
 npm run trustee:check -- --share trustees/demo-2026/auditor.share.json --federal http://127.0.0.1:8600
 npm run map:generate   # regenerates the website's county map from the Census shapes
+npm run schema:generate  # regenerates db/schema/*.sql and docs/SCHEMA.md from the migrations
 npm run build          # builds the website into web/dist
 ```
 
