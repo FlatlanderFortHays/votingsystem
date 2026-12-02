@@ -135,7 +135,11 @@ describe('trustee:keygen', () => {
 
     if (process.platform !== 'win32') {
       assert.equal((await stat(sharePath)).mode & 0o777, 0o600);
-      assert.equal((await stat(pubPath)).mode & 0o777, 0o644);
+      // The public file is written with 0644, which the process umask can only narrow (a server
+      // with umask 027 gives 0640): owner read/write, never more than 0644.
+      const pubMode = (await stat(pubPath)).mode & 0o777;
+      assert.equal(pubMode & 0o600, 0o600, pubMode.toString(8));
+      assert.equal(pubMode & ~0o644, 0, pubMode.toString(8));
       assert.equal((await stat(dir)).mode & 0o777, 0o700);
     }
     assertNoSecret(r, [share.secretScalar]);
