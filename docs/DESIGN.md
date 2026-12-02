@@ -1,6 +1,7 @@
 # VotingSystem: design
 
-Status, 2026-12-02: §18 Must items 1–4, Phase 4a and the hosting phase are built.
+Status, 2026-12-02: §18 Must items 1–4, Phase 4a, the hosting phase and the site restructure are
+built.
 - Built in Phase 1: the workspace skeleton, config and keys, bootstrap SQL, server-core, the signed
   board, the reconciler, and the ballot cryptography package.
 - Built in Phase 2: registration (§5), passkeys and sessions (§6), passkey recovery, and the
@@ -10,14 +11,22 @@ Status, 2026-12-02: §18 Must items 1–4, Phase 4a and the hosting phase are bu
   `/election` pages.
 - Built in Phase 4a: the 19-tier config with a six-tier test fixture (§3), the ballot template and
   the four trustees (§7, §8.2), public `GET /counts` (§11.1, §14), the local demo `npm run demo`
-  (§17), the simulator with Randomize election, Simulate registration and Approve pending (§20),
-  and the county map, SIMULATION banner and test-controls panel on the website (§15).
+  (§17), the simulator with Randomize election, Simulate registration and Approve pending (§20;
+  Approve pending was later replaced by the automatic simulated registrar), and the county map,
+  SIMULATION banner and test-controls panel on the website (§15).
 - Built in the hosting phase (2026-12-02): the public site `https://votingsystem-61a.pages.dev` is
   the full demo. `npm run host` runs the 19 tiers, the simulator and a front proxy on one server
   behind one tunnel hostname (§3, §17). With it came rate-limit client classes and shared visitor
   buckets (§6), bounds on elections and applications (§14), the simulator's public mode with open
   test controls, "Become a registrar" and "Become election admin" (§20), and each applicant's own
   enrollment code on the Register page (§15).
+- Built in the site restructure (2026-12-02):
+  - the website offers two choices, **Vote** and **Manage Election** (§15);
+  - a guided Register to vote flow shows the checks live, then delivers the code and creates the
+    passkey in the same tab;
+  - the voter's page lists the open elections; casting a ballot is Phase 4b;
+  - the **automatic simulated registrar** replaced Approve pending registrations (§20);
+  - the simulator status format is now `vs-sim-status/v3`.
 - Not built yet: voting (Phase 4b), and the count, cheating flags and scorecard (Phase 5).
 
 **Redesign, 2026-12-01 (Patrick).** The demo moves to real places and a simpler election, and the
@@ -81,7 +90,9 @@ All voter identities are generated fakes. No real personal data ever enters the 
 | Demo election (2026-12-01) | One contest: Team A, Team B and sometimes Team C, created by the Randomize election test button with US-style popularity (§7, §20). |
 | Trustees (2026-12-01) | Four: the federal election office, a Team A observer, a Team B observer and an independent auditor. All four are needed to decrypt (§8.2). |
 | Anonymity (2026-12-01) | Ballots are signed with a per-election **voting passkey**, not the login passkey, and the county deletes the alias→voter link when polls close (§10.1). |
-| Test controls (2026-12-01, public since 2026-12-02) | A simulator acts as voters, registrars, the admin and the trustees through the **public APIs only**. Its buttons appear on the website whenever it answers: locally with `npm run demo`, and on the public site, where they are **open to every visitor**. Abuse is bounded by rate limits, one job at a time and caps on what can be created, never by a password (§20). |
+| Test controls (2026-12-01, public since 2026-12-02) | A simulator acts as voters, registrars, the admin and the trustees through the **public APIs only**. Its buttons are under Manage Election → Dev options and appear whenever it answers: locally with `npm run demo`, and on the public site, where they are **open to every visitor**. Abuse is bounded by rate limits, one job at a time and caps on what can be created, never by a password (§20). |
+| Site structure (2026-12-02) | Two choices: **Vote** (register, sign in, the open elections) and **Manage Election** (dev options, election admin, county registrar, election status). The county map stays on the home page (§15). |
+| Automatic approval (2026-12-02) | In both demos a simulated registrar approves applications from the website within seconds and delivers the code to the applicant's own tab. Held registrations (`pending_review`) are left for a human (§20, THREAT_MODEL R-21). |
 | Team | Solo (Patrick). |
 
 ## 3. Jurisdictions and topology
@@ -217,7 +228,9 @@ retried by the same loops.
    page checks status with `GET /applications/:id/status`, sending the token in the
    `Authorization` header so it never appears in a URL.
 2. **Registrar approval.** A registrar reviews the queue in the registrar portal. This stands in
-   for an in-person ID check.
+   for an in-person ID check. In both demos a simulated registrar approves every application from
+   the website automatically within seconds (§20), so the demo checks no identity at this step
+   (THREAT_MODEL R-21). Human registrars see its decisions in the queue.
 3. **DMV check, at approval.** Only on approval does the county ask the state
    `POST /dmv/verify`, so the public apply endpoint is never a DMV lookup oracle. The state compares
    the details with its seeded `dmv_records` and answers `match` or `no_match`. A `no_match`
@@ -253,7 +266,8 @@ retried by the same loops.
 6. **Enrollment code.** Once the registration is `registered`, the registrar screen shows a
    one-time enrollment code (15-minute expiry, §6). The voter uses it to enroll their first passkey,
    which simulates doing it at the office. If federal later flags the voter, the county supersedes
-   any unused code in the same transaction that moves the application to `pending_review`.
+   any unused code in the same transaction that moves the application to `pending_review`. In the
+   demo the code reaches the applicant's own browser tab instead of arriving by mail (§15, §20).
 
 ## 6. Passkeys
 
@@ -289,7 +303,7 @@ retried by the same loops.
 - **Registrars and election admins** also use passkeys. A county's first registrar enrolls with a
   one-time code printed by a CLI (`npm run admin:bootstrap -- --tier dallas`). An election admin
   enrolls at federal the same way (`npm run admin:bootstrap -- --tier federal`), choosing "Federal
-  election office" on `/enroll`. The tier must have started once, and running the CLI again adds
+  election office" on `/manage/enroll`. The tier must have started once, and running the CLI again adds
   another registrar or admin. State tiers have neither. Each tier's database fixes the roles it
   accepts: county migration 0101 allows voters and registrars only, and federal migration 0302
   allows admins only, with admin bootstrap codes as the only enrollment codes.
@@ -334,7 +348,7 @@ retried by the same loops.
 `DRAFT → KEY_CEREMONY → OPEN → CLOSED → TALLYING → CERTIFIED`. The lifecycle is linear and
 forward-only. Phase 3 built it up to CLOSED; TALLYING and CERTIFIED come with the tally (§12).
 
-**Federal drives it, and signs every step.** An election admin (§6) runs each step on the `/admin`
+**Federal drives it, and signs every step.** An election admin (§6) runs each step on the `/manage/admin`
 page. Each admin action is one transaction at federal, under an advisory lock, and records an
 `election_admin_actions` row naming the admin. A state change also writes a federal-signed
 **lifecycle record**, its `state_change` board entry and the `election_state` update in that same
@@ -411,10 +425,10 @@ follow loop. Every `ELECTION_SYNC_INTERVAL_MS` (default 5 s) it reads federal's 
   refuses to act on either: a 500 at federal, an "apply failed" error in the loop.
 
 Every tier answers `GET /election-status/:id` with its own view: its state, the manifest hash it
-stored, and the last federal record it applied. The public `/election` page fetches all 19,
+stored, and the last federal record it applied. The public `/manage/election` page fetches all 19,
 checks each tier's record against the pinned key, and shows whether they match federal.
 
-Neither Open nor the `/admin` page waits for the followers or for the trustees' checks (§8.2).
+Neither Open nor the `/manage/admin` page waits for the followers or for the trustees' checks (§8.2).
 They show the results, and the admin decides.
 
 ## 8. Ballot cryptography
@@ -492,7 +506,7 @@ server.
     with mode 0600 in a 0700 folder, is never overwritten, and its contents are never printed;
   - `<trustee>.pub.json` holds `{trusteeId, publicKey, pok}`, the file the admin uploads.
 
-  The `/admin` page refuses a share file uploaded by mistake.
+  The `/manage/admin` page refuses a share file uploaded by mistake.
 - `npm run trustee:check -- --share <file> --federal <url>` (or `--manifest <file>`) lets a trustee
   check the finalized manifest themselves. It must pass the full verification in §7, and it must
   hold **this trustee's own key**, the one matching the secret in the share file. A federal admin who
@@ -565,7 +579,7 @@ or baby-step giant-step. Combining refuses to run if:
 | Trustee share `s_i` | trustee (the simulator, in test mode) | `trustees/<electionId>/<trustee>.share.json` (gitignored); in the hosted demo `host-data/trustees/` on its server, a demonstration only (THREAT_MODEL R-19). A real trustee's share is **never on a server** | key ceremony, `trustee:check`, partial decryption |
 | Voting passkey, one per voter per election | the voter's authenticator | public key in the county's roster under the alias; **never stored with the login passkeys** | signs ballots (§10.2) |
 | Simulator state: simulated voters' software passkeys (exported from the virtual authenticator, secret keys included) and status tokens, the simulator's registrar and admin passkeys, popularity settings | the simulator | `sim-data/` (local demo) or `host-data/sim-data/` (hosted demo), gitignored, files mode 0600, written atomically, never printed or logged | test controls (§20) |
-| Simulator counters (no secrets): `grants.json` (how many registrar and admin accounts visitors were given, counts only) and `issued-codes.json` (which applications got an enrollment code from Approve pending, by id and expiry only, never the code) | the simulator | the same `sim-data/` folder | the grant cap and replacing codes lost in a restart (§20) |
+| Simulator counters (no secrets): `grants.json` (how many registrar and admin accounts visitors were given, counts only) and `issued-codes.json` (which applications got an enrollment code from the simulated registrar, by id and expiry only, never the code) | the simulator | the same `sim-data/` folder | the grant cap and replacing codes lost in a restart (§20) |
 | `K_states` (HMAC, 32 bytes) | state tiers only | `keys/states_fp.key` (gitignored), or `STATES_FP_KEY`, which wins | cross-state fingerprints (§5) |
 | DB passwords | each tier | `.env` (dev against a database host), `demo-data/secrets.json` (local demo) or `host-data/secrets.json` (hosted demo): generated, gitignored, mode 0600 | Postgres |
 
@@ -1040,21 +1054,130 @@ are real places, so the site must never look like official election infrastructu
 
 | Page | Who | Notes |
 |---|---|---|
-| `/` | anyone | home page: the **county map**, plus links (built in Phase 4a). Until voting exists it colours each county by registered voters (the state's registry count, the county's own as a fallback) |
-| `/register` | voter | apply with a generated sample identity, see status (built). Counties are grouped by state. The website's sample identities use DMV indexes 0–69, and simulated voters use 70–199, so a manual applicant never collides with a simulated one. Since 2026-12-02: on the public site a notice above the form says that anyone can become a registrar there and read applications, so use a sample identity and never enter real personal details. Once a status check shows `registered`, the page asks the simulator for the applicant's own enrollment code (`POST /sim/my-code`, with the status token it already holds) and shows it once with a copy button, its expiry and a link to `/enroll`, noting that in a real election the code would arrive by mail at the registered address. Without a code it says to press Approve pending registrations. The code is never stored. An `already_registered` result adds a hint that everyone shares the same sample identities, so pick another one |
-| `/enroll` | voter, registrar, election admin | enrollment code → passkey; "Federal election office" for an admin (built) |
-| `/login` | voter, registrar | passkey sign-in, session status, extra passkeys (built) |
-| `/election` | public | the election at every tier: state, manifest hash, last record, Match / Catching up / Mismatch. The browser verifies federal's manifest and records against the pinned key and re-checks each tier's record itself. Built for all 19 tiers: the map coloured by each county's sync status, plus a list grouped by state |
-| `/vote` | voter | ballot → tracking code → Cast or Audit → **3-line confirmation naming the choice** (§10.4). Creates the voting passkey on first use (§10.1) |
+| `/` | anyone | home page: the **county map** (built in Phase 4a) and two large choices, **Vote** and **Manage Election** (site restructure, 2026-12-02). Until voting exists the map colours each county by registered voters (the state's registry count, the county's own as a fallback). The test controls moved to `/manage/dev` |
+| `/vote` | voter | two choices: **Register to vote** and **Already registered**. While this tab has an application still in progress, an alert offers "Continue registering" (built) |
+| `/vote/register` | voter | the guided Register to vote flow, below (built) |
+| `/vote/sign-in` | voter | passkey sign-in at the chosen county. Arriving with `notice=already-registered` repeats "It looks like you are already registered". Once signed in, the heading becomes "Your elections" and the page lists the **open elections** (below), with "You can't vote yet" if the registration is not `registered`. The registration and the passkeys (add one, see them) sit in a collapsed section. "Lost your passkey?" explains recovery through a registrar and how to play that registrar in the demo. A registrar who signs in here gets a link to the County registrar page (built) |
+| `/vote/enroll` | voter | a code a registrar gave you (an enrollment or a recovery code) → passkey, then "Sign in to vote" (built) |
+| ballot (Phase 4b) | voter | opened from an open election on `/vote/sign-in`: ballot → tracking code → Cast or Audit → **3-line confirmation naming the choice** (§10.4). Creates the voting passkey on first use (§10.1). Until then each open election shows a disabled "Vote in this election" button |
 | `/check` | anyone with a receipt | 3-line status from `tc` |
 | `/audit` | voter | shows the audited ballot's selections (§8.5) |
-| `/registrar` | registrar | queue, approve, reject, enrollment codes, recovery (built) |
-| `/admin` | election admin | passkey sign-in at federal; create, start the key ceremony, upload trustee `.pub.json` files (checked in the browser first), finalize with the voting window, open, close behind a confirm dialog (built). Tally later |
+| `/manage` | anyone | **Manage Election**: the four sections below as cards. Every Manage Election page has a sub-navigation (Dev options, Election admin, County registrar, Election status) (built) |
+| `/manage/dev` | anyone | **Dev options**: the test controls (below) |
+| `/manage/admin` | election admin | passkey sign-in at federal; create, start the key ceremony, upload trustee `.pub.json` files (checked in the browser first), finalize with the voting window, open, close behind a confirm dialog (built). Tally later |
+| `/manage/registrar` | registrar | queue, approve, reject, enrollment codes, recovery (built) |
+| `/manage/election` | public | the election at every tier: state, manifest hash, last record, Match / Catching up / Mismatch. The browser verifies federal's manifest and records against the pinned key and re-checks each tier's record itself. Built for all 19 tiers: the map coloured by each county's sync status, plus a list grouped by state |
+| `/manage/enroll` | registrar, election admin | staff enrollment: a county's code (any role) or, with "Federal election office", an election admin's code → passkey, then the registrar or admin page (built) |
+| old URLs | anyone | `/register`, `/login`, `/enroll`, `/registrar`, `/election` and `/admin` replace themselves with `/vote/register`, `/vote/sign-in`, `/manage/enroll`, `/manage/registrar`, `/manage/election` and `/manage/admin`, keeping the query string. Each target is a fixed path in `web/src/lib/routes.ts`, never taken from the URL, so there is no open redirect. Any other path shows "Page not found" |
 | `/dashboard` | public | folded into the map: clicking a county shows its ballot counts **at all 3 tiers side by side**, registered voters, sealed-total match ✓/✗, alerts and cheating flags (§11.4) |
 | `/results` | public | folded into the map after the count: county winners as colours, county / state / federal results side by side |
 | `/secured` | public | **How it's secured** (Phase 5): one plain-language section per part of the system, each tagged with its course concept (confidentiality, integrity, availability, authentication, access control, privacy, separation of duties, auditing) and linked to the test button that demonstrates it |
-| test controls | anyone | a panel on the home page, shown whenever the simulator answers (§20): locally with `npm run demo`, and on the public site when the build has an API origin (since 2026-12-02). Randomize election, Simulate registration and Approve pending registrations (built in Phase 4a); Simulate voting, Close voting, Count votes and Simulate cheating come later. Buttons are enabled whenever no job is running. "Not ready" shows as a warning, because every job runs its setup steps first, so pressing a button is how setup is retried. Since 2026-12-02 also **Become a registrar** (pick a county) and **Become election admin**: the one-time code is shown once with a copy button, its expiry and the next steps (`/enroll`, then `/registrar` or `/admin`); the enroll link opens a new tab and the panel says to copy the code first. The code is never put in a URL, storage or a log. The panel shows how many such accounts were given and how many remain, and that every action of one is recorded under its id. On the public site the panel says its buttons are shared by everyone using the demo and lists "Limits on this shared demo". A waiting code is shown only as a count ("each applicant sees their own code on the Register page"). On a 429 the panel keeps the last status with a "Refresh paused" note |
 | `/outbox` | dev | simulated email: vote notices, enrollment letters (Should) |
+
+**The Register to vote flow** (`/vote/register`, site restructure 2026-12-02). The flow logic is a pure
+state machine in `web/src/lib/register-flow.ts`, so the node tests cover every step. Each step shows the
+county's real answer, never a simulated one.
+1. **Form.** The county (grouped by state) and the application. "Use a sample identity" fills it with a
+   made-up person from the simulated DMV. The website's samples use DMV indexes 0–69 and simulated
+   voters use 70–199, so a person never collides with a simulated voter. On the public site a notice
+   says that anyone can become a registrar there and read applications, so use a sample identity and
+   never enter real personal details. The form forgets the details once it is submitted.
+2. **Checking.** Five progress steps, each marked done, in progress, not started, failed or on hold
+   from `GET /applications/:id/status` with the status token:
+   - Application received;
+   - County registrar approval;
+   - State registry and DMV check;
+   - Federal duplicate check;
+   - Registered.
+
+   After 45 s on one status, a note says what is slow. A registrar who hasn't approved yet may not be
+   set up, and the note says the visitor can approve it themselves under Manage Election. Slow state
+   and federal checks are retried by themselves.
+3. **Your enrollment code.** Once the status is `registered`, the page asks `POST /sim/my-code` with
+   the status token it already holds (§20). It asks at once, then after 2, 3, 5, 10, 15 and 30 s. If
+   no code has come by then, it stops and shows "No enrollment code yet". The visitor can:
+   - ask again;
+   - type a code a registrar gave them;
+   - follow "Already created your passkey? Sign in". No new code is issued once a passkey exists.
+4. **Create your passkey.** The page shows the code and how long it has left, and notes that in a real
+   election it would arrive by mail at the registered address. The code is already filled in for
+   creating the passkey. A code that no longer works offers "Get a new code".
+5. **You're registered.** This step gives the passkey's entry number on the county's public board,
+   which holds no personal details. It then offers "Sign in and vote".
+
+The other outcomes:
+- **`already_registered`.** The state found the same licence (§5 step 4). The page says "It looks like
+  you are already registered" and opens `/vote/sign-in?county=<id>&notice=already-registered`, which
+  repeats the message. It is driven only by that fixed flag. No other application's id, status, code
+  or county is ever shown (THREAT_MODEL S32).
+- **`dmv_no_match`.** "We couldn't match these details with the DMV record": use a sample exactly as
+  it fills the form.
+- **Rejected by a registrar.** The registrar's reason, and that anyone can act as a registrar in the
+  demo.
+- **`pending_review`.** "A county registrar must look at this one", with the reason in plain words.
+  Nothing resolves a held registration yet (§5), so the page says so and suggests a new application
+  with a Regular voter sample.
+
+The status checks run 2 s apart for the first four answers, then 3 s twice, 5 s twice, 10 s ten times,
+and then every 60 s. A 429 pauses them for its `retry-after`. Ten minutes take at most 26 checks, which
+fits the hosted county's status limit of 30 per 10 minutes per client (§6).
+
+**Resume.** Resume works per browser tab. The tab keeps the application's status token in
+`sessionStorage`, as before (§6), plus a marker `vs.registerFlow` holding only
+`{applicationId, enrolled}`. The enrollment code is kept in memory only and is never stored. A reload
+continues where the flow was, and the Vote landing offers "Continue registering" while the application
+is still in progress. The marker is cleared when the application is rejected, held, already
+registered, or gone after a demo reset.
+
+To continue elsewhere, the checking step offers the **status code** (the application id and status
+token) with a copy button. It notes that anyone who has the code can follow the application and
+collect its enrollment code, so keep it private until the passkey exists. "Continue an application"
+on the form takes such a code. If the county doesn't recognise a pasted code, the page says "No
+application matches this status code: check the county and the code" and keeps the code filled in. It
+doesn't claim the demo was reset.
+
+**The voter's open elections** (`/vote/sign-in`, signed in). Federal's unsigned election list only
+nominates candidates: at most 10 that claim OPEN. For each one, the browser:
+- fetches federal's detail;
+- verifies the manifest and every lifecycle record against the pinned federal key, as
+  `/manage/election` does;
+- lists the election only if its *verified* records say OPEN, with its title, voting window, manifest
+  hash and record count;
+- adds one line on the voter's own county tier (has it open, catching up, unreachable, or disagrees
+  with federal).
+
+An election that fails the check is listed as not verified, with the reason. Each open election has a
+disabled "Vote in this election" button with a note that casting a ballot is the next part being
+built (Phase 4b).
+
+**Dev options** (`/manage/dev`, the test controls). The panel appears whenever the simulator answers
+(§20): locally with `npm run demo`, and on the public site when the build has an API origin (since
+2026-12-02).
+- **Jobs.** Randomize election and Simulate registration (built in Phase 4a). Simulate voting, Close
+  voting, Count votes and Simulate cheating come later. Buttons are enabled whenever no job is
+  running. "Not ready" shows as a warning, because every job runs its setup steps first, so pressing
+  a button is how setup is retried.
+- **Simulated registrar.** It says whether the automatic simulated registrar is on, waiting for setup
+  or off. It shows the last pass and the totals since the simulator started, as counts only: approvals,
+  codes issued and counties skipped. It also shows the last problem as a tier and an error code. It
+  replaced the Approve pending registrations button.
+- **Staff roles.** **Become a registrar** (pick a county) and **Become election admin** show the
+  one-time code once, with:
+  - a copy button and its expiry;
+  - the next steps: `/manage/enroll`, then `/manage/registrar` or `/manage/admin`. The enroll link
+    opens a new tab, and the panel says to copy the code first.
+
+  The code is never put in a URL, storage or a log. The panel shows how many such accounts were given
+  and how many remain, and that every action of one is recorded under its id.
+- **On the public site.** The panel says its buttons are shared by everyone using the demo and lists
+  "Limits on this shared demo".
+- **Errors.** On a 429 the panel keeps the last status with a "Refresh paused" note. A simulator whose
+  status fails the site's schema (an older server) shows "The simulator answered in a format this site
+  does not understand", not "not answering".
+
+**Nested paths on Pages.** The site ships no `_redirects` and no `404.html`. With neither, Cloudflare
+Pages serves `index.html` for every path, and the module script loads from an absolute `/assets/...`
+path, so `/vote/sign-in` and the other nested pages load directly. A test pins all three facts.
 
 **The map** shows the three states' outlines, the 15 counties in colour and their neighbours in
 grey for context, drawn as inline SVG from US Census Bureau county shapes (public domain). The
@@ -1094,7 +1217,8 @@ is never meant to be framed, and the CSP limits what an injected script could re
 - A copy of the site opened at any address other than the production origin (a Pages
   per-deployment URL, for example) ignores the API origin, makes no API calls and shows "Open the
   demo at its own address" with a link.
-- The home page's map, `/election` and the test controls poll only while the page is visible
+- The home page's map, `/manage/election`, the test controls, the register flow (2–60 s, above)
+  and the voter's open elections (every 15 s) poll only while the page is visible
   (`document.visibilityState`), in every mode; returning to the tab polls at once.
 
 ## 16. Repo layout (npm workspaces)
@@ -1120,8 +1244,10 @@ services/state/                  DMV seed and check, registry, fingerprints, syn
 services/federal/                fingerprints and flags; elections/ (lifecycle admin routes)
 services/launcher/               starts every tier instance in config (dev); only its CLI reads .env
                                  (the demo uses it as a library and never does)
-web/                             the SPA: register, enroll, login, registrar, admin, election pages;
-                                 the county map (generated SVG shapes) and the test-controls panel
+web/                             the SPA: Vote (guided registration, sign-in and the voter's open
+                                 elections, code enrollment) and Manage Election (dev options, admin,
+                                 registrar, election status, staff enrollment); the county map
+                                 (generated SVG shapes) and the test-controls panel
 db/                              plan.ts + bootstrap.ts: emit bootstrap SQL (roles, databases, grants);
                                  schema/: the generated schema of each tier type (county, state, federal)
 tools/keys/                      keys:generate (tier keys and K_states)
@@ -1134,8 +1260,8 @@ tools/trustee/                   trustee:keygen and trustee:check (built); decry
                                  (keys stay off-server)
 tools/verifier/                  independent verifier (packages/crypto only)
 tools/simulator/                 test-controls service (127.0.0.1:8700), run inside the demo, local or
-                                 public mode: randomize, simulated registration, approve pending,
-                                 my-code, become-registrar/admin (built); voting, close, count,
+                                 public mode: randomize, simulated registration, the automatic
+                                 simulated registrar, my-code, become-registrar/admin (built); voting, close, count,
                                  cheating, scorecard later (§20). Imports no database code
 tools/map/                       npm run map:generate: Census county shapes → web's generated SVG (built)
 tools/schema/                    npm run schema:generate: migrations → db/schema/*.sql and docs/SCHEMA.md,
@@ -1183,7 +1309,8 @@ How the demo works (built in Phase 4a, `tools/demo`):
 - **What it starts.** In order: PostgreSQL, the 19 tiers through the launcher, the simulator on
   `127.0.0.1:8700` (`SIM_PORT`), and the Vite dev server on `localhost:5173`. `--no-web` and
   `--no-sim` skip the last two. The simulator runs in local mode (§20); since 2026-12-02 its
-  my-code and become-registrar/admin routes work locally too.
+  my-code and become-registrar/admin routes work locally too, and since the site restructure its
+  automatic simulated registrar runs in both demos.
 - **Measured** (19 tiers, 2026-12-01): about 2.5 GB for the Node processes, and 0.7–1.5 GB for
   PostgreSQL.
 - **Stopping.** Ctrl+C (SIGINT), SIGTERM, SIGBREAK and SIGHUP (a closed terminal) all run the
@@ -1317,6 +1444,15 @@ registrar and election admin.
   `host-data/` (every election, voter, account and grant; `keys/` is untouched). It refuses while
   `host-data/pg/postmaster.pid` exists, so stop the service first. Passkeys visitors made before
   a reset stop working.
+- **Updating, and the order it needs.** To update, stop the service, then `git pull --ff-only` and
+  `npm ci`, then start it again. Migrations run when the tiers start. The website deploys from
+  `main` on its own within minutes, but the server changes only when its operator updates it.
+  When a change alters what the site and the simulator say to each other, update the server
+  **first**. The site restructure is one such change: status v3, and Approve pending removed. The
+  new simulator still serves the old site: it approves automatically, and the old Register page
+  gets its code through `/sim/my-code`. But the new site can't use an old simulator: its Dev options
+  say "The simulator answered in a format this site does not understand". So the change goes to a
+  branch, the server is updated from that branch, and only then is it merged into `main`.
 - **Runbook.** The operator's step-by-step setup (keys, service unit, tunnel, Pages variable,
   checks, updates) is in `docs/OPS.local.md`, which is gitignored: it names the server.
 
@@ -1379,7 +1515,8 @@ Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at th
    - `npm run demo` on a local embedded Postgres (§17);
    - trustees as their own list of four (§8.2) and the ballot template with optional Team C (§7);
    - the simulator service with Randomize election, Simulate registration and Approve pending
-     registrations, and the test-controls panel (§20);
+     registrations, and the test-controls panel (§20). The site restructure (2026-12-02) replaced
+     Approve pending registrations with the automatic simulated registrar;
    - the county map (registered voters per county) and the `/election` page for 19 tiers (§15);
    - the SIMULATION banner.
 6. **Phase 4b — voting.**
@@ -1422,7 +1559,8 @@ Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at th
 ## 19. Testing
 
 `npm test` runs every workspace's tests with `node --test`, plus `web/test` and `tools/e2e`. After
-the hosting phase (2026-12-02) there are 1447 tests (1270 after Phase 4a); 3 are skipped on
+the site restructure (2026-12-02) there are 1557 tests (1447 after the hosting phase, 1270 after
+Phase 4a); 3 are skipped on
 Windows (POSIX file-mode checks for key, share and sim-data files). Every test runs against the six-tier fixture (§3); only a few config tests
 load the 19-tier default on purpose.
 
@@ -1494,9 +1632,22 @@ load the 19-tier default on purpose.
   CLOSED under the same manifest and every board chain valid.
 - **Simulator and demo (Phase 4a):**
   - the simulator e2e (`tools/simulator/test/simulator.e2e.test.ts`) runs the simulator against
-    the six-tier fixture in-process: setup, Randomize, Simulate registration, Approve pending for
-    a manual applicant, `/counts` at every tier, the request gate (Host, Origin, method, JSON),
-    `job_running`, and a rogue trustee upload refused;
+    the six-tier fixture in-process: setup, Randomize, Simulate registration, the simulated
+    registrar's pass approving a manual applicant whose status token then gets the code, `/counts`
+    at every tier, the request gate (Host, Origin, method, JSON), `job_running`, and a rogue
+    trustee upload refused;
+  - the automatic simulated registrar (`tools/simulator/test/auto-approve.test.ts`, stub counties,
+    site restructure):
+    - it is off by default, and waits without any tier call until setup;
+    - it approves only people's own applications, holds a registered-at-once code for that
+      application's token only, and respects the per-pass budget;
+    - a failing county (unreachable, 5xx, 429, 401, or a 403 on the queue) is skipped, backs off
+      and recovers, and a refused re-login counts as the county failing;
+    - a code request starts the next pass early and gets exactly one code, and a held code is
+      dropped once the county shows a passkey, another code or none;
+    - it never delays a job start, and two passes never overlap;
+    - `close()` aborts a waiting pass, and a caller sharing another caller's registrar login stops
+      on its own abort;
   - Randomize refuses to open on an equivocating federal, a tier that never confirms, or a
     conflicting signed record;
   - Simulate registration repairs its own interrupted runs: an orphan application is rejected,
@@ -1519,7 +1670,8 @@ load the 19-tier default on purpose.
   - the hosted end to end test (`tools/demo/test/hosted.e2e.test.ts`) runs the six-tier fixture,
     the simulator in public mode and the real front proxy: `/healthz`, CORS preflights for the
     production origin only, setup, Randomize and Simulate registration while one visitor is
-    throttled, a visitor who registers, gets their own code with their status token and enrolls,
+    throttled, a visitor who registers, is approved automatically by the simulated registrar, gets
+    their own code with their status token and enrolls,
     Become a registrar and Become election admin with real passkeys, proxy refusals, and no code,
     token or client address in any log;
   - grants against real tier databases (`tools/demo/test/access-grants.test.ts`);
@@ -1536,6 +1688,25 @@ load the 19-tier default on purpose.
   - the website (`web/test/api-origin.test.ts`, `vite-env.test.ts`, `polling.test.ts`): the API
     origin rules, the CSP rewrite, `web/.env*` files and the shell, and polling only while
     visible; and `packages/shared/test/host-schemas.test.ts` for the health and error schemas.
+- **Website structure (site restructure, 2026-12-02; all in `web/test`, no DOM):**
+  - routes (`routes.test.ts`): every page path, the six old-URL redirects keeping the query, no
+    open redirect (`//evil.example`, `/vote/../admin`, `/__proto__` and others), the two-item
+    nav and the Manage Election sections;
+  - the register flow (`register-flow.test.ts`): every reducer transition, including:
+    - `already_registered` reached only from the state's answer;
+    - a pasted status code the county doesn't know, kept apart from a reset;
+    - the code held only in the `passkey` step;
+    - the polling and code schedules (ten minutes take at most 26 status checks);
+    - the progress marks and every outcome text;
+    - when the resume marker is cleared;
+  - storage (`storage.test.ts`): the marker holds only `{applicationId, enrolled}`, and a
+    malformed one is removed;
+  - the voter's elections (`voter.test.ts`): only verified OPEN elections are listed, each refusal
+    in order, and the county's view;
+  - code enrollment (`enroll.test.ts`) and the simulator client (`sim.test.ts`: v3 accepted, v2
+    shown as a version mismatch, no request to the removed approve-pending route);
+  - the SPA fallback (`spa-fallback.test.ts`): no `_redirects` or `404.html`, an absolute module
+    script and the default Vite base.
 - **End to end (voting, Phase 4b and 5):** tests run the simulator against the six-tier fixture
   in-process; the 19-tier map is exercised by the manual demo.
   - Simulate voting works through the public APIs only;
@@ -1547,6 +1718,12 @@ load the 19-tier default on purpose.
     on any regression.
 - **Manual:**
   - `npm run demo`, then the full button sequence on the 19-tier map;
+  - the site walkthrough: Home, Vote, Register to vote with a Regular sample through to the
+    passkey, the same sample again ("already registered", then sign-in), sign-in showing the open
+    elections, and every Manage Election section. On 2026-12-02 the pages were checked in a real
+    local demo with headless Edge screenshots, including at phone width (390 px, no sideways
+    scroll), and the register flow was driven through the real API. The passkey steps need a real
+    authenticator, so they are left to the manual pass;
   - `npm run host` on the server, then the same sequence on the public site (runbook checks in
     `docs/OPS.local.md`);
   - real passkeys on a phone and a laptop, including QR cross-device sign-in;
@@ -1562,6 +1739,8 @@ Built in Phase 4a: setup, Randomize election, Simulate registration and Approve 
 registrations. It runs inside the `npm run demo` process (there is no separate command). Built in
 the hosting phase (2026-12-02): a public mode that runs inside `npm run host` behind the front
 proxy (§17), `POST /sim/my-code`, and the Become a registrar and Become election admin controls.
+Built in the site restructure (2026-12-02): the **automatic simulated registrar** (below), which
+replaced Approve pending registrations, and status format `vs-sim-status/v3`.
 
 **It has no back door.** After first-run setup it only uses the same public HTTP APIs real users
 use, so every simulated registration and ballot passes the full checks, and the cheating checks are
@@ -1580,9 +1759,9 @@ folder 0700, files 0600, written atomically, never printed:
 - `grants.json` (2026-12-02): how many registrar and admin accounts visitors were given, per
   county and for federal (`vs-sim-grants/v1`, counts only). Missing means zero. A file that can't
   be read fails closed: no more grants until a reset;
-- `issued-codes.json` (2026-12-02): which applications Approve pending gave an enrollment code,
-  by application id and expiry only, never the code (`vs-sim-issued-codes/v1`, at most 2000
-  entries).
+- `issued-codes.json` (2026-12-02): which applications the simulated registrar gave an enrollment
+  code, by application id and expiry only, never the code (`vs-sim-issued-codes/v1`, at most 2000
+  entries). It is written once per pass that issued a code, even when that pass then fails.
 
 Log lines carry only ids, counts and error codes.
 
@@ -1624,18 +1803,17 @@ In both modes every answer is `no-store`, `nosniff` JSON (except a 204 preflight
 
 | Route | Does |
 |---|---|
-| `GET /sim/status` | `vs-sim-status/v2`: mode, ready flag, setup progress, simulated voters per county, the running or last job, `codesWaiting` (how many unexpired enrollment codes are held for people's own applications; never the codes), `access` (whether grants work, registrar and admin grants so far, how many remain) and `limits` (the limits in force in public mode; null in local mode) |
+| `GET /sim/status` | `vs-sim-status/v3`: mode, ready flag, setup progress, simulated voters per county, the running or last job, `codesWaiting` (how many unexpired enrollment codes are held for people's own applications; never the codes), `autoApprove` (the simulated registrar: `enabled`, `state` off / waiting_for_setup / on, the last pass and the totals, counts only), `access` (whether grants work, registrar and admin grants so far, how many remain) and `limits` (the limits in force in public mode; null in local mode) |
 | `POST /sim/randomize` | starts a Randomize job (202) |
 | `POST /sim/register` | `{}`, `{scale}` or `{perCounty}`: starts a Simulate registration job (202) |
-| `POST /sim/approve-pending` | starts an Approve pending job (202) |
 | `POST /sim/my-code` | `{countyId, applicationId, statusToken}`: the applicant's own enrollment code, if one is held (200, below) |
 | `POST /sim/become-registrar` | `{countyId}`: a new registrar account of that county with a one-time code (201, below) |
 | `POST /sim/become-admin` | `{}`: a new federal election admin account with a one-time code (201, below) |
 
-**Enrollment codes for people's own applications.** Approve pending holds the codes it issues for
-applications it didn't create in memory only, until they expire. Since 2026-12-02 they no longer
-appear in the status (format v2) or on the panel, in either mode. The applicant's own Register page
-asks `POST /sim/my-code` with the status token it already holds. The simulator asks the county
+**Enrollment codes for people's own applications.** The automatic simulated registrar (below) holds
+the codes it issues for applications it didn't create in memory only, until they expire. They never
+appear in the status (only `codesWaiting`, a count) or on the panel, in either mode. The applicant's
+own Register to vote flow asks `POST /sim/my-code` with the status token it already holds. The simulator asks the county
 `GET /applications/<id>/status` with that token as Bearer: one try, 5 s timeout. In public mode it
 sends the visitor's `cf-connecting-ip` along, so the county counts the visitor's own status
 budget. Then:
@@ -1645,12 +1823,67 @@ budget. Then:
 - unreachable, another error or an invalid answer: 503 `tier_unavailable`;
 - otherwise 200 `vs-sim-my-code/v1` with the county's status, and the code with its expiry only
   if one is held for that application and county, it hasn't expired and the county says
-  `registered`. The code stays held until it expires, so the applicant may reload the page.
+  `registered`. The code stays held until it expires, so the applicant may reload the page;
+- if the county says `registered` but no code is held, the answer has no code, and the request
+  becomes a **code request**. This happens when the approval answered before the state and federal
+  finished, the code expired, or a restart lost it. A code request is kept in memory only, at most
+  2000 of them, each for 5 minutes. It brings the simulated registrar's next pass forward, and the
+  browser's next ask gets the code.
 
 The status token passes through and is never stored, logged or echoed. The log records only
-`enrollment code released` with the county. `issued-codes.json` lets the next Approve pending
-after a restart replace exactly the codes it lost (the county still reports them active), never
-a code a human registrar issued.
+`enrollment code released` or `enrollment code requested`, with the county. `issued-codes.json`
+lets the simulated registrar replace, after a restart, exactly the codes it lost (the county still
+reports them active), never a code a human registrar issued.
+
+**The automatic simulated registrar** (site restructure, 2026-12-02). In both demos the simulator
+approves applications from the website by itself, so a visitor never waits for someone to press a
+button. `npm run demo` and `npm run host` turn it on; the simulator library leaves it off unless
+asked. Its numbers are `SIM_AUTO_APPROVE` in `packages/shared/src/sim.ts`.
+- **Passes, one at a time.** There is no pass at all while no county registrar session exists:
+  setup belongs to the jobs, and the panel says "waiting for setup". The next pass comes 2 s after a
+  pass that approved or issued something, hit a per-pass budget or left a code request open, and
+  5 s after an idle one. A code request brings it forward, but never sooner than 0.5 s after the
+  previous pass.
+- **Each pass.** It works on up to 4 counties at once, each with a registrar session and not backing
+  off, using the registrar sessions that setup made. For each county it:
+  1. reads `GET /registrar/queue`;
+  2. approves, oldest first, each `submitted` application that is a person's own: neither a
+     simulated voter's application in sim-data nor one carrying a simulated identity's licence.
+     When the approval registers the applicant at once, the county returns the code with it, and
+     the simulator holds it;
+  3. drops every held code the county no longer reports as the active one, because a passkey was
+     made, another code was issued, or it expired;
+  4. issues a code for each code request of that county. An unexpired code that the county reports
+     active is replaced only if it is the simulator's own (recorded in `issued-codes.json`, or its
+     answer was lost), never a human registrar's. An application that is no longer in the queue
+     snapshot (50 recent) is still asked for, and the county refuses with 409 if it is not
+     registered or already has a passkey.
+- **Budgets.** Each pass makes at most 20 approvals and issues at most 20 codes. Each tier call is
+  tried once, with a 10 s timeout.
+- **Failures.** A failure of the whole county skips that county for the pass and backs it off,
+  2 s doubling to 60 s, or the county's `retry-after` if longer. A county failure is any of:
+  - any tier answer on the queue read, an unexpected 4xx included;
+  - a 401, 429 or 5xx, an unreachable tier, or a lost answer on a POST;
+  - a refused re-login.
+
+  Any other 4xx on a POST backs off only that application, 10 s doubling to 10 minutes. A 404 or
+  409 means it was decided elsewhere and is skipped. Only an unexpected, non-tier error fails the
+  whole pass, which is retried after 60 s.
+- **What it never does.** It never runs setup, never enrolls a passkey and never touches a simulated
+  identity. It acts only on `submitted` applications and on code requests for `registered` ones, so
+  `pending_review`, rejected, `approved` and `pending_federal` applications are never acted on.
+- **It runs alongside jobs.** It never delays or refuses a job start, because pausing during
+  Simulate registration (minutes on the 19-tier map) would stall visitors. This is safe for four
+  reasons:
+  - it never runs setup;
+  - it is the only writer of the held codes and `issued-codes.json`;
+  - it shares each county's registrar session with the jobs through a single-flight login: two
+    calls that both get 401 cause one re-login;
+  - a caller waiting on another caller's login stops as soon as its own signal aborts, so stopping
+    the simulator stays bounded.
+- **Logs and noise.** Its log lines carry counties, counts, HTTP statuses and error codes only.
+  When idle, it reads 15 queues every 5 s. The demo's tiers log at `warn`, so those reads write no
+  log lines, and a pass that did nothing logs nothing.
 
 **Become a registrar, become election admin** (both modes). Anyone using the demo can act as a
 county registrar or the federal election admin. Each request makes a **new** account at that tier
@@ -1671,7 +1904,7 @@ counted.
 | What | Limit | Counted |
 |---|---|---|
 | `GET /sim/status`, per client | 1200 per 10 minutes | every request |
-| job starts (Randomize, Simulate registration, Approve pending), per client | 10 per 10 minutes | only when a job starts |
+| job starts (Randomize, Simulate registration), per client | 10 per 10 minutes | only when a job starts |
 | Randomize, per client | 4 per hour | only when it starts |
 | Randomize, all clients | 12 per hour | only when it starts |
 | grants (both kinds), per client | 5 per hour | only when granted |
@@ -1701,14 +1934,13 @@ the setup steps it still needs first, so pressing any button also retries a fail
 |---|---|
 | Randomize election | Picks the teams (Team C with probability 1/3) and a national popularity close to a real US race: Team A and Team B each drawn from 44–52%, Team C from 1–6% when it runs, normalised to 100. Each county then gets a random lean of −15 to +15 points: Team A gains half and Team B loses half, then the county's shares are normalised again. Runs create (id `sim-YYYYMMDD-HHMMSS`), key ceremony (all four trustee keys through the trustee CLI's keygen), finalize, the trustees' checks and the follower cross-check (§8.2), then open, and waits for all 18 followers. The popularity numbers stay in `sim-data/`; no tier ever sees them, and `/sim` doesn't show them either. In public mode (2026-12-02) a 13th step, "Closing the previous simulator elections", closes every earlier simulator election that federal still reports OPEN, then deletes the trustee folders (only `sim-` ids inside the trustees folder) and popularity files of those beyond the newest 5 that are no longer OPEN. A failure there is logged and skipped, never fails the job. A 409 `election_limit` from federal fails the job with `election_limit` ("the operator can reset the demo") |
 | Simulate registration | Registers fake voters in every county through `/applications`, approves them as that county's registrar, and enrolls their software passkeys. The target per county is `clamp(round(population / 20 000), 20, 130)`, times an optional `scale` (0–10), or exactly `perCounty`; the six-tier fixture has no populations and defaults to 3. Pressing it again tops up to the target and resumes unfinished voters. Simulated voters live in real towns of their county with fictional streets |
-| Approve pending registrations | Approves anything else waiting in every county, such as applications people submitted on `/register`, and issues an enrollment code for any voter it didn't create. Since 2026-12-02 each code appears only on its applicant's own Register page (`POST /sim/my-code`, above), where they copy it to enroll a real passkey on `/enroll`. It never touches an application that carries a simulated voter's identity. It sees only what the registrar queue shows (100 submitted, 50 recent per county), and the codes are held in memory only |
 | Simulate voting | Each simulated voter signs in, gets an alias, creates a voting passkey and casts one ballot to all three tiers, checking all three confirmations, exactly as the website does. Turnout per county is random (55–85%); each voter's choice is drawn from the county's popularity, so Team A usually wins but not always |
 | Close voting | Closes the election through the admin API (§7) |
 | Count votes (Phase 5) | Acts as the four trustees: downloads the agreed totals, posts decryption shares with proofs (§12) |
 | Simulate cheating (Phase 5) | Plays a dishonest insider by writing straight into one tier's database, the attack the checks exist for: for example, stuffing ballots at a county, or changing a stored ballot at a state (§11.4, THREAT_MODEL S01, S03, S23) |
 
-Patrick, or anyone on the public site, can also register and vote at any point while the election
-is open, alongside the simulated voters.
+Patrick, or anyone on the public site, can also register (Vote, then Register to vote, §15) and,
+once voting is built, vote at any point while the election is open, alongside the simulated voters.
 
 **Error codes** of `/sim` added on 2026-12-02 (all `{ error, message? }`): `client_ip_required`
 400, `unknown_county` 400, `cors_forbidden` 403, `not_found` 404 (my-code), `grant_limit` 409,

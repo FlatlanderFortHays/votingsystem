@@ -7,7 +7,9 @@ trustees, the per-election voting passkey, the alias link deleted at close, and 
 (S23–S25, R-15, R-16). Phase 4a (2026-12-01) added the local simulator, whose Randomize election
 runs the S21 and S22 checks before it opens anything. The hosting phase (2026-12-02) put the full
 demo on the public site with open test controls, which added adversary A9, scenarios S26–S31 and
-residual risks R-17 to R-20. This document defines what "more secure than mail-in
+residual risks R-17 to R-20. The site restructure (2026-12-02) added the automatic simulated
+registrar and the "already registered" hand-off to sign-in: scenario S32 and residual risk R-21.
+This document defines what "more secure than mail-in
 voting" means for this project, and how the simulator checks it. Design details are in [DESIGN.md](DESIGN.md),
 and sources ([R#]) are in [REFERENCES.md](REFERENCES.md).
 
@@ -29,7 +31,8 @@ took part, as a poll book does today.
 - that it resists denial of service better than mail-in (§6, R-4);
 - that it resists coercion better than mail-in (§6, R-2);
 - that the demo shows any real separation of power. In test mode one machine holds every key (§6, R-11);
-- that the open public demo keeps what visitors enter private: anyone can become a registrar there (§6, R-18).
+- that the open public demo keeps what visitors enter private: anyone can become a registrar there (§6, R-18);
+- that the demo checks identity at registration: a simulated registrar approves every application from the website automatically (§6, R-21).
 
 ## 2. Security goals
 
@@ -118,12 +121,13 @@ regresses. **Must** scenarios are needed for the walkthrough (DESIGN §18).
 | S23 | Must (Phase 5) | A county reports more ballots than it has registered voters (ballot stuffing) | **Detected** | ballot count vs the state's registered count, at all three tiers; extra ballots also fail S01 | the county is flagged on the map, "more votes than registered" (DESIGN §11.4) |
 | S24 | Must (Phase 4b) | After polls close, an insider with full access to a county database tries to find which ballot is whose | **Blocked** | the alias link is deleted when the county applies CLOSED; ballots are signed with a per-election voting passkey that never appears in the login tables (DESIGN §10.1) | a scan after close finds no table at any tier linking a voter to an alias or voting key |
 | S25 | Should | The government offices (federal and the states) team up to decrypt one voter's ballot | **Blocked** | federal holds one of four trustee shares; the others belong to both teams' observers and the auditor, and decryption is n-of-n | combining with fewer than all four shares is refused (crypto tests) |
-| S26 | Should | A9 reads another applicant's enrollment code from the public simulator | **Blocked** | no codes in `GET /sim/status` (only a count); `POST /sim/my-code` releases a code only after the county itself confirms that application's status token, and is limited to 30 attempts per 10 minutes per client plus the county's own status budget (DESIGN §20) | a wrong token or another application's id gets 404, the status holds no code, and no code, token or client address appears in any log. Tested: simulator my-code tests, hosted e2e |
+| S26 | Should | A9 reads another applicant's enrollment code from the public simulator | **Blocked** | no codes in `GET /sim/status` (only a count); the simulated registrar holds a code only from an approval or from the applicant's own request; `POST /sim/my-code` releases a code only after the county itself confirms that application's status token, and is limited to 30 attempts per 10 minutes per client plus the county's own status budget (DESIGN §20) | a wrong token or another application's id gets 404, the status holds no code, and no code, token or client address appears in any log. The status token is the key: whoever holds it can collect the code and create the first passkey, so the site tells the applicant to keep the status code private until their passkey exists (DESIGN §15). Tested: simulator my-code and auto-approve tests, hosted e2e |
 | S27 | Should | A9 spoofs or omits `cf-connecting-ip` to get the simulator's and peers' local rate-limit budget | **Blocked** | the front proxy refuses a request without exactly one valid header and sets exactly one itself; at the tiers any header at all means visitor, and an invalid one shares the `invalid-client-ip` bucket (DESIGN §6, §17) | no request through the proxy is ever counted as local. Tested: rate-limit tests, proxy tests, public-gate tests |
 | S28 | Should | A9 smuggles a request or injects headers through the front proxy (for example a forged `x-vs-*` tier signature, a second `cf-connecting-ip`, or a conflicting `content-length` and `transfer-encoding`) | **Blocked** | Node's strict parser, bodies buffered and re-sent with an exact `content-length`, an allowlist of seven request headers (every `x-vs-*`, `cf-*` and forwarding header dropped), no upgrades or CONNECT, traversal and encoded separators refused (DESIGN §17) | raw-socket smuggling attempts are refused before any upstream sees them. Tested: proxy tests, hosted e2e |
 | S29 | Should | A9 floods Randomize, grants, applications or elections, rotating addresses within a /56 or /48 | **Limited** | per-client limits plus buckets shared by all visitors (DESIGN §6), the simulator's global limits (§20), and visitor caps: at most 20 visitor elections (`sim-` ids reserved) and 1800 visitor applications per county (§14) | Randomize and Simulate registration keep their reserved room: 70 elections and 200 applications per county. A visitor can block other visitors for one window (R-17). Tested: county hosted-limits, federal election-limit and public-gate tests |
 | S30 | Should | A9 fills the server's disk through the open registrar role, logins or other append-only rows | **Limited** | per-client and per-account limits (registrar codes and recoveries: 20 per 10 minutes per client and per registrar account, 200 per county for all visitors; logins 20 per minute per client), plus the storage guard: above 6 GiB of `host-data/` or under 1 GiB free, every POST gets 503 `storage_full` (DESIGN §17) | storage stays bounded; the guard can be tripped on purpose, and then writes are refused until a reset (R-20). Tested: proxy and hosted unit tests (not yet in a real hosted run) |
 | S31 | Should | A9 sends slow bodies (slowloris) to hold the front proxy's upstream slots | **Limited** | a POST body is read before it takes an upstream slot, at most 64 at once and 4 per client, within 10 s (408, socket destroyed); headers within 20 s, the whole request within 30 s (DESIGN §17) | a stalled body holds no upstream slot and ends at the deadline. Tested: proxy tests |
+| S32 | Should | A9 uses the register form as an "Am I registered?" lookup for someone else | **Disclosed by design: one fact** | the state's DMV check runs first and needs every detail to match the DMV record. Only then does the registry's licence check answer `already_registered`. Applies are limited (5 per 10 minutes per client, 60 per 10 minutes per county for all visitors, DESIGN §6), and every wrong guess spends the county's DMV `no_match` budget (§5) | the applicant's own status shows only `rejected` / `already_registered`. The website says "It looks like you are already registered" and opens sign-in carrying only the county and the fixed `notice=already-registered` flag. No other application's id, status, code or county is ever shown. Like the public "Am I registered?" lookups many US states offer, it needs the person's details. Tested: web register-flow and routes tests, registration e2e (S11), the simulator's duplicate-identity handling |
 
 Phase 5 shows S01–S03, S14 and S23 as red county flags on the map, triggered by the Simulate
 cheating buttons (DESIGN §20).
@@ -212,7 +216,8 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
   "SIMULATION – not a real election" banner, and every voter identity is a generated fake.
 - **R-17 Anyone can disrupt the shared demo world** (2026-12-02). The test controls on the public
   site are open by design (DESIGN §20), so any visitor can close elections, start Randomize
-  election, approve pending applications, or act as any registrar or the election admin. Rate
+  election, have every application approved automatically (R-21), or act as any registrar or the
+  election admin. Rate
   limits, one job at a time and the caps bound how much, not whether. The buckets shared by all
   visitors (DESIGN §6) let one attacker briefly lock every other visitor out of applying,
   creating elections or issuing registrar codes, for one window (10 minutes or 1 hour); that is
@@ -235,3 +240,15 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
   deadlines (DESIGN §17) limit what one client can hold, not a distributed flood. The storage
   guard can also be tripped on purpose by filling append-only rows (S30); after that, every write
   is refused until a reset.
+- **R-21 The open demo approves every application automatically** (site restructure, 2026-12-02).
+  A simulated registrar stands in for the in-person ID check (DESIGN §5 step 2, §20), so anyone who
+  knows a sample identity's details, which are public, can register it. This is the demo, not the
+  design.
+  - Made-up or mistyped details go straight to the state's DMV check. In the hosted demo, after 10
+    `no_match` answers in 10 minutes the state refuses every DMV check from that county until the
+    window ends. So a visitor can delay approvals in one county, Simulate registration included,
+    for up to 10 minutes (R-17).
+  - Enrollment codes are issued only at approval and when the applicant's own browser asks with
+    its status token, at most one active code per application. So the loop adds no unbounded rows,
+    and the storage guard (S30) still bounds the rest.
+  - Held registrations (`pending_review`) are never resolved.

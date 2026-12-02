@@ -4,7 +4,8 @@
 // sends it: the production Origin and a synthetic cf-connecting-ip (one 2001:db8:<n>::/64 per
 // visitor, as Cloudflare's edge would set it). It covers CORS preflights at a tier and at /sim,
 // Randomize and Simulate registration while one visitor is throttled (the simulator, a local
-// client, is not), a visitor's own registration with a passkey bound to the production RP ID, the
+// client, is not), a visitor's own registration (approved by the automatic simulated registrar,
+// no button pressed) with a passkey bound to the production RP ID, the
 // applicant's own code through POST /sim/my-code, Become a registrar / election admin, the proxy's
 // refusals and that no secret reaches any log. Only ever runs on the throwaway `npm test` cluster.
 import assert from 'node:assert/strict';
@@ -17,6 +18,7 @@ import { plainIdentity, startCluster, type E2eCluster } from '@vs/e2e/harness';
 import { layoutOfCounty, regularIdentity } from '@vs/identities';
 import {
   ApplicationCreatedSchema,
+  ApplicationStatusViewSchema,
   HostHealthSchema,
   listCountyIds,
   listTiers,
@@ -297,6 +299,8 @@ describe(
           registeredTimeoutMs: 60_000,
           followTimeoutMs: 60_000,
           requestTimeoutMs: 10_000,
+          // The automatic simulated registrar, as `npm run host` runs it, with short intervals.
+          autoApprove: { activeIntervalMs: 200, idleIntervalMs: 300, nudgeMinGapMs: 50 },
         });
         const simUrl = await sim.listen(0);
         proxy = await startFrontProxy({
@@ -437,22 +441,35 @@ describe(
         const app = ApplicationCreatedSchema.parse(applied.body);
         secrets.push(app.statusToken);
 
-        const approve = await runJob(SIM_PATHS.approvePending, {});
-        const approved = approve.result as Extract<
-          SimJobView['result'],
-          { kind: 'approve_pending' }
-        >;
-        assert.deepEqual(
-          approved.approved.map((a) => [a.countyId, a.applicationId]),
-          [['pine', app.applicationId]],
+        // No button: the simulated registrar approves it within seconds (in-process wait, then the
+        // state's and federal's checks; neither spends the visitor's status budget).
+        await waitFor(() => sim.status().autoApprove.totals.approved >= 1, 30_000);
+        const deadline = Date.now() + 30_000;
+        for (;;) {
+          const direct = await c.request(
+            'pine',
+            'GET',
+            `/applications/${app.applicationId}/status`,
+            {
+              token: app.statusToken,
+            },
+          );
+          if (ApplicationStatusViewSchema.parse(direct.body).status === 'registered') break;
+          assert.ok(Date.now() < deadline, 'not registered within 30 s');
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        assert.equal(sim.status().autoApprove.totals.approved, 1);
+        // One status check through the proxy, as the visitor's browser makes it.
+        const checked = await call(
+          'GET',
+          `/api/county/pine/applications/${app.applicationId}/status`,
+          {
+            visitor: V.voter,
+            token: app.statusToken,
+          },
         );
-        assert.equal(approved.codesIssued, 1);
-
-        // The status anyone can read holds a count, never a code.
-        const { text, status } = await simStatus(V.stranger);
-        assert.equal(status.codesWaiting, 1);
-        assert.equal(ENROLLMENT_CODE_RE.test(text), false);
-        assert.equal(text.includes('manualCodes'), false);
+        assert.equal(checked.status, 200, JSON.stringify(checked.body));
+        assert.equal(ApplicationStatusViewSchema.parse(checked.body).status, 'registered');
 
         // A different well-formed token, or the right token for another county: nothing.
         const wrongToken = app.statusToken.startsWith('A')
@@ -467,22 +484,38 @@ describe(
           assert.equal(errorOf(refused), 'not_found');
           assert.equal(ENROLLMENT_CODE_RE.test(JSON.stringify(refused.body)), false);
         }
-        // The applicant's own browser: the code.
-        const mine = await call('POST', SIM_PATHS.myCode, {
-          visitor: V.voter,
-          body: {
-            countyId: 'pine',
-            applicationId: app.applicationId,
-            statusToken: app.statusToken,
-          },
-        });
-        assert.equal(mine.status, 200, JSON.stringify(mine.body));
-        assert.equal(mine.headers.get('access-control-allow-origin'), PROD_ORIGIN);
-        const answer = SimMyCodeResponseSchema.parse(mine.body);
+        // The applicant's own browser: the code (held from the approval, or issued on the code
+        // request its first ask records, as the website's flow asks again).
+        const askMine = async (): Promise<Answer> => {
+          const res = await call('POST', SIM_PATHS.myCode, {
+            visitor: V.voter,
+            body: {
+              countyId: 'pine',
+              applicationId: app.applicationId,
+              statusToken: app.statusToken,
+            },
+          });
+          assert.equal(res.status, 200, JSON.stringify(res.body));
+          assert.equal(res.headers.get('access-control-allow-origin'), PROD_ORIGIN);
+          return res;
+        };
+        let answer = SimMyCodeResponseSchema.parse((await askMine()).body);
+        for (let i = 0; answer.enrollmentCode === null && i < 10; i++) {
+          await new Promise((r) => setTimeout(r, 1_000));
+          answer = SimMyCodeResponseSchema.parse((await askMine()).body);
+        }
         assert.equal(answer.status, 'registered');
         const code = answer.enrollmentCode?.code;
         assert.ok(code);
         secrets.push(code);
+
+        // The status anyone can read holds a count, never a code.
+        const { text, status } = await simStatus(V.stranger);
+        assert.equal(status.codesWaiting, 1);
+        assert.equal(status.autoApprove.state, 'on');
+        assert.equal(ENROLLMENT_CODE_RE.test(text), false);
+        assert.equal(text.includes('manualCodes'), false);
+        assert.equal(text.includes(app.applicationId), false);
 
         // Enroll a passkey bound to the production RP ID, sign in, read the registration.
         const va = new VirtualAuthenticator({ origin: PROD_ORIGIN, rpId: prodRpId });

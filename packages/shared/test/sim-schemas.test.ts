@@ -13,12 +13,14 @@ import {
   SIM_PUBLIC_LIMITS,
   SIM_STATUS_FORMAT,
   SIM_VOTER_IDENTITY_OFFSET,
+  SIM_AUTO_APPROVE,
   SimAccessGrantSchema,
-  SimApprovePendingRequestSchema,
-  SimApprovePendingResultSchema,
+  SimAutoApprovePassSchema,
+  SimAutoApproveSchema,
   SimBecomeAdminRequestSchema,
   SimBecomeRegistrarRequestSchema,
   SimErrorSchema,
+  SimJobKindSchema,
   SimJobResultSchema,
   SimJobViewSchema,
   SimLimitsSchema,
@@ -60,7 +62,6 @@ describe('constants', () => {
       '/sim/status',
       '/sim/randomize',
       '/sim/register',
-      '/sim/approve-pending',
       '/sim/my-code',
       '/sim/become-registrar',
       '/sim/become-admin',
@@ -117,11 +118,9 @@ describe('requests', () => {
     bad(SimMyCodeRequestSchema, { countyId: 'pine', applicationId: UUID });
     bad(SimMyCodeRequestSchema, { ...req, extra: 1 });
   });
-  test('randomize and approve-pending take {}', () => {
+  test('randomize takes {}', () => {
     ok(SimRandomizeRequestSchema, {});
     bad(SimRandomizeRequestSchema, { electionId: 'x' });
-    ok(SimApprovePendingRequestSchema, {});
-    bad(SimApprovePendingRequestSchema, { all: true });
   });
   test('register: scale or perCounty, not both', () => {
     ok(SimRegisterRequestSchema, {});
@@ -152,6 +151,7 @@ const registerResult = {
   kind: 'register',
   counties: [{ countyId: 'pine', target: 3, enrolled: 2, waiting: 1, failed: 0 }],
 };
+// The Approve pending job is gone (site restructure): its result no longer parses.
 const approveResult = {
   kind: 'approve_pending',
   approved: [{ countyId: 'pine', applicationId: UUID, status: 'registered', reason: null }],
@@ -160,24 +160,16 @@ const approveResult = {
 
 describe('job results', () => {
   test('each kind', () => {
-    for (const r of [setupResult, randomizeResult, registerResult, approveResult]) {
+    for (const r of [setupResult, randomizeResult, registerResult]) {
       ok(SimJobResultSchema, r);
     }
     ok(SimSetupResultSchema, setupResult);
     ok(SimRandomizeResultSchema, randomizeResult);
     ok(SimRegisterResultSchema, registerResult);
-    ok(SimApprovePendingResultSchema, approveResult);
-    ok(SimApprovePendingResultSchema, {
-      ...approveResult,
-      approved: [
-        {
-          countyId: 'pine',
-          applicationId: UUID,
-          status: 'pending_review',
-          reason: 'same_name_and_dob',
-        },
-      ],
-    });
+  });
+  test('the job kinds: setup, randomize, register (approve_pending removed)', () => {
+    assert.deepEqual(SimJobKindSchema.options, ['setup', 'randomize', 'register']);
+    bad(SimJobResultSchema, approveResult);
   });
   test('refusals', () => {
     bad(SimJobResultSchema, { ...setupResult, kind: 'vote' });
@@ -186,14 +178,6 @@ describe('job results', () => {
     bad(SimRegisterResultSchema, {
       kind: 'register',
       counties: [{ countyId: 'pine', target: 3, enrolled: -1, waiting: 0, failed: 0 }],
-    });
-    bad(SimApprovePendingResultSchema, {
-      ...approveResult,
-      approved: [{ countyId: 'pine', applicationId: 'nope', status: 'registered', reason: null }],
-    });
-    bad(SimApprovePendingResultSchema, {
-      ...approveResult,
-      approved: [{ countyId: 'pine', applicationId: UUID, status: 'enrolled', reason: null }],
     });
   });
 });
@@ -248,6 +232,7 @@ describe('SimJobViewSchema', () => {
     bad(SimJobViewSchema, { ...running, done: 4 });
     bad(SimJobViewSchema, { ...running, step: 'x'.repeat(201) });
     bad(SimJobViewSchema, { ...running, kind: 'vote' });
+    bad(SimJobViewSchema, { ...running, kind: 'approve_pending' });
     bad(SimJobViewSchema, { ...running, extra: 1 });
   });
   test('SimErrorSchema: code format and message length', () => {
@@ -269,6 +254,26 @@ const limits = {
   grantsTotal: SIM_GRANTS_TOTAL,
   keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
 };
+const lastPass = {
+  finishedAt: T1,
+  countiesChecked: 3,
+  countiesSkipped: 0,
+  approved: 1,
+  codesIssued: 1,
+  problem: null,
+};
+const autoApprove = {
+  enabled: true,
+  state: 'on',
+  lastPass,
+  totals: { passes: 12, approved: 4, codesIssued: 3 },
+};
+const autoApproveOff = {
+  enabled: false,
+  state: 'off',
+  lastPass: null,
+  totals: { passes: 0, approved: 0, codesIssued: 0 },
+};
 const status = {
   format: SIM_STATUS_FORMAT,
   mode: 'local',
@@ -278,13 +283,14 @@ const status = {
   voters: [{ countyId: 'pine', defaultTarget: 3, simulated: 3, enrolled: 2 }],
   job: running,
   codesWaiting: 1,
+  autoApprove,
   access: { available: true, registrarGrants: 2, adminGrants: 1, remaining: 497 },
   limits: null,
 };
 
 describe('SimStatusSchema', () => {
   test('a local status, a public one and a fresh one', () => {
-    assert.equal(SIM_STATUS_FORMAT, 'vs-sim-status/v2');
+    assert.equal(SIM_STATUS_FORMAT, 'vs-sim-status/v3');
     ok(SimStatusSchema, status);
     ok(SimStatusSchema, { ...status, mode: 'public', limits });
     ok(SimStatusSchema, {
@@ -295,11 +301,16 @@ describe('SimStatusSchema', () => {
       voters: [],
       job: null,
       codesWaiting: 0,
+      autoApprove: autoApproveOff,
       access: { available: false, registrarGrants: 0, adminGrants: 0, remaining: 500 },
     });
   });
   test('refusals', () => {
     bad(SimStatusSchema, { ...status, format: 'vs-sim-status/v1' });
+    bad(SimStatusSchema, { ...status, format: 'vs-sim-status/v2' });
+    const withoutAutoApprove: Record<string, unknown> = { ...status };
+    delete withoutAutoApprove.autoApprove;
+    bad(SimStatusSchema, withoutAutoApprove);
     bad(SimStatusSchema, { ...status, extra: 1 });
     bad(SimStatusSchema, { ...status, job: { ...running, state: 'paused' } });
     bad(SimStatusSchema, { ...status, election: { ...status.election, electionId: '-x' } });
@@ -316,6 +327,50 @@ describe('SimStatusSchema', () => {
       mode: 'public',
       limits: { ...limits, jobsPerClient: { max: 0, windowS: 600 } },
     });
+  });
+  test('autoApprove: off exactly when not enabled; counts only', () => {
+    ok(SimAutoApproveSchema, autoApprove);
+    ok(SimAutoApproveSchema, autoApproveOff);
+    ok(SimAutoApproveSchema, { ...autoApprove, state: 'waiting_for_setup', lastPass: null });
+    // A test may run a pass by hand while the loop is off.
+    ok(SimAutoApproveSchema, { ...autoApproveOff, lastPass, totals: autoApprove.totals });
+    ok(SimAutoApprovePassSchema, {
+      ...lastPass,
+      countiesSkipped: 1,
+      problem: { code: 'tier_unreachable', message: 'cedar could not be reached' },
+    });
+    bad(SimAutoApproveSchema, { ...autoApprove, state: 'off' });
+    bad(SimAutoApproveSchema, { ...autoApproveOff, state: 'on' });
+    bad(SimAutoApproveSchema, { ...autoApprove, state: 'running' });
+    bad(SimAutoApproveSchema, { ...autoApprove, intervalMs: 2000 });
+    bad(SimAutoApproveSchema, {
+      ...autoApprove,
+      totals: { passes: 1, approved: -1, codesIssued: 0 },
+    });
+    bad(SimAutoApprovePassSchema, { ...lastPass, approved: 1.5 });
+    bad(SimAutoApprovePassSchema, { ...lastPass, finishedAt: 'now' });
+    // Never an application id, a code or a token.
+    bad(SimAutoApprovePassSchema, { ...lastPass, applicationIds: [UUID] });
+    bad(SimAutoApprovePassSchema, { ...lastPass, codes: ['ABCD-EFGH-JKMN'] });
+    bad(SimAutoApprovePassSchema, { ...lastPass, problem: { code: 'Bad Code', message: 'x' } });
+  });
+  test('SIM_AUTO_APPROVE timings and bounds', () => {
+    assert.deepEqual(SIM_AUTO_APPROVE, {
+      activeIntervalMs: 2_000,
+      idleIntervalMs: 5_000,
+      nudgeMinGapMs: 500,
+      maxApprovalsPerPass: 20,
+      maxCodesPerPass: 20,
+      countyConcurrency: 4,
+      callTimeoutMs: 10_000,
+      countyBackoffBaseMs: 2_000,
+      countyBackoffMaxMs: 60_000,
+      wantedCodeTtlMs: 300_000,
+      maxWantedCodes: 2_000,
+    });
+    assert.ok(SIM_AUTO_APPROVE.nudgeMinGapMs < SIM_AUTO_APPROVE.activeIntervalMs);
+    assert.ok(SIM_AUTO_APPROVE.activeIntervalMs < SIM_AUTO_APPROVE.idleIntervalMs);
+    assert.ok(SIM_AUTO_APPROVE.countyBackoffBaseMs <= SIM_AUTO_APPROVE.countyBackoffMaxMs);
   });
   test("SimManualCodeSchema (the simulator's in-memory shape)", () => {
     ok(SimManualCodeSchema, manualCode);

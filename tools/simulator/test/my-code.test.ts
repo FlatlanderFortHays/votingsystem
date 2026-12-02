@@ -1,12 +1,13 @@
-// POST /sim/my-code (hosting spec 4.3) against stub counties: Approve pending holds the code of a
-// person's own application in memory; GET /sim/status shows only how many codes wait; the code is
+// POST /sim/my-code (hosting spec 4.3) against stub counties: the automatic simulated registrar's
+// pass (site restructure B3) holds the code of a person's own application in memory; GET
+// /sim/status shows only how many codes wait; the code is
 // released only to a request whose status token the county itself confirms (one try, 5 s), and
 // only while the application is registered and the code unexpired. Wrong tokens, unknown ids,
 // another county and mismatching answers all look the same (404); a county that cannot answer is
 // 503. Neither the status token nor the code ever reaches a log line. The same flow in public mode
 // also shows that the simulator's own passkeys and Origin use the production web identity, and that
-// the county is asked on the visitor's behalf (review F4). After a restart, the codes Approve
-// pending issued but lost are replaced, never a human registrar's (review F7).
+// the county is asked on the visitor's behalf (review F4). After a restart, a code the simulated
+// registrar issued but lost is replaced when its applicant asks, never a human registrar's (F7).
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -65,7 +66,8 @@ interface StubCounty {
   codesIssued: number;
 }
 
-/** Three stub counties; pine holds one submitted application from a person (not simulated). */
+/** Three stub counties (and federal, for the simulator's own admin); pine holds one submitted
+ *  application from a person (not simulated). */
 function stubCounties(cfg: JurisdictionsConfig, rpId: string, clock: { now: () => Date }) {
   const layout = layoutOfCounty(cfg, 'pine');
   const at = (): string => clock.now().toISOString();
@@ -109,17 +111,18 @@ function stubCounties(cfg: JurisdictionsConfig, rpId: string, clock: { now: () =
     });
     const body =
       init?.body !== undefined ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    const role = tierId === cfg.federal.id ? 'admin' : 'registrar';
 
-    // ---- the registrar's passkey and session (accepted without checks: a stub) ----
+    // ---- the simulator's passkeys and sessions (accepted without checks: a stub) ----
     if (path === '/passkeys/register/options') {
       return json(200, {
         challengeId: randomUUID(),
-        role: 'registrar',
+        role,
         via: 'bootstrap_code',
         options: {
           challenge: b64(1),
           rp: { name: 'VotingSystem', id: rpId },
-          user: { id: 'dXNlcg', name: `${tierId}-registrar`, displayName: tierId },
+          user: { id: 'dXNlcg', name: `${tierId}-${role}`, displayName: tierId },
           pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
         },
       });
@@ -128,7 +131,7 @@ function stubCounties(cfg: JurisdictionsConfig, rpId: string, clock: { now: () =
       const response = body.response as { id: string };
       return json(200, {
         credentialId: response.id,
-        role: 'registrar',
+        role,
         via: 'bootstrap_code',
         boardSeq: 1,
       });
@@ -140,9 +143,9 @@ function stubCounties(cfg: JurisdictionsConfig, rpId: string, clock: { now: () =
       return json(200, {
         token: b64(3),
         session: {
-          role: 'registrar',
+          role,
           countyId: tierId,
-          label: `${tierId}-registrar`,
+          label: `${tierId}-${role}`,
           createdAt: at(),
           expiresAt: at(),
           idleExpiresAt: at(),
@@ -240,7 +243,7 @@ function startStubSim(
       fetch: stubFetch,
       tierBaseUrl: (id) => `http://stub.invalid/${id}`,
       bootstrap: {
-        admin: () => Promise.reject(new Error('not needed')),
+        admin: async () => 'AAAA-BBBB-CCCC',
         registrar: async () => 'AAAA-BBBB-CCCC',
       },
       now: clock.now,
@@ -249,15 +252,14 @@ function startStubSim(
   );
 }
 
-async function approvePending(t: TestSim, mode: SimMode): Promise<void> {
-  const res =
-    mode === 'public'
-      ? await publicRequest(t, { method: 'POST', path: '/sim/approve-pending' })
-      : await simRequest(t, { method: 'POST', path: '/sim/approve-pending' });
-  assert.equal(res.statusCode, 202, res.body);
-  await t.sim.idle();
-  const job = t.sim.status().job;
-  assert.equal(job?.state, 'succeeded', JSON.stringify(job?.error));
+/** Setup (once: the simulator's own accounts), then one pass of the simulated registrar. */
+async function approvalPass(t: TestSim): Promise<void> {
+  if (!t.sim.status().ready) {
+    const setup = await t.sim.setup();
+    assert.equal(setup.state, 'succeeded', JSON.stringify(setup.error));
+  }
+  const pass = await t.sim.runApprovalPass();
+  assert.equal(pass.problem, null, JSON.stringify(pass.problem));
 }
 
 const errorOf = (res: { json(): unknown }): string => ErrorBodySchema.parse(res.json()).error;
@@ -275,7 +277,7 @@ describe('POST /sim/my-code (stub counties)', () => {
       assert.equal(early.status, 'submitted');
 
       world.reportedStatus = 'registered';
-      await approvePending(t, 'local');
+      await approvalPass(t);
       assert.equal(world.codesIssued, 1);
 
       // The status shows the count only.
@@ -336,7 +338,7 @@ describe('POST /sim/my-code (stub counties)', () => {
   it('no code unless the county says registered; none after expiry; a new code replaces it', async () => {
     await withWorld('local', async (t, world, clock, ask) => {
       const id = world.application.applicationId;
-      await approvePending(t, 'local');
+      await approvalPass(t);
       const body = { countyId: 'pine', applicationId: id, statusToken: TOKEN };
 
       // Held, but the county reports another status: null.
@@ -350,13 +352,13 @@ describe('POST /sim/my-code (stub counties)', () => {
         CODE,
       );
 
-      // Expired: null, and the status no longer counts it.
+      // Expired: null, and the status no longer counts it. That ask is a code request ...
       clock.advance(CODE_TTL_MS);
       assert.equal(SimMyCodeResponseSchema.parse((await ask(body)).json()).enrollmentCode, null);
       assert.equal(t.sim.status().codesWaiting, 0);
 
-      // Approve pending again issues a fresh code for the registered applicant.
-      await approvePending(t, 'local');
+      // ... so the next pass issues a fresh code for the registered applicant.
+      await approvalPass(t);
       assert.equal(world.codesIssued, 2);
       assert.equal(
         SimMyCodeResponseSchema.parse((await ask(body)).json()).enrollmentCode?.code,
@@ -368,7 +370,7 @@ describe('POST /sim/my-code (stub counties)', () => {
   it('a county that answers for another application is 404; one that cannot answer is 503', async () => {
     await withWorld('local', async (t, world, _clock, ask) => {
       const id = world.application.applicationId;
-      await approvePending(t, 'local');
+      await approvalPass(t);
       const body = { countyId: 'pine', applicationId: id, statusToken: TOKEN };
       world.statusMode = 'other_id';
       const other = await ask(body);
@@ -392,7 +394,7 @@ describe('POST /sim/my-code (stub counties)', () => {
   it('public mode: the same flow through the public gate, with the production web identity', async () => {
     await withWorld('public', async (t, world, _clock, ask) => {
       const id = world.application.applicationId;
-      await approvePending(t, 'public');
+      await approvalPass(t);
       const res = await ask({ countyId: 'pine', applicationId: id, statusToken: TOKEN });
       assert.equal(res.statusCode, 200, res.body);
       assert.equal(res.headers['access-control-allow-origin'], PROD_ORIGIN);
@@ -418,7 +420,7 @@ describe('POST /sim/my-code (stub counties)', () => {
 
   it('local mode keeps the dev web identity', async () => {
     await withWorld('local', async (t, world) => {
-      await approvePending(t, 'local');
+      await approvalPass(t);
       assert.deepEqual([...new Set(world.calls.map((c) => c.origin))], [WEB_ORIGIN]);
       const state = SimStateFileSchema.parse(
         JSON.parse(await readFile(join(t.dirs.dataDir, 'state.json'), 'utf8')),
@@ -433,7 +435,7 @@ describe('POST /sim/my-code (stub counties)', () => {
   it("public mode: the county is asked as the visitor, so its 429 is the visitor's own (F4)", async () => {
     await withWorld('public', async (t, world, _clock, ask) => {
       const id = world.application.applicationId;
-      await approvePending(t, 'public');
+      await approvalPass(t);
       const statusPath = `pine GET /applications/${id}/status`;
       // The job's own calls are local (no header) ...
       assert.ok(world.calls.filter((c) => c.line !== statusPath).every((c) => c.clientIp === null));
@@ -452,7 +454,7 @@ describe('POST /sim/my-code (stub counties)', () => {
     });
   });
 
-  it('after a restart, Approve pending replaces the codes it lost, never another one (F7)', async () => {
+  it('after a restart, a lost code is replaced on request, never another one (F7)', async () => {
     const cfg = fixtureConfig();
     const clock = testClock(NOW);
     const stub = stubCounties(cfg, cfg.web.dev.rpId, clock);
@@ -467,7 +469,7 @@ describe('POST /sim/my-code (stub counties)', () => {
     };
     try {
       const first = await startStubSim('local', stub.fetch, clock, dirs);
-      await approvePending(first, 'local');
+      await approvalPass(first);
       assert.equal(world.codesIssued, 1);
       assert.equal((await myCode(first))?.code, CODE);
       // Only ids and expiry are on disk, never the code.
@@ -476,23 +478,25 @@ describe('POST /sim/my-code (stub counties)', () => {
       assert.ok(issued.includes(id));
       await first.close();
 
-      // A restart: the held code is gone, though the county still reports it active.
+      // A restart: the held code is gone, though the county still reports it active. The
+      // applicant's ask is a code request; the next pass replaces the code it lost.
       clock.advance(60_000);
       const second = await startStubSim('local', stub.fetch, clock, dirs);
       assert.equal(await myCode(second), null);
-      await approvePending(second, 'local');
+      await approvalPass(second);
       assert.equal(world.codesIssued, 2, 'the lost code was replaced');
       assert.equal((await myCode(second))?.code, NEW_CODE);
       await second.close();
 
       // A human registrar issued the active code (its expiry is not one the simulator recorded):
-      // another restart and Approve pending leave it alone.
+      // after another restart, the applicant's request does not replace it.
       clock.advance(60_000);
       world.application.enrollment.activeCodeExpiresAt = new Date(
         clock.now().getTime() + CODE_TTL_MS,
       ).toISOString();
       const third = await startStubSim('local', stub.fetch, clock, dirs);
-      await approvePending(third, 'local');
+      assert.equal(await myCode(third), null);
+      await approvalPass(third);
       assert.equal(world.codesIssued, 2, "a human registrar's code is never replaced");
       assert.equal(await myCode(third), null);
       await third.close();

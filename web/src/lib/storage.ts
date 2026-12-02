@@ -1,5 +1,6 @@
 // Browser storage: sessionStorage only (never localStorage, never cookies). Sessions live per county
-// and role; applicant status handles are kept for this tab. Enrollment codes are never stored.
+// and role; applicant status handles are kept for this tab, with the Register to vote flow's
+// resume marker. Enrollment codes are never stored.
 import {
   IsoTimestampSchema,
   SessionTokenSchema,
@@ -161,4 +162,71 @@ export function saveApplication(store: KeyValueStore, app: SavedApplication): Sa
   ].slice(0, MAX_SAVED_APPLICATIONS);
   safeSet(store, APPLICATIONS_KEY, next);
   return next;
+}
+
+// ---- the Register to vote flow's resume marker (site restructure A4.6) ----
+
+/**
+ * Which saved application this tab's Register to vote flow is following, and whether its passkey
+ * was already created. Not a secret: the status token stays in vs.applications (above), and the
+ * enrollment code is never stored anywhere.
+ */
+export const REGISTER_FLOW_KEY = 'vs.registerFlow';
+
+export interface RegisterFlowMarker {
+  applicationId: string;
+  enrolled: boolean;
+}
+
+/** null when missing or malformed (a malformed value is removed). Only these two fields are kept. */
+export function loadRegisterFlow(store: KeyValueStore): RegisterFlowMarker | null {
+  let raw: string | null;
+  try {
+    raw = store.getItem(REGISTER_FLOW_KEY);
+  } catch {
+    return null;
+  }
+  if (raw === null) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(raw) as unknown;
+  } catch {
+    v = null;
+  }
+  if (
+    !isRecord(v) ||
+    Object.keys(v).length !== 2 ||
+    !UuidSchema.safeParse(v.applicationId).success ||
+    typeof v.enrolled !== 'boolean'
+  ) {
+    safeRemove(store, REGISTER_FLOW_KEY);
+    return null;
+  }
+  return { applicationId: v.applicationId as string, enrolled: v.enrolled };
+}
+
+export function saveRegisterFlow(store: KeyValueStore, marker: RegisterFlowMarker): void {
+  safeSet(store, REGISTER_FLOW_KEY, {
+    applicationId: marker.applicationId,
+    enrolled: marker.enrolled,
+  });
+}
+
+export function clearRegisterFlow(store: KeyValueStore): void {
+  safeRemove(store, REGISTER_FLOW_KEY);
+}
+
+/** The marker's application with its saved status token; null (and the marker cleared) when the
+ *  marker is missing or its application is no longer in vs.applications. */
+export function resumeApplication(
+  store: KeyValueStore,
+): { app: SavedApplication; enrolled: boolean } | null {
+  const marker = loadRegisterFlow(store);
+  if (marker === null) return null;
+  const app = loadApplications(store).find((a) => a.applicationId === marker.applicationId);
+  if (app === undefined) {
+    clearRegisterFlow(store);
+    return null;
+  }
+  return { app, enrolled: marker.enrolled };
 }

@@ -16,6 +16,7 @@ import {
   type PasskeyRegisterVerifyResponse,
 } from '@vs/shared';
 import { VirtualAuthenticator, type PersistedCredential } from '@vs/virtual-authenticator';
+import { InterruptedError } from './errors.js';
 import { TierError, type TierCall, type TierClient } from './tiers.js';
 
 export interface WebIdentity {
@@ -110,9 +111,33 @@ export class WrongSessionError extends Error {
   }
 }
 
+/** `shared`, or InterruptedError as soon as `signal` aborts (`shared` itself is not cancelled). */
+function untilAborted(shared: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new InterruptedError());
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => reject(new InterruptedError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    shared.then(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error as Error);
+      },
+    );
+  });
+}
+
 /**
  * One logged-in person at one tier: its authenticator (restored from sim-data) and its session
  * token (memory only). A 401 on a call triggers one re-login and one retry.
+ *
+ * Shared by concurrent users (a job and the automatic simulated registrar use the same registrar
+ * session; site restructure B6): the login is single-flight (concurrent callers share one
+ * /login/options + /login/verify pair), and a 401 re-logs in only if the token that got it is still
+ * the current one, since another caller may already have renewed it.
  */
 export class ActorSession {
   readonly tierId: string;
@@ -120,6 +145,7 @@ export class ActorSession {
   readonly #client: TierClient;
   readonly #expected: ExpectedSession;
   #token: string | null = null;
+  #loggingIn: Promise<void> | null = null;
 
   constructor(
     client: TierClient,
@@ -137,7 +163,29 @@ export class ActorSession {
     return this.#token !== null;
   }
 
+  /**
+   * Logs in, or joins the login already in flight. The shared login runs under the signal of the
+   * caller that started it; a joiner whose own signal is still live starts a fresh one if that
+   * login was interrupted. Every caller stops waiting as soon as its OWN signal aborts (review F3:
+   * the automatic registrar's close() must not wait out a job's login); the shared login carries
+   * on for its other waiters.
+   */
   async login(signal: AbortSignal): Promise<void> {
+    for (;;) {
+      if (signal.aborted) throw new InterruptedError();
+      this.#loggingIn ??= this.#doLogin(signal).finally(() => {
+        this.#loggingIn = null;
+      });
+      try {
+        await untilAborted(this.#loggingIn, signal);
+        return;
+      } catch (error) {
+        if (!(error instanceof InterruptedError) || signal.aborted) throw error;
+      }
+    }
+  }
+
+  async #doLogin(signal: AbortSignal): Promise<void> {
     this.#token = null;
     const result = await loginWith(this.#client, this.tierId, this.va, signal);
     const s = result.session;
@@ -150,19 +198,23 @@ export class ActorSession {
     this.#token = result.token;
   }
 
+  /** The current token, logging in (or joining a login in flight) while there is none. */
+  async #currentToken(signal: AbortSignal): Promise<string> {
+    while (this.#token === null || this.#loggingIn !== null) await this.login(signal);
+    return this.#token;
+  }
+
   async call<T>(request: Omit<TierCall<T>, 'token'>, signal: AbortSignal): Promise<T> {
-    if (this.#token === null) await this.login(signal);
+    const used = await this.#currentToken(signal);
     try {
-      return await this.#client.call(
-        this.tierId,
-        { ...request, token: this.#token as string },
-        signal,
-      );
+      return await this.#client.call(this.tierId, { ...request, token: used }, signal);
     } catch (error) {
       if (!(error instanceof TierError) || error.status !== 401) throw error;
     }
-    await this.login(signal);
-    return this.#client.call(this.tierId, { ...request, token: this.#token as string }, signal);
+    // Re-login only if nobody renewed the session since this call used it.
+    if (this.#token === used) await this.login(signal);
+    const token = await this.#currentToken(signal);
+    return this.#client.call(this.tierId, { ...request, token }, signal);
   }
 
   forget(): void {

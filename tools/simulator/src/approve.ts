@@ -1,43 +1,109 @@
-// Approve pending registrations (DESIGN 20; Phase 4a spec 7.6): as each county's registrar,
-// approve every submitted application the simulator did not create (Patrick's own, from
-// /register), wait for the state and federal checks, then issue an enrollment code for every such
-// registered applicant without a passkey or an unexpired code, so he can enroll a real passkey on
-// /enroll. Those codes are held in memory only until they expire: never in sim-data, never
-// logged, never in the status (only their count). sim-data/issued-codes.json records only which
-// applications got one and until when, so after a restart (the memory is gone, the county still
-// reports the code active) the next run replaces exactly those codes (review F7), never one a human
-// registrar issued. Each goes to its applicant's own browser through
-// POST /sim/my-code, after the county confirmed the applicant's status token (hosting spec 4.3). An application with a simulated voter's
-// identity is the simulator's own even when sim-data does not know it (an answer lost to a stop or
-// a timeout): it is left alone here, and Simulate registration rejects it as a duplicate. Known
-// limit: only what the registrar queue shows (100 submitted, 50 recent).
+// One pass of the automatic simulated registrar (DESIGN 20; site restructure spec B3). As each
+// county's registrar, with the sessions setup made, it approves every submitted application the
+// simulator did not create (a person's own, from the website's Register to vote flow) and issues an
+// enrollment code (a) when the approval registered the applicant at once and (b) when the
+// applicant's own browser asked for one (a code request, mycode.ts). The codes are held in memory
+// only until they expire: never in sim-data, never logged, never in the status (only their count).
+// sim-data/issued-codes.json records only which applications got one and until when, so after a
+// restart (the memory is gone, the county still reports the code active) a code request replaces
+// exactly those (review F7), never one a human registrar issued. Each code goes to its applicant's
+// own browser through POST /sim/my-code, after the county confirmed the applicant's status token
+// (hosting spec 4.3).
+//
+// An application with a simulated voter's identity is the simulator's own even when sim-data does
+// not know it (an answer lost to a stop or a timeout): it is never touched here, and Simulate
+// registration rejects it as a duplicate. Applications held for review (pending_review), rejected
+// ones and those waiting for the state or federal (approved, pending_federal) are never acted on.
+// Every tier call is tried once with a short timeout; a county that fails is skipped and backs off.
+// Logs carry counties, counts, HTTP statuses and error codes only: never an application id, a code,
+// a token or an identity field.
 import {
   listCounties,
   RegistrarActionResponseSchema,
   RegistrarQueueSchema,
+  SIM_AUTO_APPROVE,
   type RegistrarApplication,
   type RegistrarQueue,
-  type SimApprovedApplication,
-  type SimApprovePendingResult,
+  type SimAutoApprovePass,
+  type SimError,
 } from '@vs/shared';
-import type { ActorSession } from './actors.js';
-import type { SimContext } from './context.js';
-import { SimJobError, sleep, throwIfAborted } from './errors.js';
-import type { JobControl } from './jobs.js';
-import { loadVoters, simulatedLicences } from './register.js';
-import { runSetup } from './setup.js';
+import { WrongSessionError, type ActorSession } from './actors.js';
+import { forEachLimited, type SimContext } from './context.js';
+import { InterruptedError, SimJobError } from './errors.js';
+import { simErrorOf } from './jobs.js';
+import { simulatedLicences } from './register.js';
 import { SIM_ISSUED_CODES_FORMAT, SIM_ISSUED_CODES_MAX, SimDataError } from './store.js';
-import { TierError } from './tiers.js';
+import { NO_ANSWER, TierError, type TierCall } from './tiers.js';
 
-const MAX_APPROVED = 1000;
+/** Per-application backoff after a refusal that is not about the county (10 s doubling, 10 min). */
+export const APP_BACKOFF_BASE_MS = 10_000;
+export const APP_BACKOFF_MAX_MS = 600_000;
+/** At most this many per-application backoffs and "unknown ours" ids are remembered. */
+export const APPROVAL_MEMORY_MAX = 1000;
+
+export interface Backoff {
+  failures: number; // in a row
+  untilMs: number; // sim.now() ms
+}
+
+export interface IssuedEntry {
+  countyId: string;
+  expiresMs: number;
+}
+
+/** What the automatic simulated registrar remembers from pass to pass (memory only). */
+export interface ApprovalMemory {
+  readonly countyBackoff: Map<string, Backoff>;
+  readonly appBackoff: Map<string, Backoff>;
+  /** Applications whose approve or enrollment-code answer was lost (NO_ANSWER): the county's active
+   *  code may be one the simulator issued without knowing it, so a code request may replace it. */
+  readonly unknownOurs: Set<string>;
+  /** simulatedLicences per county, computed once. */
+  readonly licences: Map<string, Set<string>>;
+  /** issued-codes.json as last read or written (unexpired), null until the first pass reads it. */
+  issued: Map<string, IssuedEntry> | null;
+}
+
+export function newApprovalMemory(): ApprovalMemory {
+  return {
+    countyBackoff: new Map(),
+    appBackoff: new Map(),
+    unknownOurs: new Set(),
+    licences: new Map(),
+    issued: null,
+  };
+}
+
+export interface ApprovalPassResult {
+  pass: SimAutoApprovePass;
+  /** A per-pass budget stopped the pass while work remained. */
+  capHit: boolean;
+}
+
+/** Drops expired manual codes (called whenever the status is read or a code is asked for). */
+export function pruneManualCodes(sim: SimContext): void {
+  const now = sim.now().getTime();
+  for (const [id, entry] of sim.manualCodes) {
+    if (Date.parse(entry.expiresAt) <= now) sim.manualCodes.delete(id);
+  }
+}
+
+/** Drops code requests older than wantedCodeTtlMs, and the oldest beyond maxWantedCodes. */
+export function pruneCodeRequests(sim: SimContext): void {
+  const now = sim.now().getTime();
+  for (const [id, request] of sim.codeRequests) {
+    if (now - request.atMs >= SIM_AUTO_APPROVE.wantedCodeTtlMs) sim.codeRequests.delete(id);
+  }
+  for (const id of sim.codeRequests.keys()) {
+    if (sim.codeRequests.size <= SIM_AUTO_APPROVE.maxWantedCodes) break;
+    sim.codeRequests.delete(id);
+  }
+}
 
 /** The unexpired entries of sim-data/issued-codes.json by application id (expiry in ms). A file
  *  that cannot be read counts as empty (then nothing is replaced: the behaviour before F7). */
-async function readIssued(
-  sim: SimContext,
-  nowMs: number,
-): Promise<Map<string, { countyId: string; expiresMs: number }>> {
-  const out = new Map<string, { countyId: string; expiresMs: number }>();
+async function readIssued(sim: SimContext, nowMs: number): Promise<Map<string, IssuedEntry>> {
+  const out = new Map<string, IssuedEntry>();
   try {
     const file = await sim.store.readIssuedCodes();
     for (const e of file?.codes ?? []) {
@@ -51,71 +117,138 @@ async function readIssued(
   return out;
 }
 
-/** Drops expired manual codes (called whenever the status is read or a code is asked for). */
-export function pruneManualCodes(sim: SimContext): void {
-  const now = sim.now().getTime();
-  for (const [id, entry] of sim.manualCodes) {
-    if (Date.parse(entry.expiresAt) <= now) sim.manualCodes.delete(id);
+async function saveIssued(sim: SimContext, issued: Map<string, IssuedEntry>): Promise<void> {
+  const nowMs = sim.now().getTime();
+  for (const [id, e] of issued) if (e.expiresMs <= nowMs) issued.delete(id);
+  const codes = [...issued]
+    .sort((a, b) => b[1].expiresMs - a[1].expiresMs)
+    .slice(0, SIM_ISSUED_CODES_MAX)
+    .map(([applicationId, e]) => ({
+      countyId: e.countyId,
+      applicationId,
+      expiresAt: new Date(e.expiresMs).toISOString(),
+    }));
+  try {
+    await sim.store.writeIssuedCodes({ format: SIM_ISSUED_CODES_FORMAT, codes });
+  } catch {
+    // Only a later restart would miss it (the code is then replaced on the next request).
+    sim.log('warn', 'sim-data file not written', { code: 'write_failed' });
   }
 }
 
-export async function runApprovePending(
+/** Remembers `key` in a bounded insertion-ordered map or set (the oldest dropped). */
+function remember<K>(set: Set<K>, key: K): void {
+  set.delete(key);
+  set.add(key);
+  for (const k of set) {
+    if (set.size <= APPROVAL_MEMORY_MAX) break;
+    set.delete(k);
+  }
+}
+
+function backOffApplication(memory: ApprovalMemory, id: string, nowMs: number): void {
+  const failures = (memory.appBackoff.get(id)?.failures ?? 0) + 1;
+  const wait = Math.min(APP_BACKOFF_MAX_MS, APP_BACKOFF_BASE_MS * 2 ** (failures - 1));
+  memory.appBackoff.delete(id);
+  memory.appBackoff.set(id, { failures, untilMs: nowMs + wait });
+  for (const k of memory.appBackoff.keys()) {
+    if (memory.appBackoff.size <= APPROVAL_MEMORY_MAX) break;
+    memory.appBackoff.delete(k);
+  }
+}
+
+/**
+ * A county failure on an application's POST (spec B3): the tier unreachable (or a lost answer), 401
+ * after the session's own re-login, 429, 503 or another 5xx, an invalid answer, a session of the
+ * wrong role, or the pass interrupted. It ends that county's work for the pass; any other 4xx on a
+ * POST is about that one application. On the queue GET every TierError is a county failure (the
+ * pass worker below).
+ */
+function countyFailure(error: unknown): boolean {
+  if (error instanceof WrongSessionError || error instanceof InterruptedError) return true;
+  if (!(error instanceof TierError)) return false;
+  if (error.code === 'tier_unreachable') return true;
+  const s = error.status;
+  return s === null || s < 400 || s === 401 || s === 429 || s >= 500;
+}
+
+/** 409 (decided by someone else meanwhile, or not in a state for it) or 404 (gone). */
+function decidedElsewhere(error: unknown): boolean {
+  return error instanceof TierError && (error.status === 409 || error.status === 404);
+}
+
+/** The pass's `problem`: tiers, statuses and error codes only. */
+function problemOf(countyId: string, error: unknown): SimError {
+  if (error instanceof WrongSessionError) {
+    return {
+      code: 'setup_failed',
+      message: `${countyId}: the simulated registrar got a session of the wrong role`,
+    };
+  }
+  return simErrorOf(error);
+}
+
+function logCode(error: unknown): string {
+  if (error instanceof TierError) return error.errorCode ?? error.code;
+  if (error instanceof SimJobError) return error.code;
+  if (error instanceof WrongSessionError) return 'wrong_session';
+  return 'internal';
+}
+
+/**
+ * One pass over every county (spec B3). Resolves to its summary; rejects only on an unexpected
+ * (non-tier) error. Never runs setup, never enrolls, never touches a simulated identity.
+ */
+export async function runApprovalPass(
   sim: SimContext,
-  control: JobControl,
-): Promise<SimApprovePendingResult> {
-  await runSetup(sim, control, { admin: false, registrars: true });
-  await loadVoters(sim);
-  const signal = control.signal;
+  memory: ApprovalMemory,
+  signal: AbortSignal,
+): Promise<ApprovalPassResult> {
+  const A = SIM_AUTO_APPROVE;
+  // ---- 1. prune ----
+  pruneManualCodes(sim);
+  pruneCodeRequests(sim);
+  const startMs = sim.now().getTime();
+  memory.issued ??= await readIssued(sim, startMs);
+  const issued = memory.issued;
+  for (const [id, e] of issued) if (e.expiresMs <= startMs) issued.delete(id);
+
+  // ---- 2. eligible counties and the pass's budgets ----
   const counties = listCounties(sim.cfg);
-  const registrar = (countyId: string): ActorSession => {
-    const s = sim.registrars.get(countyId);
-    if (s === undefined) {
-      throw new SimJobError('setup_failed', `no registrar session for ${countyId}`);
-    }
-    return s;
-  };
+  const eligible = counties.filter((c) => {
+    if (!sim.registrars.has(c.id)) return false;
+    const b = memory.countyBackoff.get(c.id);
+    return b === undefined || b.untilMs <= startMs;
+  });
+  let countiesSkipped = counties.length - eligible.length;
+  let countiesChecked = 0;
+  let approved = 0;
+  let codesIssued = 0;
+  let capHit = false;
+  let problem: SimError | null = null;
+  let heldAny = false;
+  const budget = { approvals: A.maxApprovalsPerPass, codes: A.maxCodesPerPass };
+  const issuedThisPass = new Set<string>();
   const simulatedIds = new Set(
     [...sim.voters.values()].flatMap((list) => list.map((v) => v.applicationId)),
   );
-  const queueOf = (countyId: string): Promise<RegistrarQueue> =>
-    registrar(countyId).call(
-      { method: 'GET', path: '/registrar/queue', schema: RegistrarQueueSchema },
-      signal,
-    );
-  const licencesByCounty = new Map(counties.map((c) => [c.id, simulatedLicences(sim.cfg, c.id)]));
-  /** A person's own application: neither in sim-data nor with a simulated voter's identity. */
-  const own = (a: RegistrarApplication): boolean =>
-    !simulatedIds.has(a.applicationId) &&
-    licencesByCounty.get(a.countyId)?.has(a.identity.licenceNumber) !== true;
-  const visible = (q: RegistrarQueue): RegistrarApplication[] =>
-    [...q.submitted, ...q.recent].filter(own);
-
-  const approved = new Map<string, SimApprovedApplication>(); // by application id
-  let codesIssued = 0;
-  const issued = await readIssued(sim, sim.now().getTime());
-  const saveIssued = async (): Promise<void> => {
-    const nowMs = sim.now().getTime();
-    const codes = [...issued]
-      .filter(([, e]) => e.expiresMs > nowMs)
-      .sort((a, b) => b[1].expiresMs - a[1].expiresMs)
-      .slice(0, SIM_ISSUED_CODES_MAX)
-      .map(([applicationId, e]) => ({
-        countyId: e.countyId,
-        applicationId,
-        expiresAt: new Date(e.expiresMs).toISOString(),
-      }));
-    try {
-      await sim.store.writeIssuedCodes({ format: SIM_ISSUED_CODES_FORMAT, codes });
-    } catch {
-      // Only a later restart would miss it (the code is then replaced 15 minutes later).
-      sim.log('warn', 'sim-data file not written', { code: 'write_failed' });
+  const licencesOf = (countyId: string): Set<string> => {
+    let set = memory.licences.get(countyId);
+    if (set === undefined) {
+      set = simulatedLicences(sim.cfg, countyId);
+      memory.licences.set(countyId, set);
     }
+    return set;
   };
-  const keepCode = async (
+  /** A person's own application: neither a cached simulated voter's nor a simulated identity. */
+  const own = (a: RegistrarApplication): boolean =>
+    !simulatedIds.has(a.applicationId) && !licencesOf(a.countyId).has(a.identity.licenceNumber);
+
+  const hold = (
     countyId: string,
     applicationId: string,
     code: { code: string; expiresAt: string },
-  ): Promise<void> => {
+  ): void => {
     sim.manualCodes.set(applicationId, {
       countyId,
       applicationId,
@@ -123,135 +256,235 @@ export async function runApprovePending(
       expiresAt: code.expiresAt,
     });
     issued.set(applicationId, { countyId, expiresMs: Date.parse(code.expiresAt) });
-    codesIssued += 1;
-    await saveIssued();
+    issuedThisPass.add(applicationId);
+    codesIssued += 1; // every code the county issued to the simulated registrar this pass
+    heldAny = true;
   };
 
-  // ---- 1. approve every non-simulated submitted application ----
-  control.progress({ step: 'Reading the registrar queues', done: 0, total: counties.length * 2 });
-  let done = 0;
-  for (const county of counties) {
-    throwIfAborted(signal);
-    const queue = await queueOf(county.id);
-    const pending = queue.submitted.filter(own);
-    for (const app of pending) {
-      if (approved.size >= MAX_APPROVED) break;
-      throwIfAborted(signal);
-      control.progress({ step: `${county.name}: approving ${pending.length} applications` });
-      try {
-        const answer = await registrar(county.id).call(
-          {
-            method: 'POST',
-            path: `/registrar/applications/${app.applicationId}/approve`,
-            body: {},
-            schema: RegistrarActionResponseSchema,
-          },
-          signal,
-        );
-        approved.set(app.applicationId, {
-          countyId: county.id,
-          applicationId: app.applicationId,
-          status: answer.application.status,
-          reason: answer.application.reason,
-        });
-        // A voter registered at once gets the code with the approval: hold it for the applicant.
-        if (answer.enrollmentCode !== null) {
-          await keepCode(county.id, app.applicationId, answer.enrollmentCode);
-        }
-      } catch (error) {
-        if (!(error instanceof TierError) || error.code === 'tier_unreachable') throw error;
-        // Someone else decided it meanwhile, or the state is down (it stays submitted).
-        sim.log('warn', 'approve refused', {
-          county: county.id,
-          status: error.status,
-          code: error.errorCode,
-        });
-      }
-    }
-    done += 1;
-    control.progress({ done });
-  }
+  const runCounty = async (countyId: string, session: ActorSession): Promise<void> => {
+    const call = <T>(request: Omit<TierCall<T>, 'token'>): Promise<T> => {
+      if (signal.aborted) throw new InterruptedError();
+      return session.call({ ...request, maxTries: 1, timeoutMs: A.callTimeoutMs }, signal);
+    };
 
-  // ---- 2. wait until none of them is still approved / pending_federal ----
-  const deadline = Date.now() + sim.registeredTimeoutMs;
-  const waitingIn = (): Set<string> =>
-    new Set(
-      [...approved.values()]
-        .filter((a) => a.status === 'approved' || a.status === 'pending_federal')
-        .map((a) => a.countyId),
-    );
-  for (let waitCounties = waitingIn(); waitCounties.size > 0; waitCounties = waitingIn()) {
-    throwIfAborted(signal);
-    control.progress({
-      step: `Waiting for the state and federal checks in ${waitCounties.size} counties`,
+    // ---- 3a. the queue ----
+    const queue: RegistrarQueue = await call({
+      method: 'GET',
+      path: '/registrar/queue',
+      schema: RegistrarQueueSchema,
     });
-    for (const countyId of waitCounties) {
-      const queue = await queueOf(countyId);
-      for (const app of visible(queue)) {
-        const entry = approved.get(app.applicationId);
-        if (entry !== undefined) {
-          entry.status = app.status;
-          entry.reason = app.reason;
-        }
-      }
-    }
-    if (waitingIn().size === 0 || Date.now() >= deadline) break;
-    await sleep(sim.pollIntervalMs, signal);
-  }
 
-  // ---- 3. an enrollment code for every registered non-simulated applicant without a passkey ----
-  for (const county of counties) {
-    throwIfAborted(signal);
-    control.progress({ step: `${county.name}: issuing enrollment codes` });
-    const queue = await queueOf(county.id);
-    const nowMs = sim.now().getTime();
-    for (const app of visible(queue)) {
-      const entry = approved.get(app.applicationId);
-      if (entry !== undefined) {
-        entry.status = app.status;
-        entry.reason = app.reason;
+    // ---- 3b. approvals (oldest first) ----
+    for (const app of queue.submitted) {
+      if (!own(app)) continue;
+      const id = app.applicationId;
+      const back = memory.appBackoff.get(id);
+      if (back !== undefined && back.untilMs > sim.now().getTime()) continue;
+      if (budget.approvals <= 0) {
+        capHit = true;
+        break;
       }
-      if (app.status !== 'registered' || app.enrollment.activePasskeys !== 0) continue;
-      const active = app.enrollment.activeCodeExpiresAt;
-      if (active !== null && Date.parse(active) > nowMs) {
-        const activeMs = Date.parse(active);
-        // A code we hold that is no longer the active one was replaced by someone else.
-        const held = sim.manualCodes.get(app.applicationId);
-        if (held !== undefined && Date.parse(held.expiresAt) !== activeMs) {
-          sim.manualCodes.delete(app.applicationId);
-        }
-        // Still held: the applicant gets it through my-code. Not ours (a human registrar's): leave
-        // it. Ours but no longer in memory (a restart): replace it, or nobody could ever use it.
-        const ours = issued.get(app.applicationId)?.expiresMs === activeMs;
-        if (sim.manualCodes.has(app.applicationId) || !ours) continue;
-      }
+      budget.approvals -= 1;
       try {
-        const answer = await registrar(county.id).call(
-          {
-            method: 'POST',
-            path: `/registrar/applications/${app.applicationId}/enrollment-code`,
-            body: {},
-            schema: RegistrarActionResponseSchema,
-          },
-          signal,
-        );
-        if (answer.enrollmentCode !== null) {
-          await keepCode(county.id, app.applicationId, answer.enrollmentCode);
-        }
+        const answer = await call({
+          method: 'POST',
+          path: `/registrar/applications/${id}/approve`,
+          body: {},
+          schema: RegistrarActionResponseSchema,
+          once: true,
+        });
+        approved += 1;
+        memory.appBackoff.delete(id);
+        // Registered at once: the code comes with the approval; hold it for the applicant.
+        if (answer.enrollmentCode !== null) hold(countyId, id, answer.enrollmentCode);
       } catch (error) {
-        if (!(error instanceof TierError) || error.code === 'tier_unreachable') throw error;
-        sim.log('warn', 'enrollment code refused', {
-          county: county.id,
+        budget.approvals += 1;
+        if (decidedElsewhere(error)) continue;
+        if (error instanceof TierError && error.errorCode === NO_ANSWER) {
+          remember(memory.unknownOurs, id); // a code may have been issued in the lost answer
+          throw error;
+        }
+        // No session left: the 4xx came from a refused re-login, so the county is at fault.
+        if (countyFailure(error) || !(error instanceof TierError) || !session.loggedIn) throw error;
+        backOffApplication(memory, id, sim.now().getTime());
+        sim.log('warn', 'approve refused', {
+          county: countyId,
           status: error.status,
           code: error.errorCode,
         });
       }
     }
-    done += 1;
-    control.progress({ done });
+
+    // ---- 3c. held codes the county no longer reports as the active one ----
+    const shown = new Map<string, RegistrarApplication>();
+    for (const app of [...queue.submitted, ...queue.recent]) shown.set(app.applicationId, app);
+    for (const app of shown.values()) {
+      const id = app.applicationId;
+      if (!own(app) || issuedThisPass.has(id)) continue;
+      const held = sim.manualCodes.get(id);
+      if (held === undefined) continue;
+      const active = app.enrollment.activeCodeExpiresAt;
+      if (
+        app.status !== 'registered' ||
+        app.enrollment.activePasskeys > 0 ||
+        active === null ||
+        Date.parse(active) !== Date.parse(held.expiresAt)
+      ) {
+        sim.manualCodes.delete(id); // used, superseded or expired: never released again
+      }
+    }
+
+    // ---- 3d. code requests of this county (oldest first) ----
+    for (const [id, request] of [...sim.codeRequests]) {
+      if (request.countyId !== countyId) continue;
+      if (issuedThisPass.has(id) || sim.manualCodes.has(id)) {
+        sim.codeRequests.delete(id);
+        continue;
+      }
+      if (simulatedIds.has(id)) {
+        sim.codeRequests.delete(id);
+        continue;
+      }
+      const app = shown.get(id);
+      if (app !== undefined) {
+        if (!own(app) || app.status !== 'registered' || app.enrollment.activePasskeys > 0) {
+          sim.codeRequests.delete(id);
+          continue;
+        }
+        const active = app.enrollment.activeCodeExpiresAt;
+        if (active !== null && Date.parse(active) > sim.now().getTime()) {
+          // An unexpired code is active: replace it only if it is ours (lost on a restart or in a
+          // lost answer). A human registrar's code is never replaced.
+          const ours =
+            issued.get(id)?.expiresMs === Date.parse(active) || memory.unknownOurs.has(id);
+          if (!ours) {
+            sim.codeRequests.delete(id);
+            continue;
+          }
+        }
+      }
+      // Not in the snapshot (pushed out of the 50 recent): the request came from the holder of its
+      // status token; the county refuses (409) if it is not registered or already has a passkey.
+      if (budget.codes <= 0) {
+        capHit = true;
+        break;
+      }
+      budget.codes -= 1;
+      try {
+        const answer = await call({
+          method: 'POST',
+          path: `/registrar/applications/${id}/enrollment-code`,
+          body: {},
+          schema: RegistrarActionResponseSchema,
+          once: true,
+        });
+        if (answer.enrollmentCode !== null) {
+          hold(countyId, id, answer.enrollmentCode);
+          memory.unknownOurs.delete(id);
+        } else {
+          budget.codes += 1;
+        }
+        sim.codeRequests.delete(id);
+      } catch (error) {
+        budget.codes += 1;
+        if (decidedElsewhere(error)) {
+          sim.codeRequests.delete(id);
+          continue;
+        }
+        if (error instanceof TierError && error.errorCode === NO_ANSWER) {
+          remember(memory.unknownOurs, id);
+          throw error; // the request is kept
+        }
+        if (countyFailure(error) || !(error instanceof TierError) || !session.loggedIn) throw error;
+        sim.codeRequests.delete(id);
+        sim.log('warn', 'enrollment code refused', {
+          county: countyId,
+          status: error.status,
+          code: error.errorCode,
+        });
+      }
+    }
+    countiesChecked += 1;
+  };
+
+  try {
+    await forEachLimited(eligible, A.countyConcurrency, async (county) => {
+      const session = sim.registrars.get(county.id);
+      if (session === undefined || signal.aborted) {
+        countiesSkipped += 1;
+        return;
+      }
+      try {
+        await runCounty(county.id, session);
+        const back = memory.countyBackoff.get(county.id);
+        if (back !== undefined) {
+          memory.countyBackoff.delete(county.id);
+          sim.log('info', 'auto-approve county available again', { county: county.id });
+        }
+      } catch (error) {
+        // Whatever a tier answered (any status, e.g. a 403 on the queue or a refused re-login) or a
+        // job error ends only this county's work for the pass (review F2): it is skipped and backs
+        // off, and the other counties go on. Only an unexpected (non-tier) error fails the pass.
+        if (
+          !countyFailure(error) &&
+          !(error instanceof TierError) &&
+          !(error instanceof SimJobError)
+        ) {
+          throw error;
+        }
+        countiesSkipped += 1;
+        if (signal.aborted) return; // closing: no backoff, no warning
+        const nowMs = sim.now().getTime();
+        const failures = (memory.countyBackoff.get(county.id)?.failures ?? 0) + 1;
+        const retryAfter = error instanceof TierError ? (error.retryAfterMs ?? 0) : 0;
+        const wait = Math.max(
+          Math.min(A.countyBackoffMaxMs, A.countyBackoffBaseMs * 2 ** (failures - 1)),
+          retryAfter,
+        );
+        memory.countyBackoff.set(county.id, { failures, untilMs: nowMs + wait });
+        problem ??= problemOf(county.id, error);
+        if (failures === 1) {
+          sim.log('warn', 'auto-approve county unavailable', {
+            county: county.id,
+            status: error instanceof TierError ? error.status : null,
+            code: logCode(error),
+          });
+        }
+      }
+    });
+  } finally {
+    // ---- 4. the issued-codes record, written once (even when the pass fails: the codes were
+    // issued either way, so a restart must still be able to replace them) ----
+    if (heldAny) await saveIssued(sim, issued);
   }
 
-  pruneManualCodes(sim);
-  sim.log('info', 'approve pending finished', { approved: approved.size, codesIssued });
-  return { kind: 'approve_pending', approved: [...approved.values()], codesIssued };
+  // ---- 5. the summary ----
+  const pass: SimAutoApprovePass = {
+    finishedAt: sim.now().toISOString(),
+    countiesChecked,
+    countiesSkipped,
+    approved,
+    codesIssued,
+    problem,
+  };
+  if (approved + codesIssued > 0) {
+    sim.log('info', 'auto-approve pass', {
+      approved,
+      codesIssued,
+      countiesChecked,
+      countiesSkipped,
+    });
+  }
+  return { pass, capHit };
+}
+
+/** Whether a code request is still open for a county the next pass will check. */
+export function openCodeRequests(sim: SimContext, memory: ApprovalMemory): boolean {
+  const nowMs = sim.now().getTime();
+  for (const request of sim.codeRequests.values()) {
+    if (!sim.registrars.has(request.countyId)) continue;
+    const back = memory.countyBackoff.get(request.countyId);
+    if (back === undefined || back.untilMs <= nowMs) return true;
+  }
+  return false;
 }

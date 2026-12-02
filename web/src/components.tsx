@@ -65,6 +65,24 @@ export function PageTitle({ children }: { children: string }) {
   );
 }
 
+/**
+ * A ref for a step's `<h2 tabIndex={-1}>` that receives focus whenever `key` changes after the
+ * first render (on the first render PageTitle already focuses the h1), so screen readers announce
+ * each new step of a multi-step page.
+ */
+export function useFocusOnChange<T extends HTMLElement>(key: unknown) {
+  const ref = useRef<T>(null);
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) {
+      first.current = false;
+      return;
+    }
+    ref.current?.focus();
+  }, [key]);
+  return ref;
+}
+
 type Tone = 'info' | 'success' | 'warning' | 'error';
 
 export function Alert({

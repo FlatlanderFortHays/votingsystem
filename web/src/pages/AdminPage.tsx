@@ -40,6 +40,7 @@ import {
   verifyFederalDetail,
 } from '../lib/election.js';
 import { describeError, isSessionEnded } from '../lib/messages.js';
+import { electionStatusPath, federalEnrollPath, PAGE_PATHS } from '../lib/routes.js';
 import { passkeysSupported } from '../lib/webauthn.js';
 import { useSession, type ActiveSession } from '../use-session.js';
 import { RecordTable } from './ElectionPage.js';
@@ -85,8 +86,10 @@ export function AdminPage() {
           <p>
             Sign in with your election admin passkey for the federal election office. The first
             admin gets a one-time code from <code>npm run admin:bootstrap -- --tier federal</code>{' '}
-            and creates a passkey on the <Link to="/enroll?tier=federal">enroll page</Link> (choose
-            “Federal election office”).
+            or from Become election admin under{' '}
+            <Link to={PAGE_PATHS['manage-dev']}>Dev options</Link>, and creates a passkey on the{' '}
+            <Link to={federalEnrollPath(federalId)}>staff enroll page</Link> (choose “Federal
+            election office”).
           </p>
           {ended && (
             <Alert tone="info">
@@ -391,9 +394,7 @@ function ElectionConsole({
         <dd>{includedOptionsText(cfg.ballotTemplate.contests, detail.includeOptional)}</dd>
         <dt>Public status</dt>
         <dd>
-          <Link to={`/election?election=${encodeURIComponent(detail.electionId)}`}>
-            See every tier for this election
-          </Link>
+          <Link to={electionStatusPath(detail.electionId)}>See every tier for this election</Link>
         </dd>
       </dl>
 
@@ -432,10 +433,8 @@ function ElectionConsole({
               <h3>Open the election</h3>
               <p>
                 The manifest is published. Check on the{' '}
-                <Link to={`/election?election=${encodeURIComponent(detail.electionId)}`}>
-                  election status page
-                </Link>{' '}
-                that every tier holds the same manifest hash, then open the election.
+                <Link to={electionStatusPath(detail.electionId)}>election status page</Link> that
+                every tier holds the same manifest hash, then open the election.
               </p>
               <div className="actions">
                 <AsyncButton onClick={onOpen} busyLabel="Opening…">

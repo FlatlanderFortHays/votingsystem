@@ -1,5 +1,5 @@
 // Client for the simulator's /sim routes (DESIGN 20; hosting spec 4, 5.2), used by the
-// test-controls panel and the Register page. Dev: same-origin /sim through the Vite proxy to the
+// test-controls panel (Manage Election, Dev options) and the Register to vote flow. Dev: same-origin /sim through the Vite proxy to the
 // simulator `npm run demo` starts. Production with an API origin (VITE_VS_API_ORIGIN): the hosted
 // demo's public simulator at <apiOrigin>/sim, cross-origin. Production without one: this client
 // never calls fetch and the panel stays hidden. Pure: no DOM, no Vite, so web/test covers it.
@@ -11,6 +11,7 @@ import {
   SimMyCodeResponseSchema,
   SimStatusSchema,
   type SimAccessGrant,
+  type SimAutoApprove,
   type SimJobKind,
   type SimJobView,
   type SimLimits,
@@ -21,6 +22,7 @@ import {
   type SimStatus,
 } from '@vs/shared';
 import { ApiError, sendJson, type CallOptions, type FetchLike, type Schema } from './api.js';
+import { federalEnrollPath, PAGE_PATHS, registrarPath, staffEnrollPath } from './routes.js';
 import { simBaseUrl, simOrigin, type ApiTarget } from './tiers.js';
 
 /** Polling (DESIGN 15): fast while a job runs, slow when idle, and slower after a failure. */
@@ -42,7 +44,7 @@ export interface SimClientOptions {
 }
 
 /** The job-starting actions; the panel's buttons are this list (4b/5 append vote, close, ...). */
-export type SimAction = 'randomize' | 'register' | 'approve_pending';
+export type SimAction = 'randomize' | 'register';
 
 export interface SimActionInfo {
   action: SimAction;
@@ -72,23 +74,12 @@ export const SIM_ACTIONS: readonly SimActionInfo[] = [
       'Simulated voters apply at their county, the registrar approves them, the state and ' +
       'federal checks run, and each voter creates a passkey. Pressing again tops up and resumes.',
   },
-  {
-    action: 'approve_pending',
-    kind: 'approve_pending',
-    path: SIM_PATHS.approvePending,
-    label: 'Approve pending registrations',
-    description:
-      "Approves the applications people submitted on the Register page (anyone's, in every " +
-      'county) and issues their enrollment codes. Each applicant sees their own code on the ' +
-      'Register page of the browser tab that applied.',
-  },
 ];
 
 export const SIM_JOB_LABELS: Record<SimJobKind, string> = {
   setup: 'Setup',
   randomize: 'Randomize election',
   register: 'Simulate registration',
-  approve_pending: 'Approve pending registrations',
 };
 
 /** The simulator client. Every answer is parsed with the shared schemas. */
@@ -164,6 +155,32 @@ export function afterStatusFailure(
   return { status: null, pausedSeconds: null };
 }
 
+/**
+ * What the panel says while it has no status to show. A 2xx answer that fails the shared schema
+ * means the simulator runs, but as another version than this website (review F1: the website and
+ * the demo server deploy separately; the server must be updated first). Anything else: it is not
+ * answering.
+ */
+export function statusFailureNotice(err: unknown): { title: string; text: string } {
+  if (
+    err instanceof ApiError &&
+    err.code === 'bad_response' &&
+    err.status >= 200 &&
+    err.status < 300
+  ) {
+    return {
+      title: 'The simulator answered in a format this site does not understand',
+      text:
+        'This website and the demo server are different versions: the demo server needs ' +
+        'updating to match. Retrying every 10 seconds.',
+    };
+  }
+  return {
+    title: 'The simulator is not answering',
+    text: 'It runs inside npm run demo and the hosted demo. Retrying every 10 seconds.',
+  };
+}
+
 /** Delay before the next status poll. */
 export function simPollDelay(last: { ok: boolean; running: boolean }): number {
   if (!last.ok) return SIM_POLL_RETRY_MS;
@@ -222,7 +239,7 @@ export function limitsDescription(limits: SimLimits): string[] {
   return [
     `Randomize election: at most ${rateText(limits.randomizePerClient)} from you, ` +
       `${rateText(limits.randomizeGlobal)} in total.`,
-    `Starting any job (randomize, registration, approving): at most ` +
+    `Starting any job (randomize, registration): at most ` +
       `${rateText(limits.jobsPerClient)} from you. One job runs at a time for everyone.`,
     `Become a registrar or election admin: at most ${rateText(limits.grantsPerClient)} from ` +
       `you, ${rateText(limits.grantsGlobal)} in total, and ${limits.grantsTotal} ever until the ` +
@@ -242,13 +259,63 @@ export function grantNextSteps(grant: Pick<SimAccessGrant, 'role' | 'tierId'>): 
    *  lose the code, which is shown only once and can never be fetched again. */
   enrollLink: { href: string; target: '_blank'; rel: 'noopener noreferrer' };
 } {
-  const tier = encodeURIComponent(grant.tierId);
   const paths =
     grant.role === 'registrar'
-      ? { enrollPath: `/enroll?county=${tier}`, consolePath: '/registrar' }
-      : { enrollPath: `/enroll?tier=${tier}`, consolePath: '/admin' };
+      ? { enrollPath: staffEnrollPath(grant.tierId), consolePath: registrarPath(grant.tierId) }
+      : { enrollPath: federalEnrollPath(grant.tierId), consolePath: PAGE_PATHS['manage-admin'] };
   return {
     ...paths,
     enrollLink: { href: paths.enrollPath, target: '_blank', rel: 'noopener noreferrer' },
   };
+}
+
+// ---- the automatic simulated registrar (site restructure A8) ----
+
+/** 'just now', '42 seconds ago', '3 minutes ago'. */
+export function agoText(ms: number): string {
+  if (ms < 2000) return 'just now';
+  if (ms < 120_000) return `${Math.round(ms / 1000)} seconds ago`;
+  return `${Math.round(ms / 60_000)} minutes ago`;
+}
+
+/** "1 approval", "0 approvals", "2 codes issued". */
+function count(n: number, singular: string, plural = `${singular}s`): string {
+  return `${n} ${n === 1 ? singular : plural}`;
+}
+
+/** The Simulated registrar block of the test controls, in words (counts only, never ids). */
+export function autoApproveText(
+  a: SimAutoApprove,
+  nowMs: number,
+): { summary: string; detail: string | null; problem: string | null } {
+  const summary =
+    a.state === 'off'
+      ? 'Automatic approval is off in this simulator: approve applications yourself as a county ' +
+        'registrar (Become a registrar below).'
+      : a.state === 'waiting_for_setup'
+        ? 'The simulated registrar starts approving applications once the simulator has signed in ' +
+          'its county registrars. Press any button above to retry the setup.'
+        : 'A simulated registrar approves applications from the website automatically, in every ' +
+          "county, within a few seconds. It never touches the simulated voters' applications, " +
+          'and it leaves applications held for review to a human registrar.';
+  const pass = a.lastPass;
+  let detail: string | null;
+  if (pass === null) {
+    detail = a.state === 'off' ? null : 'No check has finished yet.';
+  } else {
+    const skipped = pass.countiesSkipped;
+    const skippedText =
+      skipped > 0 ? `, ${skipped} ${skipped === 1 ? 'county' : 'counties'} skipped` : '';
+    detail =
+      `Last check ${agoText(nowMs - Date.parse(pass.finishedAt))}: ` +
+      `${count(pass.approved, 'approval')}, ` +
+      `${count(pass.codesIssued, 'code issued', 'codes issued')}${skippedText}. ` +
+      `Since the simulator started: ${count(a.totals.approved, 'approval')}, ` +
+      `${count(a.totals.codesIssued, 'code issued', 'codes issued')}.`;
+  }
+  const problem =
+    pass !== null && pass.problem !== null
+      ? `Last problem: ${pass.problem.message} (${pass.problem.code})`
+      : null;
+  return { summary, detail, problem };
 }

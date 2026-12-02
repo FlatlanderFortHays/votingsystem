@@ -1,5 +1,10 @@
+// Creating a passkey with a one-time code (site restructure A6). Two audiences:
+// - voter (/vote/enroll): an enrollment or recovery code from the voter's county registrar;
+// - staff (/manage/enroll): a code from Become a registrar / Become election admin (Dev options) or
+//   from `npm run admin:bootstrap`, for a county (any role) or the federal election office.
+// The code is never stored: it goes once to the tier, and the input is cleared on success.
 import { useId, useState, type FormEvent } from 'react';
-import { findTier, parseEnrollmentCode, type PasskeyRegisterVerifyResponse } from '@vs/shared';
+import { findTier, type PasskeyRegisterVerifyResponse } from '@vs/shared';
 import { useApp } from '../app-context.js';
 import {
   Alert,
@@ -12,16 +17,37 @@ import {
 } from '../components.js';
 import { Link, useQueryParam } from '../router.js';
 import { formatEnrollmentCodeInput } from '../lib/codes.js';
+import { enrollWithCode } from '../lib/enroll.js';
 import { describeError } from '../lib/messages.js';
+import { PAGE_PATHS, registrarPath, signInPath } from '../lib/routes.js';
 import { createPasskey, passkeysSupported } from '../lib/webauthn.js';
 
-export function EnrollPage() {
+export type EnrollAudience = 'voter' | 'staff';
+
+const TITLES: Record<EnrollAudience, string> = {
+  voter: 'Create your passkey with a code',
+  staff: 'Create a staff passkey',
+};
+
+const LEADS: Record<EnrollAudience, string> = {
+  voter:
+    'Enter the one-time code a county registrar gave you: an enrollment code, or a recovery code ' +
+    'after a lost passkey. Your device then creates a passkey for this site, protected by your ' +
+    'PIN, fingerprint or face. Codes work once and expire 15 minutes after they are issued.',
+  staff:
+    'Enter the one-time code from Become a registrar or Become election admin (Manage Election, ' +
+    'Dev options), or from npm run admin:bootstrap. Your device then creates a passkey for this ' +
+    'site, protected by your PIN, fingerprint or face. Codes work once and expire 15 minutes ' +
+    'after they are issued.',
+};
+
+export function EnrollPage({ audience }: { audience: EnrollAudience }) {
   const { cfg, api } = useApp();
   const id = useId();
   const [countyId, setCountyId] = useCounty();
-  // Where the code came from: a county registrar (default) or the federal election office.
+  // Staff only: where the code came from, a county (default) or the federal election office.
   const [tierParam, setTierParam] = useQueryParam('tier');
-  const federal = tierParam === cfg.federal.id;
+  const federal = audience === 'staff' && tierParam === cfg.federal.id;
   const tierId = federal ? cfg.federal.id : countyId;
   const deployed = useTierDeployed(tierId);
   const [code, setCode] = useState('');
@@ -34,17 +60,8 @@ export function EnrollPage() {
 
   const enroll = async () => {
     setError(null);
-    const canonical = parseEnrollmentCode(code);
-    if (canonical === null) {
-      setError('Enter the 12-character code exactly as the registrar gave it (XXXX-XXXX-XXXX).');
-      return;
-    }
     try {
-      const { challengeId, options } = await api.passkeyRegisterOptions(tierId, {
-        enrollmentCode: formatEnrollmentCodeInput(canonical),
-      });
-      const response = await createPasskey(options);
-      const result = await api.passkeyRegisterVerify(tierId, challengeId, response);
+      const result = await enrollWithCode(api, tierId, code, createPasskey);
       setCode(''); // single use: never kept
       setDone({ tierId, result });
     } catch (err) {
@@ -62,16 +79,12 @@ export function EnrollPage() {
   if (done !== null) {
     const { result } = done;
     const tierName = findTier(cfg, done.tierId)?.name ?? done.tierId;
-    const next =
+    const [next, nextLabel] =
       result.role === 'admin'
-        ? '/admin'
-        : `${result.role === 'registrar' ? '/registrar' : '/login'}?county=${done.tierId}`;
-    const nextLabel =
-      result.role === 'admin'
-        ? 'Go to the election admin page'
+        ? [PAGE_PATHS['manage-admin'], 'Go to the Election admin page']
         : result.role === 'registrar'
-          ? 'Go to the registrar page'
-          : 'Sign in with your passkey';
+          ? [registrarPath(done.tierId), 'Go to the County registrar page']
+          : [signInPath(done.tierId), 'Sign in to vote'];
     return (
       <>
         <PageTitle>Passkey created</PageTitle>
@@ -96,37 +109,40 @@ export function EnrollPage() {
 
   return (
     <>
-      <PageTitle>Create your passkey</PageTitle>
-      <p className="lead">
-        Enter the one-time enrollment code your county registrar (or, for election admins, the
-        federal election office) gave you. Your device will then create a passkey for this site,
-        protected by your PIN, fingerprint or face. Codes work once and expire 15 minutes after they
-        are issued.
-      </p>
-      <fieldset className="choice">
-        <legend>Where did you get the code?</legend>
-        <div className="radio">
-          <input
-            id={`${id}-county`}
-            type="radio"
-            name={`${id}-where`}
-            checked={!federal}
-            onChange={() => setTierParam('county')}
-          />
-          <label htmlFor={`${id}-county`}>My county registrar</label>
-        </div>
-        <div className="radio">
-          <input
-            id={`${id}-federal`}
-            type="radio"
-            name={`${id}-where`}
-            checked={federal}
-            onChange={() => setTierParam(cfg.federal.id)}
-          />
-          <label htmlFor={`${id}-federal`}>Federal election office</label>
-        </div>
-      </fieldset>
-      {!federal && <CountySelect value={countyId} onChange={setCountyId} />}
+      <PageTitle>{TITLES[audience]}</PageTitle>
+      <p className="lead">{LEADS[audience]}</p>
+      {audience === 'staff' && (
+        <fieldset className="choice">
+          <legend>Which office is the account at?</legend>
+          <div className="radio">
+            <input
+              id={`${id}-county`}
+              type="radio"
+              name={`${id}-where`}
+              checked={!federal}
+              onChange={() => setTierParam('county')}
+            />
+            <label htmlFor={`${id}-county`}>A county</label>
+          </div>
+          <div className="radio">
+            <input
+              id={`${id}-federal`}
+              type="radio"
+              name={`${id}-where`}
+              checked={federal}
+              onChange={() => setTierParam(cfg.federal.id)}
+            />
+            <label htmlFor={`${id}-federal`}>Federal election office</label>
+          </div>
+        </fieldset>
+      )}
+      {!federal && (
+        <CountySelect
+          value={countyId}
+          onChange={setCountyId}
+          label={audience === 'voter' ? 'Your county' : 'County'}
+        />
+      )}
       {!deployed ? (
         <NotDeployedNotice />
       ) : !passkeysSupported() ? (

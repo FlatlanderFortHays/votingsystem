@@ -54,8 +54,8 @@ const API_MESSAGES: Record<string, string> = {
   // hosted demo bounds (hosting spec 3.5, 3.6)
   election_limit:
     'This demo already holds the most elections it allows (elections made on the website have a ' +
-    'smaller share; Randomize election in the test controls keeps its own). The operator can ' +
-    'reset the demo.',
+    'smaller share; Randomize election under Manage Election, Dev options keeps its own). The ' +
+    'operator can reset the demo.',
   reserved_election_id:
     'Election ids starting with "sim-" belong to the simulator on this demo. Choose another id.',
   application_limit:
@@ -88,7 +88,9 @@ const API_MESSAGES: Record<string, string> = {
   expectation_failed: 'The server refused the request.',
   upstream_unavailable: 'The demo server behind the website is not answering. Try again soon.',
   upstream_timeout: 'The demo server took too long to answer. Try again in a moment.',
-  sim_unavailable: 'The demo runs without its simulator right now, so the test controls are off.',
+  sim_unavailable:
+    'The demo runs without its simulator right now, so the Dev options under Manage Election are ' +
+    'off.',
   busy: 'The demo server is busy. Try again in a moment.',
   request_timeout: 'The request took too long to arrive. Check your connection and try again.',
   storage_full:

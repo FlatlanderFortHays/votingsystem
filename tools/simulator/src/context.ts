@@ -1,6 +1,7 @@
 // What every job shares: the config, the HTTP client, sim-data, the actors' in-memory sessions and
 // the voter cache the status view reads. Voter flows run through forEachLimited with
-// MAX_VOTER_FLOWS, and only one job runs at a time, so at most 8 are in flight overall.
+// MAX_VOTER_FLOWS, and only one job runs at a time, so at most 8 are in flight overall. The
+// automatic simulated registrar (auto-approve.ts) shares the registrar sessions and the held codes.
 import type { JurisdictionsConfig, SimManualCode, SimMode, SimStatus } from '@vs/shared';
 import type { ActorSession, WebIdentity } from './actors.js';
 import type { SimLog } from './log.js';
@@ -65,8 +66,38 @@ export interface SimContext {
   /** Codes for applicants the simulator did not create, by application id (memory only; released
    *  only through POST /sim/my-code to the holder of the application's status token). */
   readonly manualCodes: Map<string, SimManualCode>;
+  /**
+   * Code requests (site restructure B5): applications whose own browser asked POST /sim/my-code
+   * while the county said `registered` and no code was held, by application id, oldest first
+   * (memory only; at most SIM_AUTO_APPROVE.maxWantedCodes, dropped after wantedCodeTtlMs). The
+   * automatic simulated registrar issues them a code on its next pass.
+   */
+  readonly codeRequests: Map<string, CodeRequest>;
+  /** Starts the automatic simulated registrar's next pass early; a no-op without one. */
+  nudgeApprover: () => void;
   /** The newest election the simulator randomized. */
   election: SimStatus['election'];
+}
+
+export interface CodeRequest {
+  countyId: string;
+  atMs: number; // sim.now() when the applicant last asked
+}
+
+/** Records a code request (newest last; the oldest dropped beyond `max`). */
+export function recordCodeRequest(
+  requests: Map<string, CodeRequest>,
+  applicationId: string,
+  request: CodeRequest,
+  max: number,
+): void {
+  requests.delete(applicationId);
+  requests.set(applicationId, request);
+  while (requests.size > max) {
+    const oldest = requests.keys().next();
+    if (oldest.done === true) break;
+    requests.delete(oldest.value);
+  }
 }
 
 /** Runs `fn` over `items` with at most `size` in flight; rejects with the first error. */

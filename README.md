@@ -16,19 +16,27 @@ The goal is to show, with a threat scorecard and a simulator of real attacks, wh
 
 ## Try it online
 
-**https://votingsystem-61a.pages.dev** runs the full demo: the county map, registration, passkey
-sign-in, the registrar and admin pages, and the test controls on the home page.
+**https://votingsystem-61a.pages.dev** runs the full demo. The home page shows the county map and
+two choices:
+- **Vote.** Register to vote with a sample identity. A simulated registrar approves it within
+  seconds, and the page shows each check (county, state DMV and registry, federal duplicate check)
+  as it happens. Your enrollment code then appears in your own tab (in a real election it would
+  arrive by mail), and you create a passkey right there. Then sign in to see the open elections.
+  Casting a ballot comes in Phase 4b. Registering details that are already registered says "It
+  looks like you are already registered" and takes you to sign-in.
+- **Manage Election.** It has four sections:
+  - Dev options: Randomize election, Simulate registration, Become a registrar, Become election
+    admin, and the limits;
+  - the election admin console;
+  - the county registrar console;
+  - the status of every tier.
 
-It is a **simulation, not a real election**. The test controls are open to everyone and shared
-by everyone: what you start, every other visitor sees. Anyone can press Randomize election,
-Simulate registration or Approve pending registrations, and anyone can become a county registrar
-or the election admin, so anyone can read the applications. **Never enter real personal data.**
-Use the generated sample identities on the Register page. Rate limits and caps, not a password,
-keep it usable; the panel lists them under "Limits on this shared demo".
-
-To register yourself: apply on `/register`, press Approve pending registrations, and your
-enrollment code appears on your own Register page (in a real election it would arrive by mail).
-Enroll a passkey with it on `/enroll`, then sign in on `/login`.
+It is a **simulation, not a real election**. The Dev options are open to everyone and shared by
+everyone: what you start, every other visitor sees. Anyone can press Randomize election or
+Simulate registration, and anyone can become a county registrar or the election admin, so anyone
+can read the applications. **Never enter real personal data.** Use the generated sample identities
+on the register form. Rate limits and caps, not a password, keep it usable; Dev options lists them
+under "Limits on this shared demo".
 
 Use this address only: other copies of the site (such as Pages per-deployment links) make no API
 calls and show a link back here.
@@ -66,7 +74,8 @@ Phase 4a is built (the 2026-12-01 redesign):
   Team A observer, a Team B observer and an independent auditor;
 - `npm run demo`: everything on a local PostgreSQL, with no setup;
 - a local simulator behind the website's test controls: **Randomize election**, **Simulate
-  registration** and **Approve pending registrations**. It uses only the public APIs;
+  registration** and **Approve pending registrations** (later replaced by the automatic simulated
+  registrar). It uses only the public APIs;
 - a county map on the home page and the `/election` page, and a "SIMULATION – not a real election"
   banner on every page.
 
@@ -76,6 +85,14 @@ The hosting phase is built (2026-12-02):
 - the test controls are open to every visitor, bounded by rate limits and caps, with **Become a
   registrar** and **Become election admin**;
 - each applicant's enrollment code appears on their own Register page.
+
+The site restructure is built (2026-12-02):
+- two choices, **Vote** and **Manage Election**, with the map kept on the home page;
+- a guided Register to vote flow: live progress of the real checks, then the code and the passkey
+  in the same tab;
+- an automatic simulated registrar that approves website applications within seconds (held
+  registrations are left for a human registrar);
+- after sign-in, the voter's page lists the open elections, verified in the browser.
 
 Voting comes next (Phase 4b), then the count, the cheating flags and the scorecard (Phase 5).
 
@@ -88,7 +105,8 @@ npm install
 npm run demo           # local PostgreSQL + all 19 tiers + the simulator + the website
 ```
 
-Open http://localhost:5173. The home page shows the map and the test controls. The first run
+Open http://localhost:5173. The home page shows the map; the test controls are under Manage
+Election, Dev options. The first run
 takes about 20 seconds to set up its database, and later runs reuse it. Ctrl+C stops everything
 cleanly. `npm run demo -- --reset --yes` deletes the demo's local data (`demo-data/`, `sim-data/`,
 `trustees/sim-*`) for a fresh start. All of it is gitignored, and none of it should sit in a

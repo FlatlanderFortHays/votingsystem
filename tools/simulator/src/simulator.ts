@@ -5,7 +5,9 @@
 // demo hands over for first-run setup, which returns one-time enrollment codes in memory, and the
 // grant callback behind the become-registrar / become-admin test controls (hosting spec 4.4).
 // 'local' mode is `npm run demo`; 'public' mode is `npm run host`, the fully open panel of the
-// public site, bounded by per-client limits instead of a password (hosting spec 4).
+// public site, bounded by per-client limits instead of a password (hosting spec 4). With
+// `autoApprove` (both demo modes) it also runs the automatic simulated registrar (auto-approve.ts;
+// site restructure spec B), which replaced the Approve pending registrations job.
 import type { AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -15,6 +17,7 @@ import {
   SIM_STATUS_FORMAT,
   simVoterTarget,
   type JurisdictionsConfig,
+  type SimAutoApprovePass,
   type SimJobKind,
   type SimJobView,
   type SimLimits as SimLimitsView,
@@ -22,7 +25,8 @@ import {
   type SimStatus,
 } from '@vs/shared';
 import { AccessGranter } from './access.js';
-import { pruneManualCodes, runApprovePending } from './approve.js';
+import { pruneManualCodes } from './approve.js';
+import { AutoApprover } from './auto-approve.js';
 import type { AccessGrants, BootstrapCodes, SimContext } from './context.js';
 import { JobRunner, type JobFn } from './jobs.js';
 import { SimLimits, type SimLimitName } from './limits.js';
@@ -66,6 +70,10 @@ export interface SimulatorOptions {
   retryBackoffMs?: number; // the tier client's backoff base (500 ms * 2^n); tests shorten it
   /** fetch for the tier calls (tests). */
   fetch?: typeof fetch;
+  /** The automatic simulated registrar (default off). true: SIM_AUTO_APPROVE timings. An object:
+   *  those timings with these overrides (tests). The demo passes true in both modes. */
+  autoApprove?:
+    boolean | { activeIntervalMs?: number; idleIntervalMs?: number; nudgeMinGapMs?: number };
 }
 
 export interface Simulator {
@@ -75,10 +83,15 @@ export interface Simulator {
   setup(): Promise<SimJobView>;
   /** Resolves once no job is running. */
   idle(): Promise<void>;
+  /** One approval pass now, after any pass in flight, whether or not the loop is enabled. Resolves
+   *  to that pass's summary (also recorded as status.autoApprove.lastPass and in totals). Rejects
+   *  with an Error once close() has started. */
+  runApprovalPass(): Promise<SimAutoApprovePass>;
   /** Binds 127.0.0.1 only. port 0 = ephemeral. Resolves to 'http://127.0.0.1:<port>'. */
   listen(port: number): Promise<string>;
-  /** Stops accepting requests, aborts the running job at its next step (it ends failed with
-   *  'interrupted'), waits for it, closes the server. */
+  /** Stops the automatic simulated registrar (aborting and awaiting its pass in flight), then
+   *  aborts the running job at its next step (it ends failed with 'interrupted'), waits for it,
+   *  closes the server. */
   close(): Promise<void>;
 }
 
@@ -162,9 +175,18 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
     registrars: new Map(),
     voters: new Map(),
     manualCodes: new Map(),
+    codeRequests: new Map(),
+    nudgeApprover: () => undefined,
     election: null,
   };
   await loadCaches(sim);
+
+  const autoApprove = options.autoApprove ?? false;
+  const approver = new AutoApprover(sim, {
+    enabled: autoApprove !== false,
+    ...(typeof autoApprove === 'object' ? { timings: autoApprove } : {}),
+  });
+  sim.nudgeApprover = () => approver.nudge();
 
   // Public mode: per-client limits on the simulator's own clock (tests move it).
   const limits =
@@ -231,6 +253,7 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
       mode,
       // Only the count: each code goes to its applicant's own browser (POST /sim/my-code).
       codesWaiting: sim.manualCodes.size,
+      autoApprove: approver.view(),
       access: granter.summary(),
       limits: limitsView === null ? null : structuredClone(limitsView),
     };
@@ -253,8 +276,6 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
         ),
       register: (body, req) =>
         startJob(req, 'register', [], (control) => runRegister(sim, control, body)),
-      approvePending: (req) =>
-        startJob(req, 'approve_pending', [], (control) => runApprovePending(sim, control)),
       myCode: (body, req) => {
         // Counted on every attempt, a wrong token or a bad body included.
         if (limits !== null && req.client !== null) {
@@ -267,6 +288,9 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
     },
   });
 
+  // Its first pass is due at once; it does nothing until setup signed in a county registrar.
+  approver.start();
+
   return {
     app,
     status,
@@ -275,6 +299,12 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
       return jobs.start('setup', (control) => runSetup(sim, control)).finished;
     },
     idle: () => jobs.idle(),
+    runApprovalPass() {
+      if (closing !== null) {
+        return Promise.reject(new Error('the simulator is closing: no more approval passes'));
+      }
+      return approver.runApprovalPass();
+    },
     async listen(port: number) {
       await app.listen({ host: '127.0.0.1', port });
       boundPort = (app.server.address() as AddressInfo).port;
@@ -282,6 +312,7 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
     },
     close() {
       closing ??= (async () => {
+        await approver.close();
         lifetime.abort();
         await jobs.close();
         await store.flush();

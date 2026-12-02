@@ -289,6 +289,9 @@ async function main(): Promise<number> {
         mode: args.hosted ? 'public' : 'local',
         // A class behind one NAT address (runbook): the same factor as the tiers and the proxy.
         ...(args.hosted ? { visitorRateMultiplier: args.visitorRateMultiplier } : {}),
+        // The automatic simulated registrar (site restructure B): applications from the website
+        // are approved within seconds, in both modes.
+        autoApprove: true,
         // The default sink's format, through the redactor.
         log: (level, message, data) => {
           const line = redact(formatLogLine(message, data));

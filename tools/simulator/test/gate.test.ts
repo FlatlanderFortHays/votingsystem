@@ -104,7 +104,7 @@ describe('simulator request gate', () => {
   });
 
   it('refuses a POST without Origin', async () => {
-    for (const path of ['/sim/randomize', '/sim/register', '/sim/approve-pending']) {
+    for (const path of ['/sim/randomize', '/sim/register', '/sim/my-code']) {
       expectError(
         await simRequest(t, { method: 'POST', path, origin: null }),
         403,
@@ -191,7 +191,7 @@ describe('simulator request gate', () => {
   it('validates every request body with its schema', async () => {
     for (const [path, body] of [
       ['/sim/randomize', { x: 1 }],
-      ['/sim/approve-pending', { all: true }],
+      ['/sim/register', { scale: 1, perCounty: 2 }],
       ['/sim/register', { scale: 0 }],
       ['/sim/register', { scale: 11 }],
       ['/sim/register', { perCounty: 0 }],
@@ -216,6 +216,14 @@ describe('simulator request gate', () => {
       404,
       'not_found',
       'POST',
+    );
+    // Approve pending registrations is gone (site restructure B8): the automatic simulated
+    // registrar replaced it.
+    expectError(
+      await simRequest(t, { method: 'POST', path: '/sim/approve-pending' }),
+      404,
+      'not_found',
+      'approve-pending',
     );
     expectError(
       await simRequest(t, { path: '/sim/nope', host: 'evil.example' }),

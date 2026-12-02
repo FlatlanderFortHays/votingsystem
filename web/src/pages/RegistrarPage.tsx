@@ -29,6 +29,7 @@ import {
   STATUS_EXPLANATIONS,
   STATUS_LABELS,
 } from '../lib/messages.js';
+import { PAGE_PATHS, signInPath, staffEnrollPath } from '../lib/routes.js';
 import { countyName } from '../lib/tiers.js';
 import { passkeysSupported } from '../lib/webauthn.js';
 import { useSession, type ActiveSession } from '../use-session.js';
@@ -66,17 +67,24 @@ export function RegistrarPage() {
 
   return (
     <>
-      <PageTitle>Registrar</PageTitle>
+      <PageTitle>County registrar</PageTitle>
       <CountySelect value={countyId} onChange={setCountyId} disabled={session !== null} />
       {!deployed ? (
         <NotDeployedNotice />
       ) : session !== null ? (
-        <RegistrarConsole
-          countyId={countyId}
-          session={session}
-          onSignOut={signOut}
-          onSessionEnded={expire}
-        />
+        <>
+          <p className="hint">
+            In this demo a simulated registrar approves applications from the website automatically
+            within seconds, so new applications rarely wait here; its decisions show among the
+            recent ones.
+          </p>
+          <RegistrarConsole
+            countyId={countyId}
+            session={session}
+            onSignOut={signOut}
+            onSessionEnded={expire}
+          />
+        </>
       ) : checking ? (
         <p role="status">Checking your session…</p>
       ) : !passkeysSupported() ? (
@@ -87,8 +95,9 @@ export function RegistrarPage() {
         <section className="panel">
           <p>
             Sign in with your registrar passkey for {countyName(cfg, countyId)}. The first registrar
-            of a county gets a one-time code from <code>npm run admin:bootstrap</code> and creates a
-            passkey on the <Link to={`/enroll?county=${countyId}`}>enroll page</Link>.
+            of a county gets a one-time code from <code>npm run admin:bootstrap</code>, or from
+            Become a registrar under <Link to={PAGE_PATHS['manage-dev']}>Dev options</Link>, and
+            creates a passkey on the <Link to={staffEnrollPath(countyId)}>staff enroll page</Link>.
           </p>
           {ended && (
             <Alert tone="info">
@@ -99,7 +108,7 @@ export function RegistrarPage() {
             <Alert tone="warning" title="Not a registrar passkey">
               <p>
                 That passkey belongs to a voter account, which cannot use the registrar tools.{' '}
-                <Link to={`/login?county=${countyId}`}>Go to voter sign-in</Link>.
+                <Link to={signInPath(countyId)}>Go to voter sign-in</Link>.
               </p>
             </Alert>
           )}

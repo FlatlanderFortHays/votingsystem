@@ -2,6 +2,8 @@
 // without an API origin never calls fetch; with one, every call goes to <origin>/sim/...; status
 // answers are parsed with SimStatusSchema; POSTs send JSON with the right body; my-code and the
 // become-* grants are parsed with their schemas; polling delays; the scale input; limit texts.
+// Site restructure (A8): no Approve pending action and no request to /sim/approve-pending; the v3
+// status's autoApprove in words; the staff enroll and console paths under /manage.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { describe, it } from 'node:test';
@@ -13,6 +15,7 @@ import {
   SIM_PUBLIC_LIMITS,
   SIM_STATUS_FORMAT,
   type SimAccessGrant,
+  type SimAutoApprove,
   type SimJobView,
   type SimMyCodeResponse,
   type SimStatus,
@@ -22,6 +25,8 @@ import { describeError } from '../src/lib/messages.js';
 import {
   actionsEnabled,
   afterStatusFailure,
+  agoText,
+  autoApproveText,
   createSimClient,
   grantNextSteps,
   jobProgressText,
@@ -35,6 +40,7 @@ import {
   SIM_POLL_RUNNING_MS,
   simPollDelay,
   SimUnavailableError,
+  statusFailureNotice,
 } from '../src/lib/sim.js';
 
 import type { ApiTarget } from '../src/lib/tiers.js';
@@ -91,10 +97,21 @@ const status = (over: Partial<SimStatus> = {}): SimStatus => ({
   job: null,
   mode: 'local',
   codesWaiting: 0,
+  autoApprove: autoApprove(),
   access: { available: true, registrarGrants: 0, adminGrants: 0, remaining: 500 },
   limits: null,
   ...over,
 });
+
+function autoApprove(over: Partial<SimAutoApprove> = {}): SimAutoApprove {
+  return {
+    enabled: true,
+    state: 'on',
+    lastPass: null,
+    totals: { passes: 0, approved: 0, codesIssued: 0 },
+    ...over,
+  };
+}
 
 describe('createSimClient', () => {
   it('in production without an API origin never calls fetch', async () => {
@@ -121,10 +138,10 @@ describe('createSimClient', () => {
     const sim = createSimClient({ target: HOSTED, fetch });
     assert.equal(sim.available, true);
     assert.deepEqual(await sim.status(), s);
-    await sim.start('approve_pending');
+    await sim.start('randomize');
     assert.deepEqual(
       calls.map((c) => c.url),
-      [`${ORIGIN}/sim/status`, `${ORIGIN}/sim/approve-pending`],
+      [`${ORIGIN}/sim/status`, `${ORIGIN}/sim/randomize`],
     );
     for (const c of calls) {
       const headers = c.init.headers as Record<string, string>;
@@ -170,13 +187,11 @@ describe('createSimClient', () => {
     await sim.start('register');
     await sim.start('register', { scale: 0.5 });
     await sim.start('register', { perCounty: 2 });
-    await sim.start('approve_pending');
     const expected: [string, unknown][] = [
       ['/sim/randomize', {}],
       ['/sim/register', {}],
       ['/sim/register', { scale: 0.5 }],
       ['/sim/register', { perCounty: 2 }],
-      ['/sim/approve-pending', {}],
     ];
     assert.equal(calls.length, expected.length);
     calls.forEach((c, i) => {
@@ -205,9 +220,56 @@ describe('createSimClient', () => {
   it('lists the actions once each, with distinct paths', () => {
     assert.deepEqual(
       SIM_ACTIONS.map((a) => a.action),
-      ['randomize', 'register', 'approve_pending'],
+      ['randomize', 'register'],
     );
-    assert.equal(new Set(SIM_ACTIONS.map((a) => a.path)).size, SIM_ACTIONS.length);
+    assert.deepEqual(
+      SIM_ACTIONS.map((a) => a.path),
+      ['/sim/randomize', '/sim/register'],
+    );
+  });
+
+  it('never sends a request to /sim/approve-pending (the job is gone)', async () => {
+    const { fetch, calls } = mockFetch((url) =>
+      url.endsWith('/status') ? json(200, status()) : json(202, job()),
+    );
+    const sim = createSimClient({ target: DEV, fetch });
+    await sim.status();
+    for (const a of SIM_ACTIONS) await sim.start(a.action);
+    // An unknown action (an old caller) is refused before any request.
+    await assert.rejects(sim.start('approve_pending' as never), /unknown action/);
+    assert.ok(calls.length > 0);
+    for (const c of calls) assert.ok(!c.url.includes('approve-pending'), c.url);
+  });
+
+  it('accepts the v3 status with its autoApprove view and refuses a v2 one', async () => {
+    const s = status({
+      autoApprove: autoApprove({
+        lastPass: {
+          finishedAt: AT,
+          countiesChecked: 3,
+          countiesSkipped: 0,
+          approved: 1,
+          codesIssued: 1,
+          problem: null,
+        },
+        totals: { passes: 4, approved: 2, codesIssued: 1 },
+      }),
+    });
+    const { fetch } = mockFetch(() => json(200, s));
+    assert.deepEqual(await createSimClient({ target: DEV, fetch }).status(), s);
+    const { autoApprove: _drop, ...v2 } = status();
+    for (const bad of [
+      { ...v2, format: 'vs-sim-status/v2' },
+      v2,
+      { ...status(), autoApprove: autoApprove({ enabled: false, state: 'on' }) },
+    ]) {
+      const { fetch: f } = mockFetch(() => json(200, bad));
+      await assert.rejects(createSimClient({ target: DEV, fetch: f }).status(), (e: unknown) => {
+        assert.ok(e instanceof ApiError);
+        assert.equal(e.code, 'bad_response');
+        return true;
+      });
+    }
   });
 });
 
@@ -329,18 +391,18 @@ describe('my-code and staff grants', () => {
     assert.match(describeError(new ApiError(429, 'rate_limited', 'x', 3600)), /about 60 minutes/);
   });
 
-  it('links a registrar to /enroll?county=<id> and an admin to /enroll?tier=<federal>', () => {
+  it('links a registrar to /manage/enroll?county=<id> and an admin to ?tier=<federal>', () => {
     const newTab = { target: '_blank', rel: 'noopener noreferrer' } as const;
-    assert.deepEqual(grantNextSteps({ role: 'registrar', tierId: 'pine' }), {
-      enrollPath: '/enroll?county=pine',
-      consolePath: '/registrar',
+    assert.deepEqual(grantNextSteps({ role: 'registrar', tierId: 'little-river' }), {
+      enrollPath: '/manage/enroll?county=little-river',
+      consolePath: '/manage/registrar?county=little-river',
       // A new tab, so the panel keeps the code shown once (review F5).
-      enrollLink: { href: '/enroll?county=pine', ...newTab },
+      enrollLink: { href: '/manage/enroll?county=little-river', ...newTab },
     });
     assert.deepEqual(grantNextSteps({ role: 'admin', tierId: 'federal' }), {
-      enrollPath: '/enroll?tier=federal',
-      consolePath: '/admin',
-      enrollLink: { href: '/enroll?tier=federal', ...newTab },
+      enrollPath: '/manage/enroll?tier=federal',
+      consolePath: '/manage/admin',
+      enrollLink: { href: '/manage/enroll?tier=federal', ...newTab },
     });
   });
 
@@ -361,6 +423,38 @@ describe('my-code and staff grants', () => {
       new Error('boom'),
     ]) {
       assert.deepEqual(afterStatusFailure(last, err), { status: null, pausedSeconds: null });
+    }
+  });
+});
+
+describe('statusFailureNotice (review F1)', () => {
+  it('tells an older or newer simulator apart from one that does not answer', async () => {
+    // An older demo server: its status has the v2 format, which this site refuses.
+    const { fetch } = mockFetch(() => json(200, { ...status(), format: 'vs-sim-status/v2' }));
+    const err = await createSimClient({ target: DEV, fetch })
+      .status()
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    assert.deepEqual(statusFailureNotice(err), {
+      title: 'The simulator answered in a format this site does not understand',
+      text:
+        'This website and the demo server are different versions: the demo server needs ' +
+        'updating to match. Retrying every 10 seconds.',
+    });
+    const notAnswering = {
+      title: 'The simulator is not answering',
+      text: 'It runs inside npm run demo and the hosted demo. Retrying every 10 seconds.',
+    };
+    for (const e of [
+      new ApiError(0, 'network_error', 'x'),
+      new ApiError(503, 'unavailable', 'x'),
+      new ApiError(502, 'bad_response', 'x'),
+      new Error('x'),
+      null,
+    ]) {
+      assert.deepEqual(statusFailureNotice(e), notAnswering);
     }
   });
 });
@@ -417,6 +511,12 @@ describe('panel helpers', () => {
       lines[0] ?? '',
       /^Randomize election: at most 4 per hour from you, 12 per hour in total\.$/,
     );
+    assert.equal(
+      lines[1],
+      `Starting any job (randomize, registration): at most ` +
+        `${rateText(publicLimits().jobsPerClient)} from you. One job runs at a time for everyone.`,
+    );
+    assert.ok(lines.every((l) => !/approv/i.test(l)));
     assert.ok(lines.some((l) => l.includes(`${SIM_GRANTS_TOTAL} ever`)));
     assert.ok(lines.some((l) => l.includes(`newest ${SIM_PUBLIC_KEPT_ELECTIONS}`)));
   });
@@ -429,3 +529,115 @@ function publicLimits() {
     keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
   };
 }
+
+describe('the automatic simulated registrar in words', () => {
+  const NOW = Date.parse(AT);
+  const pass = (over: Partial<NonNullable<SimAutoApprove['lastPass']>> = {}) => ({
+    finishedAt: new Date(NOW - 5000).toISOString(),
+    countiesChecked: 6,
+    countiesSkipped: 0,
+    approved: 0,
+    codesIssued: 0,
+    problem: null,
+    ...over,
+  });
+
+  it('says when it is off (no detail before any pass)', () => {
+    assert.deepEqual(autoApproveText(autoApprove({ enabled: false, state: 'off' }), NOW), {
+      summary:
+        'Automatic approval is off in this simulator: approve applications yourself as a county ' +
+        'registrar (Become a registrar below).',
+      detail: null,
+      problem: null,
+    });
+  });
+
+  it('says it waits for the setup', () => {
+    assert.deepEqual(autoApproveText(autoApprove({ state: 'waiting_for_setup' }), NOW), {
+      summary:
+        'The simulated registrar starts approving applications once the simulator has signed in ' +
+        'its county registrars. Press any button above to retry the setup.',
+      detail: 'No check has finished yet.',
+      problem: null,
+    });
+  });
+
+  it('says what it does when on, before any pass', () => {
+    assert.deepEqual(autoApproveText(autoApprove(), NOW), {
+      summary:
+        'A simulated registrar approves applications from the website automatically, in every ' +
+        "county, within a few seconds. It never touches the simulated voters' applications, and " +
+        'it leaves applications held for review to a human registrar.',
+      detail: 'No check has finished yet.',
+      problem: null,
+    });
+  });
+
+  it('describes the last pass and the totals (singular and plural)', () => {
+    const one = autoApproveText(
+      autoApprove({
+        lastPass: pass({ approved: 1, codesIssued: 1 }),
+        totals: { passes: 3, approved: 1, codesIssued: 1 },
+      }),
+      NOW,
+    );
+    assert.equal(
+      one.detail,
+      'Last check 5 seconds ago: 1 approval, 1 code issued. Since the simulator started: ' +
+        '1 approval, 1 code issued.',
+    );
+    assert.equal(one.problem, null);
+    const many = autoApproveText(
+      autoApprove({
+        lastPass: pass({ approved: 0, codesIssued: 2, countiesSkipped: 1 }),
+        totals: { passes: 9, approved: 12, codesIssued: 0 },
+      }),
+      NOW,
+    );
+    assert.equal(
+      many.detail,
+      'Last check 5 seconds ago: 0 approvals, 2 codes issued, 1 county skipped. Since the ' +
+        'simulator started: 12 approvals, 0 codes issued.',
+    );
+    const skipped = autoApproveText(
+      autoApprove({ lastPass: pass({ countiesSkipped: 3, finishedAt: AT }) }),
+      NOW,
+    );
+    assert.equal(
+      skipped.detail,
+      'Last check just now: 0 approvals, 0 codes issued, 3 counties skipped. Since the ' +
+        'simulator started: 0 approvals, 0 codes issued.',
+    );
+  });
+
+  it('names the last problem by message and code', () => {
+    const t = autoApproveText(
+      autoApprove({
+        lastPass: pass({
+          countiesSkipped: 1,
+          problem: { code: 'tier_unreachable', message: 'pine did not answer' },
+        }),
+      }),
+      NOW,
+    );
+    assert.equal(t.problem, 'Last problem: pine did not answer (tier_unreachable)');
+  });
+
+  it('keeps a pass run by hand visible while off', () => {
+    const t = autoApproveText(
+      autoApprove({ enabled: false, state: 'off', lastPass: pass({ approved: 2 }) }),
+      NOW,
+    );
+    assert.match(t.detail ?? '', /^Last check 5 seconds ago: 2 approvals/);
+  });
+
+  it('formats how long ago', () => {
+    assert.equal(agoText(-500), 'just now');
+    assert.equal(agoText(0), 'just now');
+    assert.equal(agoText(1999), 'just now');
+    assert.equal(agoText(2000), '2 seconds ago');
+    assert.equal(agoText(119_000), '119 seconds ago');
+    assert.equal(agoText(120_000), '2 minutes ago');
+    assert.equal(agoText(45 * 60_000), '45 minutes ago');
+  });
+});

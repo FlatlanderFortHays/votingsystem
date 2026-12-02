@@ -43,7 +43,7 @@ describe('JobRunner', () => {
     assert.ok(end.finishedAt);
     // The last finished job stays visible; a new one can start.
     assert.equal(runner.view()?.jobId, end.jobId);
-    const failed = await runner.start('approve_pending', async () => {
+    const failed = await runner.start('register', async () => {
       throw new SimJobError('setup_failed', 'pine refused the login');
     }).finished;
     assert.equal(SimJobViewSchema.parse(failed).state, 'failed');
@@ -111,7 +111,7 @@ describe('simulator jobs over /sim', () => {
       for (const [path, body] of [
         ['/sim/randomize', {}],
         ['/sim/register', { scale: 0.5 }],
-        ['/sim/approve-pending', {}],
+        ['/sim/register', {}],
       ] as const) {
         const res = await simRequest(t, { method: 'POST', path, body });
         assert.equal(res.statusCode, 409, path);
@@ -142,11 +142,11 @@ describe('simulator jobs over /sim', () => {
       assert.equal(status.job?.jobId, view.jobId);
 
       // A job that needs setup runs it first, inside the same job, and fails the same way.
-      const res = await simRequest(t, { method: 'POST', path: '/sim/approve-pending' });
+      const res = await simRequest(t, { method: 'POST', path: '/sim/register' });
       assert.equal(res.statusCode, 202);
       await waitFor(() => t.sim.status().job?.state !== 'running');
       const job = t.sim.status().job;
-      assert.equal(job?.kind, 'approve_pending');
+      assert.equal(job?.kind, 'register');
       assert.equal(job?.error?.code, 'bootstrap_unavailable');
     } finally {
       await t.close();

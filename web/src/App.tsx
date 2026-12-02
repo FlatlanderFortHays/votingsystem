@@ -1,36 +1,69 @@
-import type { ReactNode } from 'react';
-import { Link, useLocation } from './router.js';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { Link, navigate, useLocation } from './router.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { ElectionPage } from './pages/ElectionPage.js';
 import { EnrollPage } from './pages/EnrollPage.js';
 import { HomePage, NotFoundPage } from './pages/HomePage.js';
-import { LoginPage } from './pages/LoginPage.js';
-import { RegisterPage } from './pages/RegisterPage.js';
+import { DevOptionsPage, ManageLandingPage, ManageLayout } from './pages/ManagePage.js';
 import { RegistrarPage } from './pages/RegistrarPage.js';
+import { VotePage } from './pages/VotePage.js';
+import { VoteRegisterPage } from './pages/VoteRegisterPage.js';
+import { VoteSignInPage } from './pages/VoteSignInPage.js';
+import {
+  isManagePage,
+  matchRoute,
+  NAV,
+  navCurrent,
+  normalizePath,
+  type PageId,
+} from './lib/routes.js';
 
-const ROUTES: Record<string, () => ReactNode> = {
-  '/': () => <HomePage />,
-  '/register': () => <RegisterPage />,
-  '/enroll': () => <EnrollPage />,
-  '/login': () => <LoginPage />,
-  '/registrar': () => <RegistrarPage />,
-  '/election': () => <ElectionPage />,
-  '/admin': () => <AdminPage />,
+// Site restructure A1: two choices in the main nav (Vote, Manage Election); the brand links Home.
+const PAGES: Record<PageId, () => ReactNode> = {
+  home: () => <HomePage />,
+  vote: () => <VotePage />,
+  'vote-register': () => <VoteRegisterPage />,
+  'vote-sign-in': () => <VoteSignInPage />,
+  'vote-enroll': () => <EnrollPage audience="voter" />,
+  manage: () => <ManageLandingPage />,
+  'manage-dev': () => <DevOptionsPage />,
+  'manage-admin': () => <AdminPage />,
+  'manage-registrar': () => <RegistrarPage />,
+  'manage-election': () => <ElectionPage />,
+  'manage-enroll': () => <EnrollPage audience="staff" />,
 };
 
-const NAV: readonly { to: string; label: string }[] = [
-  { to: '/register', label: 'Register' },
-  { to: '/enroll', label: 'Create passkey' },
-  { to: '/login', label: 'Sign in' },
-  { to: '/registrar', label: 'Registrar' },
-  { to: '/election', label: 'Election' },
-  { to: '/admin', label: 'Admin' },
-];
+/** An old URL: replaces itself with its new home once (a fixed in-app path, see lib/routes.ts). */
+function Redirect({ to }: { to: string }) {
+  const done = useRef(false);
+  useLayoutEffect(() => {
+    if (done.current) return;
+    done.current = true;
+    navigate(to, { replace: true });
+  }, [to]);
+  return null;
+}
 
 export function App() {
-  const { pathname } = useLocation();
-  const path = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
-  const page = ROUTES[path];
+  const { pathname, search } = useLocation();
+  const query = search.toString();
+  const match = matchRoute(pathname, query === '' ? '' : `?${query}`);
+  const path = match.kind === 'redirect' ? normalizePath(pathname) : match.path;
+
+  let content: ReactNode;
+  if (match.kind === 'redirect') {
+    content = <Redirect to={match.to} />;
+  } else if (match.kind === 'page') {
+    const page = PAGES[match.page]();
+    content = isManagePage(match.page) ? (
+      <ManageLayout page={match.page}>{page}</ManageLayout>
+    ) : (
+      page
+    );
+  } else {
+    content = <NotFoundPage />;
+  }
+
   return (
     <>
       {/* DESIGN 15: on every page, fixed above the header; the body is padded so it hides nothing. */}
@@ -51,7 +84,7 @@ export function App() {
             <ul>
               {NAV.map((n) => (
                 <li key={n.to}>
-                  <Link to={n.to} aria-current={path === n.to ? 'page' : undefined}>
+                  <Link to={n.to} aria-current={navCurrent(path, n.to)}>
                     {n.label}
                   </Link>
                 </li>
@@ -61,7 +94,7 @@ export function App() {
         </div>
       </header>
       <main id="main" className="page" key={path}>
-        {page !== undefined ? page() : <NotFoundPage />}
+        {content}
       </main>
       <footer className="site-footer">
         <p>

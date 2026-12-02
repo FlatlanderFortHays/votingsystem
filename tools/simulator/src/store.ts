@@ -31,7 +31,7 @@ export const SIM_VOTERS_FORMAT = 'vs-sim-voters/v1';
 export const SIM_ELECTION_FORMAT = 'vs-sim-election/v1';
 export const SIM_GRANTS_FILE_FORMAT = 'vs-sim-grants/v1';
 export const SIM_ISSUED_CODES_FORMAT = 'vs-sim-issued-codes/v1';
-/** At most this many entries in issued-codes.json (Approve pending approves at most 1000). */
+/** At most this many entries in issued-codes.json (as many as code requests are remembered). */
 export const SIM_ISSUED_CODES_MAX = 2000;
 export const SIM_DIR_MODE = 0o700;
 export const SIM_FILE_MODE = 0o600;
@@ -130,10 +130,11 @@ export const SimGrantsFileSchema = z.strictObject({
 });
 
 /**
- * sim-data/issued-codes.json (review F7): which enrollment codes Approve pending issued for people's
- * own applications, by application id and expiry only. The codes themselves stay in memory and are
- * lost on a restart; this record lets the next Approve pending replace exactly those (the county
- * still reports them active), and never a code a human registrar issued.
+ * sim-data/issued-codes.json (review F7): which enrollment codes the automatic simulated registrar
+ * (approve.ts; site restructure B3) issued for people's own applications, by application id and
+ * expiry only. The codes themselves stay in memory and are lost on a restart; this record lets a
+ * code request after it replace exactly those (the county still reports them active), and never a
+ * code a human registrar issued.
  */
 export const SimIssuedCodesFileSchema = z.strictObject({
   format: z.literal(SIM_ISSUED_CODES_FORMAT),

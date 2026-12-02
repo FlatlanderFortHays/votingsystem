@@ -150,7 +150,8 @@ a {
   outline-offset: 2px;
 }
 
-h1:focus {
+h1:focus,
+h2[tabindex='-1']:focus {
   outline: none;
 }
 
@@ -238,7 +239,8 @@ code,
   border-bottom: 2px solid transparent;
 }
 
-.site-header nav a[aria-current='page'] {
+.site-header nav a[aria-current='page'],
+.site-header nav a[aria-current='true'] {
   border-bottom-color: var(--accent);
   font-weight: 600;
 }
@@ -307,6 +309,203 @@ code,
 
 .card p:last-child {
   margin-bottom: 0;
+}
+
+/* ---- the big choices (Home, Vote, Manage Election) ---- */
+
+.choice-grid {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
+  gap: 1rem;
+  margin: 1.5rem 0;
+}
+
+.choice-card {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 5px solid var(--accent);
+  border-radius: 10px;
+  padding: 1.25rem 1.5rem;
+}
+
+.choice-card:hover {
+  border-color: var(--accent);
+}
+
+.choice-card h2 {
+  margin-top: 0;
+  font-size: 1.35rem;
+}
+
+/* the heading link covers the whole card; the ring is drawn on the card */
+.choice-card h2 a {
+  text-decoration: none;
+}
+
+.choice-card h2 a::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+}
+
+.choice-card h2 a:hover {
+  text-decoration: underline;
+}
+
+.choice-card h2 a:focus-visible {
+  outline: none;
+}
+
+.choice-card h2 a:focus-visible::after {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.choice-card p:last-child {
+  margin-bottom: 0;
+}
+
+/* ---- Manage Election sub-navigation ---- */
+
+.subnav ul {
+  list-style: none;
+  margin: 0 0 1.25rem;
+  padding: 0 0 0.25rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.subnav a {
+  display: inline-block;
+  text-decoration: none;
+  padding: 0.25rem 0;
+  border-bottom: 3px solid transparent;
+}
+
+.subnav a[aria-current='page'] {
+  border-bottom-color: var(--accent);
+  font-weight: 700;
+  color: var(--text);
+}
+
+/* ---- the Register to vote flow's progress steps ---- */
+
+.progress-steps {
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.progress-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.progress-mark {
+  flex: none;
+  width: 1.8rem;
+  height: 1.8rem;
+  border-radius: 50%;
+  border: 2px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--muted);
+  background: var(--surface);
+}
+
+.progress-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.progress-body strong {
+  display: inline;
+}
+
+.progress-state {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.progress-detail {
+  overflow-wrap: anywhere;
+}
+
+.mark-done .progress-mark {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--text);
+}
+
+.mark-current .progress-mark {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.mark-current .progress-state {
+  color: var(--accent);
+}
+
+.mark-pending .progress-body strong {
+  color: var(--muted);
+}
+
+.mark-failed .progress-mark {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.mark-failed .progress-state {
+  color: var(--danger);
+}
+
+.mark-held .progress-mark {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--text);
+}
+
+details > summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.election-card {
+  border-top: 1px solid var(--border);
+  padding-top: 0.5rem;
+}
+
+.election-card h3 {
+  margin-top: 0.25rem;
+}
+
+.election-card p {
+  margin: 0.3rem 0;
+}
+
+.sim-auto-approve {
+  border-top: 1px solid var(--border);
+  margin-top: 0.75rem;
+  padding-top: 0.25rem;
+}
+
+.sim-auto-approve p {
+  margin: 0.3rem 0;
 }
 
 .plain-list {
@@ -389,6 +588,9 @@ fieldset.sample {
   border-radius: 8px;
   padding: 0.5rem 1rem 0.75rem;
   margin: 0 0 1rem;
+  /* A fieldset defaults to min-width: min-content, so a long sample label in the select widened
+     the page past a phone's width. */
+  min-width: 0;
 }
 
 fieldset.sample legend {
@@ -405,6 +607,12 @@ fieldset.sample legend {
 
 .inline-fields .field {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.inline-fields select {
+  max-width: 100%;
 }
 
 .checkbox {
@@ -452,8 +660,13 @@ button:hover:not(:disabled),
   border-color: var(--accent-hover);
 }
 
-button:disabled {
-  opacity: 0.6;
+/* readable in both themes: muted text on the code background (no opacity fade), dashed edge */
+button:disabled,
+button:disabled:hover {
+  background: var(--code-bg);
+  border-color: var(--border);
+  border-style: dashed;
+  color: var(--muted);
   cursor: not-allowed;
 }
 

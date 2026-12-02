@@ -2,8 +2,8 @@
 // against the six fixture tiers of @vs/e2e/harness with their own background sync loops, over real
 // HTTP with the website's Origin. First-run setup from bootstrap codes, Randomize election (every
 // tier OPEN under the same manifest, trustees = config.trustees, the optional-option rule), Simulate
-// registration, Approve pending for a person's own application (whose code only its status token
-// gets, through POST /sim/my-code), GET /counts at county, state and
+// registration, the automatic simulated registrar's pass for a person's own application (whose
+// code only its status token gets, through POST /sim/my-code), GET /counts at county, state and
 // federal, the request gate's refusals, one job at a time, and no secret or identity value in the
 // log or on stdout/stderr. Only ever runs on the throwaway `npm test` cluster.
 import assert from 'node:assert/strict';
@@ -28,6 +28,7 @@ import {
   TrusteeShareFileSchema,
   type ElectionDetail,
   type SimJobView,
+  type SimMyCodeResponse,
   type SimRandomizeResult,
   type SimRegisterResult,
   type SimStatus,
@@ -368,7 +369,7 @@ describe(
     );
 
     it(
-      'Approve pending approves a manual application and returns its enrollment code',
+      "the simulated registrar's pass approves a manual application; its token gets the code",
       {
         timeout: 180_000,
       },
@@ -381,37 +382,45 @@ describe(
         const manual = ApplicationCreatedSchema.parse(res.body);
         statusTokens.push(manual.statusToken);
 
-        const job = await runJob('/sim/approve-pending', {});
-        assert.equal(job.result?.kind, 'approve_pending');
-        const result = job.result as Extract<SimJobView['result'], { kind: 'approve_pending' }>;
-        assert.deepEqual(
-          result.approved.map((a) => [a.countyId, a.applicationId]),
-          [['pine', manual.applicationId]],
-        );
-        assert.equal(result.codesIssued, 1);
+        // This simulator runs without the loop (autoApprove off): passes by hand.
+        const pass = await sim.runApprovalPass();
+        assert.equal(pass.approved, 1);
+        assert.equal(pass.problem, null);
+        assert.equal((await simStatus()).autoApprove.state, 'off');
 
-        // The status shows how many codes wait, never a code.
-        const statusText = await (await fetch(`${base}/sim/status`)).text();
-        const status = SimStatusSchema.parse(JSON.parse(statusText));
-        assert.equal(status.codesWaiting, 1);
-        assert.equal(ENROLLMENT_CODE_RE.test(statusText), false);
-        // The applicant's browser asks with its status token; the county confirms it first.
-        const asked = await fetch(`${base}/sim/my-code`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
-          body: JSON.stringify({
-            countyId: 'pine',
-            applicationId: manual.applicationId,
-            statusToken: manual.statusToken,
-          }),
-        });
-        assert.equal(asked.status, 200);
-        const answer = SimMyCodeResponseSchema.parse(await asked.json());
+        // The applicant's browser asks with its status token; the county confirms it first. A
+        // registered application without a held code is a code request for the next pass.
+        const ask = async (): Promise<SimMyCodeResponse> => {
+          const asked = await fetch(`${base}/sim/my-code`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+            body: JSON.stringify({
+              countyId: 'pine',
+              applicationId: manual.applicationId,
+              statusToken: manual.statusToken,
+            }),
+          });
+          assert.equal(asked.status, 200);
+          return SimMyCodeResponseSchema.parse(await asked.json());
+        };
+        let answer = await ask();
+        for (let i = 0; answer.enrollmentCode === null && i < 120; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          await sim.runApprovalPass();
+          answer = await ask();
+        }
         assert.equal(answer.countyId, 'pine');
         assert.equal(answer.status, 'registered');
         const entry = answer.enrollmentCode;
         assert.ok(entry);
         manualCodes.push(entry.code);
+
+        // The status shows how many codes wait, never a code.
+        const statusText = await (await fetch(`${base}/sim/status`)).text();
+        const status = SimStatusSchema.parse(JSON.parse(statusText));
+        assert.equal(status.codesWaiting, 1);
+        assert.equal(status.autoApprove.totals.approved, 1);
+        assert.equal(ENROLLMENT_CODE_RE.test(statusText), false);
 
         const va = new VirtualAuthenticator({ origin: WEB_ORIGIN, rpId: c.cfg.web.dev.rpId });
         const client = createTierClient({
@@ -444,7 +453,7 @@ describe(
       },
       async () => {
         const started = await startJob('/sim/register', { perCounty: 3 });
-        for (const path of ['/sim/randomize', '/sim/approve-pending', '/sim/register']) {
+        for (const path of ['/sim/randomize', '/sim/register']) {
           const a = await raw(
             'POST',
             path,
@@ -516,7 +525,7 @@ describe(
 
       const foreignPost = await raw(
         'POST',
-        '/sim/approve-pending',
+        '/sim/register',
         { host: HOST(), origin: 'http://evil.test', 'content-type': 'application/json' },
         '{}',
       );
@@ -525,7 +534,7 @@ describe(
 
       const noOrigin = await raw(
         'POST',
-        '/sim/approve-pending',
+        '/sim/register',
         { host: HOST(), 'content-type': 'application/json' },
         '{}',
       );
@@ -544,12 +553,22 @@ describe(
 
       const text = await raw(
         'POST',
-        '/sim/approve-pending',
+        '/sim/register',
         { host: HOST(), origin: WEB_ORIGIN, 'content-type': 'text/plain' },
         '{}',
       );
       assert.equal(text.status, 415);
       assert.equal(errorOf(text), 'unsupported_media_type');
+
+      // Approve pending registrations is gone (site restructure B8).
+      const gone = await raw(
+        'POST',
+        '/sim/approve-pending',
+        { host: HOST(), origin: WEB_ORIGIN, 'content-type': 'application/json' },
+        '{}',
+      );
+      assert.equal(gone.status, 404);
+      assert.equal(errorOf(gone), 'not_found');
 
       const options = await raw('OPTIONS', '/sim/randomize', {
         host: HOST(),
@@ -559,7 +578,7 @@ describe(
       assert.equal(options.status, 405);
       assert.equal(errorOf(options), 'method_not_allowed');
 
-      for (const a of [foreign, foreignPost, noOrigin, plainGet, wrongHost, text, options]) {
+      for (const a of [foreign, foreignPost, noOrigin, plainGet, wrongHost, text, gone, options]) {
         assert.deepEqual(corsHeaders(a), []);
       }
     });

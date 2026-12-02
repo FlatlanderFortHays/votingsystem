@@ -1,20 +1,39 @@
-// The test-controls panel (DESIGN 15, 20; hosting spec 5.3): drives the simulator. Locally it is
-// the one `npm run demo` starts (through the Vite /sim proxy); on the public site, built with
-// VITE_VS_API_ORIGIN, the hosted demo's shared public simulator at <apiOrigin>/sim. Shown only
-// while GET /sim/status answers; on a failure it hides itself and retries every 10 s (a 429 keeps
-// the last status on screen with a "refresh paused" note instead). Polls every
-// second while a job runs, else every 5 s, and only while the page is visible. The job buttons come
-// from SIM_ACTIONS (4b/5 add voting, closing, counting and cheating there). "Become a registrar"
-// and "Become election admin" show a one-time bootstrap code once: it lives only in this
-// component's state (never in a URL, storage or a log) and is gone when the panel unmounts.
-import { useCallback, useId, useMemo, useRef, useState } from 'react';
-import { listCounties, type SimAccessGrant, type SimJobView, type SimStatus } from '@vs/shared';
+// The test-controls panel (DESIGN 15, 20; hosting spec 5.3), under Manage Election -> Dev options
+// (site restructure A7.3): drives the simulator. Locally it is the one `npm run demo` starts
+// (through the Vite /sim proxy); on the public site, built with VITE_VS_API_ORIGIN, the hosted
+// demo's shared public simulator at <apiOrigin>/sim. Says "Connecting" until GET /sim/status
+// answers; on a failure it says the simulator is not answering (or, for an answer that fails the
+// shared schema, that it runs another version than this site) and retries every 10 s (a 429 keeps
+// the last status on screen with a "refresh paused" note instead). Polls every second while a job
+// runs, else every 5 s, and only while the page is visible. The job buttons come from SIM_ACTIONS
+// (4b/5 add voting, closing, counting and cheating there); the Simulated registrar block shows the
+// automatic approvals (counts only). "Become a registrar" and "Become election admin" show a
+// one-time bootstrap code once: it lives only in this component's state (never in a URL, storage
+// or a log) and is gone when the panel unmounts.
+import { useId, useMemo, useRef, useState } from 'react';
+import {
+  listCounties,
+  type SimAccessGrant,
+  type SimAutoApprove,
+  type SimJobView,
+  type SimStatus,
+} from '@vs/shared';
 import { useApp } from '../app-context.js';
-import { CopyButton, CountySelect, formatRemaining, formatTime, useNow } from '../components.js';
+import {
+  Alert,
+  CopyButton,
+  CountySelect,
+  NotDeployedNotice,
+  formatRemaining,
+  formatTime,
+  useNow,
+} from '../components.js';
 import { describeError } from '../lib/messages.js';
+import { electionStatusPath } from '../lib/routes.js';
 import {
   actionsEnabled,
   afterStatusFailure,
+  autoApproveText,
   createSimClient,
   grantNextSteps,
   jobProgressText,
@@ -24,6 +43,7 @@ import {
   SIM_ACTIONS,
   SIM_JOB_LABELS,
   simPollDelay,
+  statusFailureNotice,
   type SimAction,
   type SimClient,
 } from '../lib/sim.js';
@@ -31,23 +51,21 @@ import { countyName } from '../lib/tiers.js';
 import { Link } from '../router.js';
 import { usePolling } from '../use-polling.js';
 
-export function TestControls({ onJobFinished }: { onJobFinished?: () => void }) {
+export function TestControls() {
   const { target } = useApp();
   const client = useMemo(() => createSimClient({ target }), [target]);
-  if (!client.available) return null;
-  return <TestControlsPanel client={client} onJobFinished={onJobFinished} />;
+  if (!client.available) return <NotDeployedNotice />;
+  return <TestControlsPanel client={client} />;
 }
 
 type GrantRequest = { role: 'registrar'; countyId: string } | { role: 'admin' };
 
-function TestControlsPanel({
-  client,
-  onJobFinished,
-}: {
-  client: SimClient;
-  onJobFinished?: (() => void) | undefined;
-}) {
+function TestControlsPanel({ client }: { client: SimClient }) {
   const [status, setStatus] = useState<SimStatus | null>(null);
+  // True after a failed poll that left nothing on screen (until the simulator answers again).
+  const [failed, setFailed] = useState(false);
+  // What the last failed poll said (decides "not answering" versus "another version").
+  const [failure, setFailure] = useState<unknown>(null);
   // Seconds of a 429 pause while the last status stays shown (null: refreshing normally).
   const [paused, setPaused] = useState<number | null>(null);
   const shown = useRef<SimStatus | null>(null); // the status on screen, for a failed poll
@@ -57,21 +75,12 @@ function TestControlsPanel({
   const [grant, setGrant] = useState<SimAccessGrant | null>(null);
   const [grantBusy, setGrantBusy] = useState(false);
   const [grantError, setGrantError] = useState<string | null>(null);
-  const lastJob = useRef<string | null>(null); // "<jobId>:<state>" of the last status seen
-  const finished = useRef(onJobFinished);
-  finished.current = onJobFinished;
 
-  const apply = useCallback((next: SimStatus) => {
-    const job = next.job;
-    const key = job === null ? null : `${job.jobId}:${job.state}`;
-    if (key !== lastJob.current) {
-      const wasRunning = lastJob.current?.endsWith(':running') ?? false;
-      lastJob.current = key;
-      if (wasRunning && job !== null && job.state !== 'running') finished.current?.();
-    }
+  const apply = (next: SimStatus) => {
     shown.current = next;
     setStatus(next);
-  }, []);
+    setFailed(false);
+  };
 
   // Only the newest poll may apply its answer (a button press polls while another may be in
   // flight); polls run only while the page is visible (hosting spec 5.5).
@@ -91,6 +100,8 @@ function TestControlsPanel({
           shown.current = next.status;
           setStatus(next.status);
           setPaused(next.pausedSeconds);
+          setFailed(next.status === null);
+          setFailure(err);
         }
         return { ok: false, running: false };
       }
@@ -113,7 +124,6 @@ function TestControlsPanel({
     try {
       const job = await client.start(action, request);
       setStatus((s) => (s === null ? s : { ...s, job }));
-      lastJob.current = `${job.jobId}:${job.state}`;
       pollNow(); // and keep polling fast while it runs
       return true;
     } catch (err) {
@@ -141,7 +151,16 @@ function TestControlsPanel({
     }
   };
 
-  if (status === null) return null;
+  if (status === null) {
+    const notice = statusFailureNotice(failure);
+    return failed ? (
+      <Alert tone="warning" title={notice.title}>
+        <p>{notice.text}</p>
+      </Alert>
+    ) : (
+      <p role="status">Connecting to the simulator…</p>
+    );
+  }
   return (
     <PanelBody
       status={status}
@@ -297,10 +316,12 @@ function PanelBody({
 
       {status.job !== null && <JobView job={status.job} />}
 
+      <AutoApproveView autoApprove={status.autoApprove} />
+
       {status.election !== null && (
         <p>
           <strong>Last randomized election: </strong>
-          <Link to={`/election?election=${encodeURIComponent(status.election.electionId)}`}>
+          <Link to={electionStatusPath(status.election.electionId)}>
             <span className="mono">{status.election.electionId}</span>
           </Link>{' '}
           <span className="hint">
@@ -318,7 +339,8 @@ function PanelBody({
           {status.codesWaiting === 1
             ? '1 enrollment code is waiting'
             : `${status.codesWaiting} enrollment codes are waiting`}
-          ; each applicant sees their own code on the Register page of the browser tab that applied.
+          ; each applicant sees their own code in the Register to vote flow of the browser tab that
+          applied.
         </p>
       )}
 
@@ -452,16 +474,16 @@ function GrantView({ grant, onDismiss }: { grant: SimAccessGrant; onDismiss: () 
         <li>
           Then open the{' '}
           <Link to={steps.consolePath}>
-            {grant.role === 'registrar' ? 'Registrar' : 'Admin'} page
+            {grant.role === 'registrar' ? 'County registrar page' : 'Election admin page'}
           </Link>{' '}
           and sign in with that passkey.
         </li>
       </ol>
       {grant.role === 'admin' && (
         <p className="hint">
-          Running a key ceremony yourself on the Admin page needs trustee key files (made with the
-          trustee tool of a local checkout). Randomize election runs a whole ceremony, trustee keys
-          included, for you.
+          Running a key ceremony yourself on the Election admin page needs trustee key files (made
+          with the trustee tool of a local checkout). Randomize election runs a whole ceremony,
+          trustee keys included, for you.
         </p>
       )}
       <p>
@@ -469,6 +491,20 @@ function GrantView({ grant, onDismiss }: { grant: SimAccessGrant; onDismiss: () 
           Hide the code
         </button>
       </p>
+    </div>
+  );
+}
+
+/** The automatic simulated registrar: what it does and its last check (counts only). */
+function AutoApproveView({ autoApprove }: { autoApprove: SimAutoApprove }) {
+  const now = useNow(1000);
+  const text = autoApproveText(autoApprove, now);
+  return (
+    <div className="sim-auto-approve">
+      <h3>Simulated registrar</h3>
+      <p>{text.summary}</p>
+      {text.detail !== null && <p className="hint">{text.detail}</p>}
+      {text.problem !== null && <p className="hint">{text.problem}</p>}
     </div>
   );
 }

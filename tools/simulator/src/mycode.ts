@@ -1,21 +1,25 @@
 // POST /sim/my-code (hosting spec 4.3): the applicant's own browser asks for the enrollment code
-// Approve pending issued for its application. The simulator holds such codes in memory only and
+// the automatic simulated registrar issued for its application (auto-approve.ts; site restructure
+// B5). The simulator holds such codes in memory only and
 // never shows them in the status. It releases one only after the county itself confirmed, with
 // GET /applications/<id>/status and the applicant's status token, that the request comes from
 // whoever holds that token and that the application is registered. The status token passes
 // through transiently: it is never stored, logged or echoed. In public mode the county is asked on
 // the visitor's behalf (their cf-connecting-ip), so it applies that visitor's own status budget and
 // the simulator's local budget stays its own (review F4); the county's 429 is passed on as a 429.
+// A confirmed registered application with no code held becomes a code request: the next pass
+// issues one, and the browser's next ask gets it.
 import {
   ApplicationStatusViewSchema,
   listCountyIds,
+  SIM_AUTO_APPROVE,
   SIM_MY_CODE_FORMAT,
   SimMyCodeRequestSchema,
   type ApplicationStatusView,
   type SimMyCodeResponse,
 } from '@vs/shared';
 import { pruneManualCodes } from './approve.js';
-import type { SimContext } from './context.js';
+import { recordCodeRequest, type SimContext } from './context.js';
 import { InterruptedError } from './errors.js';
 import { parseBody, SimHttpError } from './server.js';
 import { TierError } from './tiers.js';
@@ -90,7 +94,21 @@ export async function releaseMyCode(
     held.countyId === request.countyId &&
     Date.parse(held.expiresAt) > sim.now().getTime() &&
     view.status === 'registered';
-  if (release) sim.log('info', 'enrollment code released', { county: request.countyId });
+  if (release) {
+    sim.log('info', 'enrollment code released', { county: request.countyId });
+  } else if (view.status === 'registered') {
+    // Registered but no code held (approved before the state answered, the code expired, or a
+    // restart lost it): a code request for the simulated registrar's next pass, which is started
+    // early. The browser asks again and gets the code once a pass issued it (spec B5).
+    recordCodeRequest(
+      sim.codeRequests,
+      applicationId,
+      { countyId: request.countyId, atMs: sim.now().getTime() },
+      SIM_AUTO_APPROVE.maxWantedCodes,
+    );
+    sim.log('info', 'enrollment code requested', { county: request.countyId });
+    sim.nudgeApprover();
+  }
   return {
     format: SIM_MY_CODE_FORMAT,
     countyId: request.countyId,

@@ -28,7 +28,6 @@
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import type { z } from 'zod';
 import {
-  SimApprovePendingRequestSchema,
   SimRandomizeRequestSchema,
   SimRegisterRequestSchema,
   SIM_PATHS,
@@ -72,7 +71,6 @@ export interface SimRoutes {
   status(req: SimRequestInfo): SimStatus;
   randomize(req: SimRequestInfo): SimJobView;
   register(body: SimRegisterRequest, req: SimRequestInfo): SimJobView;
-  approvePending(req: SimRequestInfo): SimJobView;
   // These three parse their own bodies (with parseBody), after their limits (hosting spec 4.3,
   // 4.4): an attempt with a bad body still counts against POST /sim/my-code's limit.
   myCode(body: unknown, req: SimRequestInfo): Promise<SimMyCodeResponse>;
@@ -263,11 +261,6 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
   app.post(SIM_PATHS.register, async (request, reply) => {
     const body = parseBody(SimRegisterRequestSchema, request.body);
     return send(reply, 202, routes.register(body, infoOf(request.raw)));
-  });
-
-  app.post(SIM_PATHS.approvePending, async (request, reply) => {
-    parseBody(SimApprovePendingRequestSchema, request.body);
-    return send(reply, 202, routes.approvePending(infoOf(request.raw)));
   });
 
   app.post(SIM_PATHS.myCode, async (request, reply) =>

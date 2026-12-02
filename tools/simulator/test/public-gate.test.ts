@@ -289,6 +289,24 @@ describe('public simulator gate', () => {
     });
     assert.equal(status.access.available, false);
     assert.equal(status.codesWaiting, 0);
+    assert.equal(status.autoApprove.state, 'off');
+  });
+
+  it('POST /sim/approve-pending is gone: 404 not_found after the gate', async () => {
+    const res = await publicRequest(t, {
+      method: 'POST',
+      path: '/sim/approve-pending',
+      client: 78,
+    });
+    expectError(res, 404, 'not_found', 'approve-pending');
+    assertGrant(res, 'approve-pending');
+    // Still behind the gate: no client address is 400 first.
+    expectError(
+      await publicRequest(t, { method: 'POST', path: '/sim/approve-pending', clientIp: null }),
+      400,
+      'client_ip_required',
+      'approve-pending without a client address',
+    );
   });
 });
 
@@ -408,7 +426,7 @@ describe('public simulator limits', () => {
       assert.equal(denied.headers['retry-after'], '3600');
       assertGrant(denied, 'randomize 429');
       // Other jobs are still allowed for client 2 (5 of its 10 job starts used).
-      await startAndFinish('/sim/approve-pending', 2);
+      await startAndFinish('/sim/register', 2);
 
       // The global limit: client 1 used 1, client 2 used 4; clients 3 and 4 bring it to 12.
       for (let i = 0; i < 4; i++) await startAndFinish('/sim/randomize', 3);
@@ -418,7 +436,7 @@ describe('public simulator limits', () => {
       assert.match(ErrorBodySchema.parse(global.json()).message ?? '', /shared demo/);
       // A refused Randomize did not use one of client 5's job starts.
       for (let i = 0; i < 10; i++) await startAndFinish('/sim/register', 5);
-      expectError(await start('/sim/approve-pending', 5), 429, 'rate_limited', 'jobs 11');
+      expectError(await start('/sim/register', 5, { scale: 0.5 }), 429, 'rate_limited', 'jobs 11');
       expectError(await start('/sim/register', 5), 429, 'rate_limited', 'jobs 11 register');
 
       // An hour later everything is allowed again.

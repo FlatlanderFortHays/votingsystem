@@ -1,13 +1,12 @@
-// Home (DESIGN 15): the county map for the newest election, coloured by registered voters (the
-// state's registry count, DESIGN 11.4), the test-controls panel next to `npm run demo`, then the
-// page links. On the public site (tier servers not deployed) the map shows "no data" and no tier
-// or simulator request is made.
+// Home (DESIGN 15; site restructure A2): the two choices, Vote and Manage Election, then the county
+// map for the newest election, coloured by registered voters (the state's registry count, DESIGN
+// 11.4). The test controls live under Manage Election -> Dev options. On a build without the tier
+// servers the map shows "no data" and no tier request is made.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ElectionSummary, TierCounts } from '@vs/shared';
 import { useApp } from '../app-context.js';
 import { NotDeployedNotice, PageTitle, useTierDeployed } from '../components.js';
 import { MapView } from '../components/MapView.js';
-import { TestControls } from '../components/TestControls.js';
 import { STATE_LABELS } from '../lib/election.js';
 import {
   noDataColouring,
@@ -16,6 +15,7 @@ import {
   type MapColouring,
 } from '../lib/map.js';
 import { fixedDelay } from '../lib/polling.js';
+import { electionStatusPath, PAGE_PATHS } from '../lib/routes.js';
 import { Link } from '../router.js';
 import { usePolling } from '../use-polling.js';
 
@@ -24,7 +24,6 @@ const MAP_POLL_MS = 5000;
 export function HomePage() {
   const { cfg } = useApp();
   const deployed = useTierDeployed(cfg.federal.id);
-  const [refreshKey, setRefreshKey] = useState(0);
   return (
     <>
       <PageTitle>VotingSystem</PageTitle>
@@ -33,8 +32,26 @@ export function HomePage() {
         <strong>It is not for real elections</strong>, and every identity in it is made up.
       </p>
 
+      <ul className="choice-grid" aria-label="Choose what to do">
+        <li className="choice-card">
+          <h2>
+            <Link to={PAGE_PATHS.vote}>Vote</Link>
+          </h2>
+          <p>Register to vote, then sign in with your passkey and vote in an open election.</p>
+        </li>
+        <li className="choice-card">
+          <h2>
+            <Link to={PAGE_PATHS.manage}>Manage Election</Link>
+          </h2>
+          <p>
+            The election officials' side: run the election, act as a county registrar, watch every
+            tier, and the dev options.
+          </p>
+        </li>
+      </ul>
+
       {deployed ? (
-        <HomeMap refreshKey={refreshKey} />
+        <HomeMap />
       ) : (
         <section aria-labelledby="map-title">
           <h2 id="map-title">{cfg.ballotTemplate.title}</h2>
@@ -42,49 +59,6 @@ export function HomePage() {
           <NotDeployedNotice />
         </section>
       )}
-      {deployed && <TestControls onJobFinished={() => setRefreshKey((k) => k + 1)} />}
-
-      <ul className="card-grid" aria-label="Pages">
-        <li className="card">
-          <h2>
-            <Link to="/register">Register to vote</Link>
-          </h2>
-          <p>Apply at your county and check the status of your application.</p>
-        </li>
-        <li className="card">
-          <h2>
-            <Link to="/enroll">Create your passkey</Link>
-          </h2>
-          <p>Use the one-time enrollment code from your registrar to create a passkey.</p>
-        </li>
-        <li className="card">
-          <h2>
-            <Link to="/login">Voter sign-in</Link>
-          </h2>
-          <p>Sign in with your passkey, see your registration and manage your passkeys.</p>
-        </li>
-        <li className="card">
-          <h2>
-            <Link to="/registrar">Registrar</Link>
-          </h2>
-          <p>County staff: check IDs, approve applications and hand out enrollment codes.</p>
-        </li>
-        <li className="card">
-          <h2>
-            <Link to="/election">Election status</Link>
-          </h2>
-          <p>
-            Public: every tier side by side, with federal's signed manifest verified in your
-            browser.
-          </p>
-        </li>
-        <li className="card">
-          <h2>
-            <Link to="/admin">Election admin</Link>
-          </h2>
-          <p>Federal election office: create the election, run the key ceremony, open and close.</p>
-        </li>
-      </ul>
 
       <section aria-labelledby="how">
         <h2 id="how">How registration works</h2>
@@ -96,15 +70,17 @@ export function HomePage() {
           date of birth and the last four digits of your SSN, so the federal tier can spot the same
           person registered in two states without ever seeing who you are. Your personal details
           stay at the county and the state. Once you are registered, the registrar gives you a
-          one-time enrollment code, and you use it to create a passkey on your own device.
+          one-time enrollment code, and you use it to create a passkey on your own device. In this
+          demo a simulated registrar approves applications from the website within seconds, and your
+          enrollment code appears in your own browser tab instead of arriving by mail.
         </p>
       </section>
     </>
   );
 }
 
-/** The map for the newest election, refreshed every 5 s (while visible) and after each job. */
-function HomeMap({ refreshKey }: { refreshKey: number }) {
+/** The map for the newest election, refreshed every 5 s while the page is visible. */
+function HomeMap() {
   const { cfg, api } = useApp();
   const [election, setElection] = useState<ElectionSummary | null | undefined>(undefined);
   const [colouring, setColouring] = useState<MapColouring>(() =>
@@ -134,15 +110,11 @@ function HomeMap({ refreshKey }: { refreshKey: number }) {
     );
   }, [api, cfg]);
 
-  // Every 5 s while the page is visible (hosting spec 5.5), and at once after each simulator job.
-  usePolling(
-    async () => {
-      await refresh();
-      return { ok: true, running: false };
-    },
-    fixedDelay(MAP_POLL_MS),
-    refreshKey,
-  );
+  // Every 5 s while the page is visible (hosting spec 5.5).
+  usePolling(async () => {
+    await refresh();
+    return { ok: true, running: false };
+  }, fixedDelay(MAP_POLL_MS));
   useEffect(
     () => () => {
       generation.current++; // an answer arriving after unmount is dropped
@@ -172,7 +144,7 @@ function HomeMap({ refreshKey }: { refreshKey: number }) {
         ) : (
           <>
             Newest election:{' '}
-            <Link to={`/election?election=${encodeURIComponent(election.electionId)}`}>
+            <Link to={electionStatusPath(election.electionId)}>
               <span className="mono">{election.electionId}</span>
             </Link>
             .

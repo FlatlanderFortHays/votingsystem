@@ -1,19 +1,27 @@
-// The simulator against the six real fixture tiers (Phase 4a spec 7.7): first-run setup from
-// bootstrap codes, Simulate registration with perCounty 2 and a top-up to 3, Approve pending
-// for an application the simulator did not create (its code reaches only the holder of the
-// status token, through POST /sim/my-code), Become a registrar, and the repair of what a stopped
-// run leaves
-// behind (a simulated application whose answer was lost; a passkey the county holds but sim-data
-// never saved), all over the tiers' public HTTP APIs with their own background sync loops. The randomize flow is in randomize.test.ts (a stub federal)
-// and the integrator's simulator.e2e.test.ts. Only ever runs on the throwaway `npm test` cluster.
+// The simulator against the six real fixture tiers (Phase 4a spec 7.7; site restructure C2):
+// first-run setup from bootstrap codes, Simulate registration with perCounty 2 and a top-up to 3
+// while the automatic simulated registrar runs (it never touches a simulated voter), a person's own
+// application approved by that registrar with no button pressed (its code reaches only the holder
+// of the status token, through POST /sim/my-code), a duplicate identity rejected as
+// already_registered, a namesake left in pending_review for a human, Become a registrar, and the
+// repair of what a stopped run leaves behind (a simulated application whose answer was lost; a
+// passkey the county holds but sim-data never saved), all over the tiers' public HTTP APIs with
+// their own background sync loops. The randomize flow is in randomize.test.ts (a stub federal) and
+// the integrator's simulator.e2e.test.ts. Only ever runs on the throwaway `npm test` cluster.
 import assert from 'node:assert/strict';
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startCluster, type E2eCluster } from '@vs/e2e/harness';
-import { layoutOfCounty, regularIdentity, simulatedVoterIdentity } from '@vs/identities';
+import {
+  layoutOfCounty,
+  namesakeIdentity,
+  regularIdentity,
+  simulatedVoterIdentity,
+} from '@vs/identities';
 import {
   ApplicationCreatedSchema,
+  ApplicationStatusViewSchema,
   IDENTITY_FIELDS,
   listCountyIds,
   RegistrarQueueSchema,
@@ -21,8 +29,11 @@ import {
   SimJobViewSchema,
   SimMyCodeResponseSchema,
   SimStatusSchema,
+  type ApplicationCreated,
+  type ApplicationStatusView,
   type IdentityInput,
   type SimJobView,
+  type SimMyCodeResponse,
   type SimRegisterResult,
 } from '@vs/shared';
 import { underHarness } from '@vs/test-harness/env';
@@ -45,6 +56,7 @@ let dirs: TempRoot;
 const logs: string[] = [];
 const bootstrapCodes: string[] = [];
 const secretsSeen: string[] = []; // codes and tokens handed to the test, never to be logged
+const peopleSeen: IdentityInput[] = []; // the people's own identities, never to be logged
 const ENROLLMENT_CODE_RE = /[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}/;
 
 async function post(path: string, body: unknown): Promise<{ status: number; json: unknown }> {
@@ -70,6 +82,54 @@ async function runJob(path: string, body: unknown): Promise<SimJobView> {
   assert.ok(job);
   assert.equal(job.state, 'succeeded', JSON.stringify(job.error));
   return job;
+}
+
+/** A person applies at `countyId` as the website does (the status token is a secret). */
+async function apply(countyId: string, identity: IdentityInput): Promise<ApplicationCreated> {
+  const res = await c.request(countyId, 'POST', '/applications', {
+    body: { countyId, identity: plain(identity) },
+  });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  const created = ApplicationCreatedSchema.parse(res.body);
+  secretsSeen.push(created.statusToken);
+  peopleSeen.push(plain(identity));
+  return created;
+}
+
+/** The applicant's own status check (the website polls this every few seconds). */
+async function statusOf(a: ApplicationCreated): Promise<ApplicationStatusView> {
+  const res = await c.request(a.countyId, 'GET', `/applications/${a.applicationId}/status`, {
+    token: a.statusToken,
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  return ApplicationStatusViewSchema.parse(res.body);
+}
+
+/** Polls the status every 250 ms until it is no longer submitted/approved/pending_federal. */
+async function settled(a: ApplicationCreated, timeoutMs = 10_000): Promise<ApplicationStatusView> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const view = await statusOf(a);
+    if (!['submitted', 'approved', 'pending_federal'].includes(view.status)) return view;
+    if (Date.now() > deadline) assert.fail(`still ${view.status} after ${timeoutMs} ms`);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
+async function myCode(body: {
+  countyId: string;
+  applicationId: string;
+  statusToken: string;
+}): Promise<SimMyCodeResponse> {
+  const res = await post('/sim/my-code', body);
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  return SimMyCodeResponseSchema.parse(res.json);
+}
+
+/** Resolves once the simulated registrar finished `n` more passes. */
+async function passes(n: number): Promise<void> {
+  const target = sim.status().autoApprove.totals.passes + n;
+  await waitFor(() => sim.status().autoApprove.totals.passes >= target, 30_000, 20);
 }
 
 async function countyCount(countyId: string, sql: string): Promise<number> {
@@ -121,6 +181,8 @@ describe(
           registeredTimeoutMs: 30_000,
           followTimeoutMs: 30_000,
           requestTimeoutMs: 10_000,
+          // The automatic simulated registrar, with short intervals.
+          autoApprove: { activeIntervalMs: 200, idleIntervalMs: 300, nudgeMinGapMs: 50 },
         });
         base = await sim.listen(0);
       },
@@ -223,25 +285,55 @@ describe(
       for (const countyId of listCountyIds(c.cfg)) {
         assert.equal(await countyCount(countyId, 'SELECT count(*) AS n FROM applications'), 3);
       }
+      // The simulated registrar ran all along and never approved a simulated voter.
+      const auto = sim.status().autoApprove;
+      assert.equal(auto.state, 'on');
+      assert.ok(auto.totals.passes > 0);
+      assert.equal(auto.totals.approved, 0);
+      assert.equal(auto.totals.codesIssued, 0);
     });
 
-    it('Approve pending approves a person’s own application; only its status token gets the code', async () => {
-      const layout = layoutOfCounty(c.cfg, 'pine');
-      const res = await c.request('pine', 'POST', '/applications', {
-        body: { countyId: 'pine', identity: plain(regularIdentity(layout, 'pine', 5)) },
-      });
-      assert.equal(res.status, 201);
-      const manual = ApplicationCreatedSchema.parse(res.body);
-      secretsSeen.push(manual.statusToken);
+    let manual: ApplicationCreated | null = null;
 
-      const job = await runJob('/sim/approve-pending', {});
-      assert.equal(job.result?.kind, 'approve_pending');
-      const result = job.result as Extract<SimJobView['result'], { kind: 'approve_pending' }>;
-      assert.deepEqual(
-        result.approved.map((a) => [a.countyId, a.applicationId, a.status]),
-        [['pine', manual.applicationId, 'registered']],
-      );
-      assert.equal(result.codesIssued, 1);
+    it('a person’s own application is registered within 10 s with no button pressed; only its token gets the code', async () => {
+      const layout = layoutOfCounty(c.cfg, 'pine');
+      const approvedBefore = sim.status().autoApprove.totals.approved;
+      const mine = await apply('pine', regularIdentity(layout, 'pine', 5));
+      manual = mine;
+      const view = await settled(mine);
+      assert.equal(view.status, 'registered');
+      assert.equal(sim.status().autoApprove.totals.approved, approvedBefore + 1);
+
+      // Another well-formed token, or the right token for another county: nothing.
+      const wrongToken = mine.statusToken.startsWith('A')
+        ? `B${mine.statusToken.slice(1)}`
+        : `A${mine.statusToken.slice(1)}`;
+      for (const body of [
+        { countyId: 'pine', applicationId: mine.applicationId, statusToken: wrongToken },
+        { countyId: 'cedar', applicationId: mine.applicationId, statusToken: mine.statusToken },
+      ]) {
+        const refused = await post('/sim/my-code', body);
+        assert.equal(refused.status, 404, JSON.stringify(refused.json));
+        assert.equal((refused.json as { error?: string }).error, 'not_found');
+      }
+      // The applicant's own status token: the code (held from the approval, or issued on the
+      // request the first ask records).
+      const body = {
+        countyId: 'pine',
+        applicationId: mine.applicationId,
+        statusToken: mine.statusToken,
+      };
+      let answer = await myCode(body);
+      const deadline = Date.now() + 10_000;
+      while (answer.enrollmentCode === null && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 250));
+        answer = await myCode(body);
+      }
+      assert.equal(answer.status, 'registered');
+      assert.equal(answer.applicationId, mine.applicationId);
+      const entry = answer.enrollmentCode;
+      assert.ok(entry);
+      secretsSeen.push(entry.code);
 
       // The status holds only the count, never the code.
       const statusText = await (await fetch(`${base}/sim/status`)).text();
@@ -249,32 +341,7 @@ describe(
       assert.equal(status.codesWaiting, 1);
       assert.equal(ENROLLMENT_CODE_RE.test(statusText), false);
       assert.equal(statusText.includes('manualCodes'), false);
-
-      // Another well-formed token, or the right token for another county: nothing.
-      const wrongToken = manual.statusToken.startsWith('A')
-        ? `B${manual.statusToken.slice(1)}`
-        : `A${manual.statusToken.slice(1)}`;
-      for (const body of [
-        { countyId: 'pine', applicationId: manual.applicationId, statusToken: wrongToken },
-        { countyId: 'cedar', applicationId: manual.applicationId, statusToken: manual.statusToken },
-      ]) {
-        const refused = await post('/sim/my-code', body);
-        assert.equal(refused.status, 404, JSON.stringify(refused.json));
-        assert.equal((refused.json as { error?: string }).error, 'not_found');
-      }
-      // The applicant's own status token: the code.
-      const mine = await post('/sim/my-code', {
-        countyId: 'pine',
-        applicationId: manual.applicationId,
-        statusToken: manual.statusToken,
-      });
-      assert.equal(mine.status, 200, JSON.stringify(mine.json));
-      const answer = SimMyCodeResponseSchema.parse(mine.json);
-      assert.equal(answer.status, 'registered');
-      assert.equal(answer.applicationId, manual.applicationId);
-      const entry = answer.enrollmentCode;
-      assert.ok(entry);
-      secretsSeen.push(entry.code);
+      assert.equal(statusText.includes(mine.applicationId), false);
 
       // The person enrolls a passkey of their own with that code.
       const va = new VirtualAuthenticator({ origin: WEB_ORIGIN, rpId: 'localhost' });
@@ -292,9 +359,11 @@ describe(
       );
       assert.equal(enrolled.role, 'voter');
 
-      // Pressing again approves nothing new and issues no code for an enrolled applicant.
-      const again = await runJob('/sim/approve-pending', {});
-      assert.deepEqual(again.result, { kind: 'approve_pending', approved: [], codesIssued: 0 });
+      // No further code is ever issued for it.
+      const issued = sim.status().autoApprove.totals.codesIssued;
+      await passes(3);
+      assert.equal(sim.status().autoApprove.totals.codesIssued, issued);
+      assert.equal(sim.status().codesWaiting, 0);
       // The registered count now includes the manual voter: 3 simulated + 1.
       assert.equal(
         await countyCount(
@@ -303,6 +372,45 @@ describe(
         ),
         4,
       );
+    });
+
+    it('the same identity applying again ends rejected / already_registered, with no code', async () => {
+      const layout = layoutOfCounty(c.cfg, 'pine');
+      const again = await apply('pine', regularIdentity(layout, 'pine', 5));
+      const view = await settled(again);
+      assert.deepEqual([view.status, view.reason], ['rejected', 'already_registered']);
+      const answer = await myCode({
+        countyId: 'pine',
+        applicationId: again.applicationId,
+        statusToken: again.statusToken,
+      });
+      assert.equal(answer.status, 'rejected');
+      assert.equal(answer.enrollmentCode, null);
+    });
+
+    it('a namesake is left in pending_review for a human registrar: no code, ever', async () => {
+      const layout = layoutOfCounty(c.cfg, 'pine');
+      const twin = await apply('pine', regularIdentity(layout, 'pine', 0));
+      assert.equal((await settled(twin)).status, 'registered');
+      const namesake = await apply('pine', namesakeIdentity(layout, 'pine', 0));
+      const view = await settled(namesake);
+      assert.deepEqual([view.status, view.reason], ['pending_review', 'same_name_and_dob']);
+      await passes(3);
+      assert.equal((await statusOf(namesake)).status, 'pending_review');
+      assert.equal(
+        await countyCount(
+          'pine',
+          `SELECT count(*) AS n FROM enrollment_codes e JOIN applications a ON a.principal_id = e.principal_id WHERE a.id = '${namesake.applicationId}'`,
+        ),
+        0,
+      );
+      const answer = await myCode({
+        countyId: 'pine',
+        applicationId: namesake.applicationId,
+        statusToken: namesake.statusToken,
+      });
+      assert.equal(answer.status, 'pending_review');
+      assert.equal(answer.enrollmentCode, null);
     });
 
     it('Become a registrar: a new registrar of pine with a one-time code, never in the status', async () => {
@@ -370,9 +478,17 @@ describe(
       const orphan = ApplicationCreatedSchema.parse(res.body);
       secretsSeen.push(orphan.statusToken);
 
-      // Approve pending leaves it alone: it is not a person's own application.
-      const approve = await runJob('/sim/approve-pending', {});
-      assert.deepEqual(approve.result, { kind: 'approve_pending', approved: [], codesIssued: 0 });
+      // The simulated registrar leaves it alone: it is not a person's own application.
+      const approvedBefore = sim.status().autoApprove.totals.approved;
+      for (let i = 0; i < 2; i++) {
+        const pass = await sim.runApprovalPass();
+        assert.equal(pass.approved, 0);
+      }
+      const orphanRow = await c.sql<{ status: string }>(
+        first,
+        `SELECT status FROM applications WHERE id = '${orphan.applicationId}'`,
+      );
+      assert.deepEqual(orphanRow, [{ status: 'submitted' }]);
 
       // An unsaved passkey: the second county's voter 0 holds one at the county, but sim-data
       // still says 'registered' (the run stopped between the county's answer and the save).
@@ -384,12 +500,15 @@ describe(
       voter0.credential = null;
       await writeFile(path, JSON.stringify(file));
 
+      // A top-up while the simulated registrar runs: it approves none of these.
       const job = await runJob('/sim/register', { perCounty: 4 });
       const result = job.result as SimRegisterResult;
       assert.deepEqual(
         result.counties.map((x) => [x.countyId, x.enrolled, x.waiting, x.failed]),
         listCountyIds(c.cfg).map((id) => [id, 4, 0, 0]),
       );
+      await passes(1);
+      assert.equal(sim.status().autoApprove.totals.approved, approvedBefore);
       // The lost application was rejected as a duplicate; voter 3 applied anew and registered.
       const rows = await c.sql<{ status: string; reason: string | null }>(
         first,
@@ -437,6 +556,15 @@ describe(
           );
         }
       }
+      for (const person of peopleSeen) {
+        forbidden.push(
+          person.licenceNumber,
+          person.addressLine1,
+          person.dateOfBirth,
+          `${person.givenName} ${person.familyName}`,
+        );
+      }
+      if (manual !== null) forbidden.push(manual.applicationId);
       assert.ok(forbidden.length > 40);
       const text = logs.join('\n');
       assert.ok(logs.length > 5);

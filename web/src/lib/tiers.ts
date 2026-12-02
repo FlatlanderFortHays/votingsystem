@@ -120,3 +120,8 @@ export function countyChoices(cfg: JurisdictionsConfig): CountyChoice[] {
 export function countyName(cfg: JurisdictionsConfig, countyId: string): string {
   return countyChoices(cfg).find((c) => c.id === countyId)?.name ?? countyId;
 }
+
+/** The name of the state a county belongs to ('the state' when the county is unknown). */
+export function stateNameOfCounty(cfg: JurisdictionsConfig, countyId: string): string {
+  return countyChoices(cfg).find((c) => c.id === countyId)?.stateName ?? 'the state';
+}

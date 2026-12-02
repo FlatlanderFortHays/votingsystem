@@ -12,16 +12,14 @@ import {
   TierIdSchema,
   UuidSchema,
 } from './primitives.js';
-import {
-  ApplicationReasonSchema,
-  ApplicationStatusSchema,
-  StatusTokenSchema,
-} from './registration.js';
+import { ApplicationStatusSchema, StatusTokenSchema } from './registration.js';
 import { MAX_OPTION_REFS, OptionRefSchema } from './template.js';
 
 export const SIM_DEFAULT_PORT = 8700;
 // v2 (hosting phase): no enrollment codes in the status any more; mode, access and limits added.
-export const SIM_STATUS_FORMAT = 'vs-sim-status/v2';
+// v3 (site restructure): the Approve pending job is gone (no 'approve_pending' job kind, no
+// /sim/approve-pending route); the automatic simulated registrar's view `autoApprove` added.
+export const SIM_STATUS_FORMAT = 'vs-sim-status/v3';
 export const SIM_GRANT_FORMAT = 'vs-sim-grant/v1';
 export const SIM_MY_CODE_FORMAT = 'vs-sim-my-code/v1';
 
@@ -30,11 +28,43 @@ export const SIM_PATHS = {
   status: '/sim/status',
   randomize: '/sim/randomize',
   register: '/sim/register',
-  approvePending: '/sim/approve-pending',
   myCode: '/sim/my-code',
   becomeRegistrar: '/sim/become-registrar',
   becomeAdmin: '/sim/become-admin',
 } as const;
+
+/**
+ * The automatic simulated registrar (site restructure spec B). In both demo modes the simulator,
+ * acting as each county's registrar with the sessions setup made, approves every submitted
+ * application it did not create (never one with a simulated voter's identity), in passes:
+ * - one pass at a time; the next starts `activeIntervalMs` after a pass that approved or issued
+ *   something, stopped at a per-pass cap, or left a code request open, else `idleIntervalMs` after
+ *   it. A POST /sim/my-code that finds a registered application without a held code (a "code
+ *   request") starts the next pass early, but never sooner than `nudgeMinGapMs` after the
+ *   previous one ended;
+ * - at most `maxApprovalsPerPass` approvals and `maxCodesPerPass` enrollment codes per pass (all
+ *   counties together), at most `countyConcurrency` counties at once, every tier call at most
+ *   `callTimeoutMs` and tried once;
+ * - a county that fails (unreachable, 5xx, 429, the state unavailable, a session refused) is
+ *   skipped for countyBackoffBaseMs * 2^(n-1), at most countyBackoffMaxMs (or a longer
+ *   retry-after), after its n-th failure in a row;
+ * - enrollment codes only (a) from an approval that registered the applicant at once, and (b) for a
+ *   code request, which is remembered for `wantedCodeTtlMs` (at most `maxWantedCodes` at once).
+ * Never runs setup and never enrolls anything; it only uses registrar sessions already signed in.
+ */
+export const SIM_AUTO_APPROVE = {
+  activeIntervalMs: 2_000,
+  idleIntervalMs: 5_000,
+  nudgeMinGapMs: 500,
+  maxApprovalsPerPass: 20,
+  maxCodesPerPass: 20,
+  countyConcurrency: 4,
+  callTimeoutMs: 10_000,
+  countyBackoffBaseMs: 2_000,
+  countyBackoffMaxMs: 60_000,
+  wantedCodeTtlMs: 300_000,
+  maxWantedCodes: 2_000,
+} as const satisfies Record<string, number>;
 
 /**
  * 'local': `npm run demo`, loopback-only gate for the dev origin, no CORS, no rate limits.
@@ -108,7 +138,9 @@ export function simVoterTarget(
   return clamp(Math.round(base * (request?.scale ?? 1)), 1, SIM_MAX_VOTERS_PER_COUNTY);
 }
 
-export const SimJobKindSchema = z.enum(['setup', 'randomize', 'register', 'approve_pending']);
+// 'approve_pending' was removed in the site restructure: the automatic simulated registrar
+// (SIM_AUTO_APPROVE) replaced the Approve pending registrations job.
+export const SimJobKindSchema = z.enum(['setup', 'randomize', 'register']);
 export const SimJobStateSchema = z.enum(['running', 'succeeded', 'failed']);
 export const SimErrorSchema = z.strictObject({
   code: z.string().regex(/^[a-z0-9_]{1,64}$/),
@@ -126,7 +158,6 @@ export const SimRegisterRequestSchema = z
   .refine((b) => b.scale === undefined || b.perCounty === undefined, {
     message: 'give scale or perCounty, not both',
   });
-export const SimApprovePendingRequestSchema = z.strictObject({});
 /** POST /sim/become-registrar: a new registrar of this county with a one-time bootstrap code. */
 export const SimBecomeRegistrarRequestSchema = z.strictObject({ countyId: TierIdSchema });
 /** POST /sim/become-admin: a new federal election admin with a one-time bootstrap code. */
@@ -167,22 +198,10 @@ export const SimRegisterResultSchema = z.strictObject({
   kind: z.literal('register'),
   counties: z.array(SimRegisterCountySchema).max(256),
 });
-export const SimApprovedApplicationSchema = z.strictObject({
-  countyId: TierIdSchema,
-  applicationId: UuidSchema,
-  status: ApplicationStatusSchema, // as last seen by this job
-  reason: ApplicationReasonSchema.nullable(),
-});
-export const SimApprovePendingResultSchema = z.strictObject({
-  kind: z.literal('approve_pending'),
-  approved: z.array(SimApprovedApplicationSchema).max(1000),
-  codesIssued: CountSchema, // the codes go only to each applicant's browser (POST /sim/my-code)
-});
 export const SimJobResultSchema = z.discriminatedUnion('kind', [
   SimSetupResultSchema,
   SimRandomizeResultSchema,
   SimRegisterResultSchema,
-  SimApprovePendingResultSchema,
 ]);
 
 // ---- job view and status ----
@@ -226,8 +245,10 @@ export const SimJobViewSchema = z
   });
 
 // An enrollment code the simulator issued for an applicant it did NOT create (a person's own, from
-// /register). Held in memory only until it expires: never in sim-data, never logged, never in the
-// status. Released only through POST /sim/my-code to the holder of that application's status token.
+// the website's Register to vote flow). Held in memory only until it expires (or until the county
+// no longer reports it as that application's active code): never in sim-data, never logged, never
+// in the status. Released only through POST /sim/my-code to the holder of that application's status
+// token.
 export const SimManualCodeSchema = z.strictObject({
   countyId: TierIdSchema,
   applicationId: UuidSchema,
@@ -242,6 +263,42 @@ export const SimAccessSummarySchema = z.strictObject({
   adminGrants: CountSchema,
   remaining: CountSchema, // SIM_GRANTS_TOTAL minus both
 });
+
+/**
+ * The automatic simulated registrar's state:
+ * 'off': this simulator runs without it (SimulatorOptions.autoApprove not set; tests);
+ * 'waiting_for_setup': on, but no county registrar session is signed in yet, so passes do nothing;
+ * 'on': passes run (counties without a session are counted in `countiesSkipped`).
+ */
+export const SimAutoApproveStateSchema = z.enum(['off', 'waiting_for_setup', 'on']);
+
+/** One finished pass of the automatic simulated registrar (counts only: no ids, codes or PII). */
+export const SimAutoApprovePassSchema = z.strictObject({
+  finishedAt: IsoTimestampSchema,
+  countiesChecked: CountSchema, // registrar queues read successfully in this pass
+  countiesSkipped: CountSchema, // no registrar session, backing off, or failed in this pass
+  approved: CountSchema, // approvals the county accepted in this pass (whatever the state decided)
+  codesIssued: CountSchema, // enrollment codes issued in this pass (each only via POST /sim/my-code)
+  // The first county failure of this pass, else null. The message names tiers, HTTP statuses and
+  // error codes only (like a job's error).
+  problem: SimErrorSchema.nullable(),
+});
+
+export const SimAutoApproveSchema = z
+  .strictObject({
+    enabled: z.boolean(),
+    state: SimAutoApproveStateSchema,
+    lastPass: SimAutoApprovePassSchema.nullable(), // null: no pass has finished since start
+    totals: z.strictObject({
+      passes: CountSchema, // finished passes since the simulator started
+      approved: CountSchema,
+      codesIssued: CountSchema,
+    }),
+  })
+  .refine((a) => a.enabled === (a.state !== 'off'), {
+    path: ['state'],
+    message: "state is 'off' exactly when the automatic registrar is not enabled",
+  });
 
 export const SimStatusSchema = z
   .strictObject({
@@ -273,6 +330,7 @@ export const SimStatusSchema = z
     // Unexpired enrollment codes held for applicants the simulator did not create. Only the count:
     // each code goes to its applicant's own browser through POST /sim/my-code.
     codesWaiting: CountSchema,
+    autoApprove: SimAutoApproveSchema, // the automatic simulated registrar (SIM_AUTO_APPROVE)
     access: SimAccessSummarySchema,
     limits: SimLimitsSchema.nullable(), // public mode: the limits in force; local mode: null
   })
@@ -313,7 +371,6 @@ export type SimJobState = z.infer<typeof SimJobStateSchema>;
 export type SimError = z.infer<typeof SimErrorSchema>;
 export type SimRandomizeRequest = z.infer<typeof SimRandomizeRequestSchema>;
 export type SimRegisterRequest = z.infer<typeof SimRegisterRequestSchema>;
-export type SimApprovePendingRequest = z.infer<typeof SimApprovePendingRequestSchema>;
 export type SimBecomeRegistrarRequest = z.infer<typeof SimBecomeRegistrarRequestSchema>;
 export type SimBecomeAdminRequest = z.infer<typeof SimBecomeAdminRequestSchema>;
 export type SimMyCodeRequest = z.infer<typeof SimMyCodeRequestSchema>;
@@ -327,9 +384,10 @@ export type SimSetupResult = z.infer<typeof SimSetupResultSchema>;
 export type SimRandomizeResult = z.infer<typeof SimRandomizeResultSchema>;
 export type SimRegisterCounty = z.infer<typeof SimRegisterCountySchema>;
 export type SimRegisterResult = z.infer<typeof SimRegisterResultSchema>;
-export type SimApprovedApplication = z.infer<typeof SimApprovedApplicationSchema>;
-export type SimApprovePendingResult = z.infer<typeof SimApprovePendingResultSchema>;
 export type SimJobResult = z.infer<typeof SimJobResultSchema>;
 export type SimJobView = z.infer<typeof SimJobViewSchema>;
 export type SimManualCode = z.infer<typeof SimManualCodeSchema>;
+export type SimAutoApproveState = z.infer<typeof SimAutoApproveStateSchema>;
+export type SimAutoApprovePass = z.infer<typeof SimAutoApprovePassSchema>;
+export type SimAutoApprove = z.infer<typeof SimAutoApproveSchema>;
 export type SimStatus = z.infer<typeof SimStatusSchema>;
