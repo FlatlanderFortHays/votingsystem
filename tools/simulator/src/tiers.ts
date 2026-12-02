@@ -22,12 +22,15 @@ export class TierError extends Error {
   readonly tierId: string;
   readonly status: number | null;
   readonly errorCode: string | null; // the tier's `error` field
+  /** A 429's retry-after (ms, capped at MAX_RETRY_AFTER_MS), else null. */
+  readonly retryAfterMs: number | null;
 
   constructor(
     code: 'tier_unreachable' | 'tier_error',
     tierId: string,
     status: number | null,
     errorCode: string | null,
+    retryAfterMs: number | null = null,
   ) {
     const what =
       code === 'tier_unreachable'
@@ -37,6 +40,7 @@ export class TierError extends Error {
         : `${tierId} answered ${status ?? '?'}${errorCode !== null ? ` ${errorCode}` : ''}`;
     super(what);
     this.name = 'TierError';
+    this.retryAfterMs = retryAfterMs;
     this.code = code;
     this.tierId = tierId;
     this.status = status;
@@ -58,6 +62,17 @@ export interface TierCall<T> {
    * refused it before doing anything.
    */
   once?: boolean;
+  /** At most this many tries (default MAX_TRIES). An interactive request (POST /sim/my-code)
+   *  passes 1: it must not sit through the job retry backoff (hosting spec 4.3). */
+  maxTries?: number;
+  /** This request's timeout instead of the client's (hosting spec 4.3: 5 s). */
+  timeoutMs?: number;
+  /**
+   * Public mode, on behalf of one visitor (POST /sim/my-code): that visitor's validated address,
+   * sent as cf-connecting-ip, so the tier counts the request against the visitor's own budget
+   * instead of the simulator's local one (review F4).
+   */
+  clientIp?: string;
 }
 
 export interface TierClient {
@@ -125,16 +140,19 @@ export function createTierClient(options: TierClientOptions): TierClient {
     const url = `${options.baseUrl(tierId)}${req.path}`;
     const headers: Record<string, string> = { accept: 'application/json', origin: options.origin };
     if (req.token !== undefined) headers.authorization = `Bearer ${req.token}`;
+    if (req.clientIp !== undefined) headers['cf-connecting-ip'] = req.clientIp;
     let body: string | undefined;
     if (req.method === 'POST') {
       headers['content-type'] = 'application/json';
       body = JSON.stringify(req.body ?? {});
     }
 
+    const tries = Math.max(1, Math.min(MAX_TRIES, req.maxTries ?? MAX_TRIES));
+    const timeoutMs = req.timeoutMs ?? options.timeoutMs;
     for (let attempt = 0; ; attempt++) {
       if (signal.aborted) throw new InterruptedError();
-      const last = attempt >= MAX_TRIES - 1;
-      const timeout = AbortSignal.timeout(options.timeoutMs);
+      const last = attempt >= tries - 1;
+      const timeout = AbortSignal.timeout(timeoutMs);
       let res: Response;
       try {
         res = await doFetch(url, {
@@ -157,7 +175,7 @@ export function createTierClient(options: TierClientOptions): TierClient {
       if (res.status === 429 || res.status === 503) {
         const after = res.status === 429 ? retryAfterMs(res.headers.get('retry-after')) : null;
         const code = await errorCodeOf(res);
-        if (last) throw new TierError('tier_error', tierId, res.status, code);
+        if (last) throw new TierError('tier_error', tierId, res.status, code, after);
         await sleep(after ?? backoff * 2 ** attempt, signal);
         continue;
       }

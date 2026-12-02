@@ -1,6 +1,7 @@
-// The local simulator's API (DESIGN 17, 20): tools/simulator serves these on 127.0.0.1:SIM_PORT and
-// the website's test-controls panel reads them through the Vite /sim proxy. Never on a public
-// deployment. Browser-safe (zod only).
+// The simulator's API (DESIGN 17, 20; hosting spec 4): tools/simulator serves these on
+// 127.0.0.1:SIM_PORT. In 'local' mode (`npm run demo`) the website's test-controls panel reads them
+// through the Vite /sim proxy; in 'public' mode (`npm run host`) through the front proxy at the
+// API origin, cross-origin from the production site. Browser-safe (zod only).
 import { z } from 'zod';
 import { EnrollmentCodeSchema } from './codes.js';
 import {
@@ -11,11 +12,69 @@ import {
   TierIdSchema,
   UuidSchema,
 } from './primitives.js';
-import { ApplicationReasonSchema, ApplicationStatusSchema } from './registration.js';
+import {
+  ApplicationReasonSchema,
+  ApplicationStatusSchema,
+  StatusTokenSchema,
+} from './registration.js';
 import { MAX_OPTION_REFS, OptionRefSchema } from './template.js';
 
 export const SIM_DEFAULT_PORT = 8700;
-export const SIM_STATUS_FORMAT = 'vs-sim-status/v1';
+// v2 (hosting phase): no enrollment codes in the status any more; mode, access and limits added.
+export const SIM_STATUS_FORMAT = 'vs-sim-status/v2';
+export const SIM_GRANT_FORMAT = 'vs-sim-grant/v1';
+export const SIM_MY_CODE_FORMAT = 'vs-sim-my-code/v1';
+
+/** Every /sim route (the path the simulator serves and the website requests, after the origin). */
+export const SIM_PATHS = {
+  status: '/sim/status',
+  randomize: '/sim/randomize',
+  register: '/sim/register',
+  approvePending: '/sim/approve-pending',
+  myCode: '/sim/my-code',
+  becomeRegistrar: '/sim/become-registrar',
+  becomeAdmin: '/sim/become-admin',
+} as const;
+
+/**
+ * 'local': `npm run demo`, loopback-only gate for the dev origin, no CORS, no rate limits.
+ * 'public': `npm run host`, the production origin through the front proxy, CORS for that origin,
+ * per-client limits keyed by the cf-connecting-ip the proxy sets (hosting spec 4).
+ */
+export const SimModeSchema = z.enum(['local', 'public']);
+
+/** A fixed-window limit as the status shows it: at most `max` per `windowS` seconds. */
+export const SimRateSchema = z.strictObject({
+  max: z.int().min(1),
+  windowS: z.int().min(1),
+});
+
+/** The public mode's limits (hosting spec 4.5). The local mode enforces only SIM_GRANTS_TOTAL. */
+export const SIM_PUBLIC_LIMITS = {
+  statusPerClient: { max: 1200, windowS: 600 }, // GET /sim/status
+  jobsPerClient: { max: 10, windowS: 600 }, // job starts of any kind
+  randomizePerClient: { max: 4, windowS: 3600 },
+  randomizeGlobal: { max: 12, windowS: 3600 }, // all clients together
+  grantsPerClient: { max: 5, windowS: 3600 }, // become-registrar + become-admin together
+  grantsGlobal: { max: 60, windowS: 3600 },
+  myCodePerClient: { max: 30, windowS: 600 },
+} as const satisfies Record<string, { max: number; windowS: number }>;
+/** Registrar and admin grants a data folder ever hands out (both modes; persisted in sim-data). */
+export const SIM_GRANTS_TOTAL = 500;
+/** Public mode: trustee folders and popularity files kept for the newest N simulator elections. */
+export const SIM_PUBLIC_KEPT_ELECTIONS = 5;
+
+export const SimLimitsSchema = z.strictObject({
+  statusPerClient: SimRateSchema,
+  jobsPerClient: SimRateSchema,
+  randomizePerClient: SimRateSchema,
+  randomizeGlobal: SimRateSchema,
+  grantsPerClient: SimRateSchema,
+  grantsGlobal: SimRateSchema,
+  myCodePerClient: SimRateSchema,
+  grantsTotal: CountSchema,
+  keptElections: CountSchema,
+});
 export const SIM_MIN_VOTERS_PER_COUNTY = 20;
 export const SIM_MAX_VOTERS_PER_COUNTY = 130;
 export const SIM_POPULATION_PER_VOTER = 20_000;
@@ -68,6 +127,20 @@ export const SimRegisterRequestSchema = z
     message: 'give scale or perCounty, not both',
   });
 export const SimApprovePendingRequestSchema = z.strictObject({});
+/** POST /sim/become-registrar: a new registrar of this county with a one-time bootstrap code. */
+export const SimBecomeRegistrarRequestSchema = z.strictObject({ countyId: TierIdSchema });
+/** POST /sim/become-admin: a new federal election admin with a one-time bootstrap code. */
+export const SimBecomeAdminRequestSchema = z.strictObject({});
+/**
+ * POST /sim/my-code: the applicant's own browser asks for the enrollment code the simulator holds
+ * for its application. The status token proves it is the applicant's: the simulator checks it
+ * with the county's GET /applications/:id/status before it releases anything (hosting spec 4.3).
+ */
+export const SimMyCodeRequestSchema = z.strictObject({
+  countyId: TierIdSchema,
+  applicationId: UuidSchema,
+  statusToken: StatusTokenSchema,
+});
 
 // ---- job results ----
 
@@ -103,7 +176,7 @@ export const SimApprovedApplicationSchema = z.strictObject({
 export const SimApprovePendingResultSchema = z.strictObject({
   kind: z.literal('approve_pending'),
   approved: z.array(SimApprovedApplicationSchema).max(1000),
-  codesIssued: CountSchema, // the codes themselves are in SimStatus.manualCodes
+  codesIssued: CountSchema, // the codes go only to each applicant's browser (POST /sim/my-code)
 });
 export const SimJobResultSchema = z.discriminatedUnion('kind', [
   SimSetupResultSchema,
@@ -152,8 +225,9 @@ export const SimJobViewSchema = z
     if (j.done > j.total) issue(['done'], 'done must not exceed total');
   });
 
-// An enrollment code the simulator issued for an applicant it did NOT create (Patrick's own),
-// shown on the panel until it expires. Held in memory only: never in sim-data, never logged.
+// An enrollment code the simulator issued for an applicant it did NOT create (a person's own, from
+// /register). Held in memory only until it expires: never in sim-data, never logged, never in the
+// status. Released only through POST /sim/my-code to the holder of that application's status token.
 export const SimManualCodeSchema = z.strictObject({
   countyId: TierIdSchema,
   applicationId: UuidSchema,
@@ -161,33 +235,78 @@ export const SimManualCodeSchema = z.strictObject({
   expiresAt: IsoTimestampSchema,
 });
 
-export const SimStatusSchema = z.strictObject({
-  format: z.literal(SIM_STATUS_FORMAT),
-  ready: z.boolean(), // setup done: admin and every county's registrar work
-  setup: z.strictObject({
-    admin: z.boolean(),
-    registrars: z.array(z.strictObject({ countyId: TierIdSchema, ready: z.boolean() })).max(256),
-  }),
-  election: z
-    .strictObject({
-      electionId: ElectionIdSchema, // the newest election the simulator randomized
-      includeOptional: z.array(OptionRefSchema).max(MAX_OPTION_REFS),
-      createdAt: IsoTimestampSchema,
-    })
-    .nullable(),
-  voters: z
-    .array(
-      z.strictObject({
-        countyId: TierIdSchema,
-        defaultTarget: CountSchema, // simVoterTarget(population) with no request options
-        simulated: CountSchema, // voters in sim-data
-        enrolled: CountSchema,
-      }),
-    )
-    .max(256),
-  job: SimJobViewSchema.nullable(), // the running job, else the last finished one since start
-  manualCodes: z.array(SimManualCodeSchema).max(1000), // unexpired only
+/** What the status shows about visitors' registrar and admin grants (counts only, never a code). */
+export const SimAccessSummarySchema = z.strictObject({
+  available: z.boolean(), // false: the simulator has no grant callback (become-* answer 503)
+  registrarGrants: CountSchema, // ever handed out by this data folder
+  adminGrants: CountSchema,
+  remaining: CountSchema, // SIM_GRANTS_TOTAL minus both
 });
+
+export const SimStatusSchema = z
+  .strictObject({
+    format: z.literal(SIM_STATUS_FORMAT),
+    mode: SimModeSchema,
+    ready: z.boolean(), // setup done: admin and every county's registrar work
+    setup: z.strictObject({
+      admin: z.boolean(),
+      registrars: z.array(z.strictObject({ countyId: TierIdSchema, ready: z.boolean() })).max(256),
+    }),
+    election: z
+      .strictObject({
+        electionId: ElectionIdSchema, // the newest election the simulator randomized
+        includeOptional: z.array(OptionRefSchema).max(MAX_OPTION_REFS),
+        createdAt: IsoTimestampSchema,
+      })
+      .nullable(),
+    voters: z
+      .array(
+        z.strictObject({
+          countyId: TierIdSchema,
+          defaultTarget: CountSchema, // simVoterTarget(population) with no request options
+          simulated: CountSchema, // voters in sim-data
+          enrolled: CountSchema,
+        }),
+      )
+      .max(256),
+    job: SimJobViewSchema.nullable(), // the running job, else the last finished one since start
+    // Unexpired enrollment codes held for applicants the simulator did not create. Only the count:
+    // each code goes to its applicant's own browser through POST /sim/my-code.
+    codesWaiting: CountSchema,
+    access: SimAccessSummarySchema,
+    limits: SimLimitsSchema.nullable(), // public mode: the limits in force; local mode: null
+  })
+  .refine((st) => (st.mode === 'public') === (st.limits !== null), {
+    path: ['limits'],
+    message: 'limits are shown exactly in public mode',
+  });
+
+/** 201 answer of become-registrar / become-admin: shown once to the requester, never stored. */
+export const SimAccessGrantSchema = z.strictObject({
+  format: z.literal(SIM_GRANT_FORMAT),
+  role: z.enum(['registrar', 'admin']),
+  tierId: TierIdSchema, // the county, or the federal tier id for an admin
+  principalId: UuidSchema, // the new account: every later action of it is recorded under it
+  code: EnrollmentCodeSchema, // one-time bootstrap code, XXXX-XXXX-XXXX
+  expiresAt: IsoTimestampSchema,
+});
+
+/** 200 answer of POST /sim/my-code. */
+export const SimMyCodeResponseSchema = z
+  .strictObject({
+    format: z.literal(SIM_MY_CODE_FORMAT),
+    countyId: TierIdSchema,
+    applicationId: UuidSchema,
+    status: ApplicationStatusSchema, // what the county answered just now
+    // null: no unexpired code is held for this application (or it is not registered)
+    enrollmentCode: z
+      .strictObject({ code: EnrollmentCodeSchema, expiresAt: IsoTimestampSchema })
+      .nullable(),
+  })
+  .refine((r) => r.enrollmentCode === null || r.status === 'registered', {
+    path: ['enrollmentCode'],
+    message: 'a code is released only for a registered application',
+  });
 
 export type SimJobKind = z.infer<typeof SimJobKindSchema>;
 export type SimJobState = z.infer<typeof SimJobStateSchema>;
@@ -195,6 +314,15 @@ export type SimError = z.infer<typeof SimErrorSchema>;
 export type SimRandomizeRequest = z.infer<typeof SimRandomizeRequestSchema>;
 export type SimRegisterRequest = z.infer<typeof SimRegisterRequestSchema>;
 export type SimApprovePendingRequest = z.infer<typeof SimApprovePendingRequestSchema>;
+export type SimBecomeRegistrarRequest = z.infer<typeof SimBecomeRegistrarRequestSchema>;
+export type SimBecomeAdminRequest = z.infer<typeof SimBecomeAdminRequestSchema>;
+export type SimMyCodeRequest = z.infer<typeof SimMyCodeRequestSchema>;
+export type SimMode = z.infer<typeof SimModeSchema>;
+export type SimRate = z.infer<typeof SimRateSchema>;
+export type SimLimits = z.infer<typeof SimLimitsSchema>;
+export type SimAccessSummary = z.infer<typeof SimAccessSummarySchema>;
+export type SimAccessGrant = z.infer<typeof SimAccessGrantSchema>;
+export type SimMyCodeResponse = z.infer<typeof SimMyCodeResponseSchema>;
 export type SimSetupResult = z.infer<typeof SimSetupResultSchema>;
 export type SimRandomizeResult = z.infer<typeof SimRandomizeResultSchema>;
 export type SimRegisterCounty = z.infer<typeof SimRegisterCountySchema>;

@@ -9,6 +9,7 @@ import {
   SAMPLE_KINDS,
   sampleIndexFor,
 } from '../src/lib/samples.js';
+import { reasonHint } from '../src/lib/messages.js';
 import { cfg } from './helpers.js';
 
 describe('sample identities', () => {
@@ -83,6 +84,18 @@ describe('sample identities', () => {
     for (let i = 0; i < 20; i++) {
       const n = randomSampleIndex();
       assert.ok(Number.isSafeInteger(n) && n >= 0);
+    }
+  });
+});
+
+describe('already_registered on the shared demo (review F3)', () => {
+  it('tells the applicant that a sample may have been used by someone else', () => {
+    const hint = reasonHint('already_registered');
+    assert.ok(hint !== null);
+    assert.match(hint, /shares the same samples/);
+    assert.match(hint, /Pick another sample/);
+    for (const other of [null, 'dmv_no_match', 'same_name_and_dob', 'other'] as const) {
+      assert.equal(reasonHint(other), null, String(other));
     }
   });
 });

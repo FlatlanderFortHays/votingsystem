@@ -1,6 +1,8 @@
 // The simulator against the six real fixture tiers (Phase 4a spec 7.7): first-run setup from
 // bootstrap codes, Simulate registration with perCounty 2 and a top-up to 3, Approve pending
-// for an application the simulator did not create, and the repair of what a stopped run leaves
+// for an application the simulator did not create (its code reaches only the holder of the
+// status token, through POST /sim/my-code), Become a registrar, and the repair of what a stopped
+// run leaves
 // behind (a simulated application whose answer was lost; a passkey the county holds but sim-data
 // never saved), all over the tiers' public HTTP APIs with their own background sync loops. The randomize flow is in randomize.test.ts (a stub federal)
 // and the integrator's simulator.e2e.test.ts. Only ever runs on the throwaway `npm test` cluster.
@@ -14,7 +16,10 @@ import {
   ApplicationCreatedSchema,
   IDENTITY_FIELDS,
   listCountyIds,
+  RegistrarQueueSchema,
+  SimAccessGrantSchema,
   SimJobViewSchema,
+  SimMyCodeResponseSchema,
   SimStatusSchema,
   type IdentityInput,
   type SimJobView,
@@ -39,7 +44,8 @@ let base: string;
 let dirs: TempRoot;
 const logs: string[] = [];
 const bootstrapCodes: string[] = [];
-const secretsSeen: string[] = []; // codes handed to the test, never to be logged
+const secretsSeen: string[] = []; // codes and tokens handed to the test, never to be logged
+const ENROLLMENT_CODE_RE = /[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}/;
 
 async function post(path: string, body: unknown): Promise<{ status: number; json: unknown }> {
   const res = await fetch(`${base}${path}`, {
@@ -96,6 +102,17 @@ describe(
               bootstrapCodes.push(code);
               return code;
             },
+          },
+          // Visitors' grants: a new principal per call, exactly like admin:bootstrap.
+          access: {
+            admin: async () => ({
+              ...(await c.bootstrapAdmin()),
+              expiresAt: new Date(Date.now() + 900_000),
+            }),
+            registrar: async (countyId) => ({
+              ...(await c.bootstrapRegistrar(countyId)),
+              expiresAt: new Date(Date.now() + 900_000),
+            }),
           },
           tierBaseUrl: (id) => c.baseUrl(id),
           log: (level, message, data) =>
@@ -208,13 +225,14 @@ describe(
       }
     });
 
-    it('Approve pending approves a person’s own application and shows its enrollment code', async () => {
+    it('Approve pending approves a person’s own application; only its status token gets the code', async () => {
       const layout = layoutOfCounty(c.cfg, 'pine');
       const res = await c.request('pine', 'POST', '/applications', {
         body: { countyId: 'pine', identity: plain(regularIdentity(layout, 'pine', 5)) },
       });
       assert.equal(res.status, 201);
       const manual = ApplicationCreatedSchema.parse(res.body);
+      secretsSeen.push(manual.statusToken);
 
       const job = await runJob('/sim/approve-pending', {});
       assert.equal(job.result?.kind, 'approve_pending');
@@ -225,12 +243,37 @@ describe(
       );
       assert.equal(result.codesIssued, 1);
 
-      const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status`)).json());
-      assert.equal(status.manualCodes.length, 1);
-      const entry = status.manualCodes[0];
+      // The status holds only the count, never the code.
+      const statusText = await (await fetch(`${base}/sim/status`)).text();
+      const status = SimStatusSchema.parse(JSON.parse(statusText));
+      assert.equal(status.codesWaiting, 1);
+      assert.equal(ENROLLMENT_CODE_RE.test(statusText), false);
+      assert.equal(statusText.includes('manualCodes'), false);
+
+      // Another well-formed token, or the right token for another county: nothing.
+      const wrongToken = manual.statusToken.startsWith('A')
+        ? `B${manual.statusToken.slice(1)}`
+        : `A${manual.statusToken.slice(1)}`;
+      for (const body of [
+        { countyId: 'pine', applicationId: manual.applicationId, statusToken: wrongToken },
+        { countyId: 'cedar', applicationId: manual.applicationId, statusToken: manual.statusToken },
+      ]) {
+        const refused = await post('/sim/my-code', body);
+        assert.equal(refused.status, 404, JSON.stringify(refused.json));
+        assert.equal((refused.json as { error?: string }).error, 'not_found');
+      }
+      // The applicant's own status token: the code.
+      const mine = await post('/sim/my-code', {
+        countyId: 'pine',
+        applicationId: manual.applicationId,
+        statusToken: manual.statusToken,
+      });
+      assert.equal(mine.status, 200, JSON.stringify(mine.json));
+      const answer = SimMyCodeResponseSchema.parse(mine.json);
+      assert.equal(answer.status, 'registered');
+      assert.equal(answer.applicationId, manual.applicationId);
+      const entry = answer.enrollmentCode;
       assert.ok(entry);
-      assert.equal(entry.countyId, 'pine');
-      assert.equal(entry.applicationId, manual.applicationId);
       secretsSeen.push(entry.code);
 
       // The person enrolls a passkey of their own with that code.
@@ -260,6 +303,59 @@ describe(
         ),
         4,
       );
+    });
+
+    it('Become a registrar: a new registrar of pine with a one-time code, never in the status', async () => {
+      const res = await post('/sim/become-registrar', { countyId: 'pine' });
+      assert.equal(res.status, 201, JSON.stringify(res.json));
+      const grant = SimAccessGrantSchema.parse(res.json);
+      secretsSeen.push(grant.code);
+      assert.equal(grant.role, 'registrar');
+      assert.equal(grant.tierId, 'pine');
+      const unknown = await post('/sim/become-registrar', { countyId: 'nowhere' });
+      assert.equal(unknown.status, 400);
+      assert.equal((unknown.json as { error?: string }).error, 'unknown_county');
+
+      // The visitor enrolls a passkey of their own and works as pine's registrar.
+      const va = new VirtualAuthenticator({ origin: WEB_ORIGIN, rpId: 'localhost' });
+      const client = createTierClient({
+        baseUrl: c.baseUrl,
+        timeoutMs: 10_000,
+        origin: WEB_ORIGIN,
+      });
+      const signal = new AbortController().signal;
+      const enrolled = await enrollWithCode(client, 'pine', va, grant.code, signal);
+      assert.equal(enrolled.role, 'registrar');
+      const login = await loginWith(client, 'pine', va, signal);
+      assert.equal(login.session.role, 'registrar');
+      secretsSeen.push(login.token);
+      const queue = await client.call(
+        'pine',
+        {
+          method: 'GET',
+          path: '/registrar/queue',
+          token: login.token,
+          schema: RegistrarQueueSchema,
+        },
+        signal,
+      );
+      assert.equal(queue.countyId, 'pine');
+      // The new principal is the one the grant named; the status shows only the counts.
+      const rows = await c.sql<{ role: string }>(
+        'pine',
+        `SELECT role FROM principals WHERE id = '${grant.principalId}'`,
+      );
+      assert.deepEqual(rows, [{ role: 'registrar' }]);
+      const statusText = await (await fetch(`${base}/sim/status`)).text();
+      assert.equal(statusText.includes(grant.code), false);
+      const status = SimStatusSchema.parse(JSON.parse(statusText));
+      assert.deepEqual(status.access, {
+        available: true,
+        registrarGrants: 1,
+        adminGrants: 0,
+        remaining: 499,
+      });
+      assert.ok(logs.some((l) => l.includes('access granted') && l.includes(grant.principalId)));
     });
 
     it('a stopped run is repaired: a lost application and an unsaved passkey', async () => {

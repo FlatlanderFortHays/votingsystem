@@ -5,11 +5,15 @@
 // trustee key or drops a requested optional option is refused and the election is never opened,
 // and so is one that shows a state or county another manifest (equivocation), or one whose
 // followers never confirm the manifest.
+// Public mode (hosting spec 4.6) adds a 13th step: the previous OPEN simulator elections are closed
+// and the trustee folders and popularity files beyond the newest five are pruned, only for
+// elections federal reports as not OPEN and only inside the trustees folder. A 409 election_limit
+// from federal fails the job with that code.
 // The real-cluster run is the integrator's simulator.e2e.test.ts.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { access, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { generateTrusteeKey } from '@vs/crypto/ballot';
 import {
@@ -31,14 +35,22 @@ import {
   type ElectionRecord,
   type JurisdictionsConfig,
   type OptionRef,
+  type SimMode,
   type SignedElectionRecord,
   type SignedManifest,
   type TrusteePublicKeyWire,
 } from '@vs/shared';
 import { TEST_CONFIG_PATH } from '@vs/shared/node';
-import { SimElectionFileSchema, SimStore } from '../src/index.js';
-import { followerVerdict } from '../src/randomize.js';
-import { fixtureConfig, startTestSim, tempRoot, type TestSim } from './helpers.js';
+import { SimElectionFileSchema, SimStateFileSchema, SimStore } from '../src/index.js';
+import { followerVerdict, prunableTrusteeDir } from '../src/randomize.js';
+import {
+  fixtureConfig,
+  publicRequest,
+  startTestSim,
+  tempRoot,
+  testClock,
+  type TestSim,
+} from './helpers.js';
 
 const NOW = new Date('2026-12-01T10:20:30.000Z');
 const BASE_ID = 'sim-20261201-102030';
@@ -55,6 +67,9 @@ interface StubOptions {
   lagging?: ReadonlySet<string>; // followers that hold the manifest but never reach OPEN
   silent?: ReadonlySet<string>; // followers that never sync anything
   equivocate?: ReadonlySet<string>; // followers that federal gave another manifest
+  rpId?: string; // the RP ID in the stub's passkey options (default localhost)
+  refuseClose?: ReadonlySet<string>; // elections federal refuses to close (409 wrong_state)
+  electionLimit?: number; // federal holds at most this many elections (409 election_limit)
 }
 
 const OTHER_MANIFEST_HASH = bytesToB64u(new Uint8Array(32).fill(7));
@@ -87,6 +102,7 @@ function stubWorld(options: StubOptions = {}) {
     e.detail.state = record.to;
   };
 
+  const rpId = options.rpId ?? 'localhost';
   const fetchStub: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     const [, tierId, ...rest] = url.pathname.split('/');
@@ -136,7 +152,7 @@ function stubWorld(options: StubOptions = {}) {
         via: 'bootstrap_code',
         options: {
           challenge: b64(1).slice(0, 43),
-          rp: { name: 'VotingSystem', id: 'localhost' },
+          rp: { name: 'VotingSystem', id: rpId },
           user: { id: 'dXNlcg', name: 'federal-admin-test', displayName: 'Federal' },
           pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
         },
@@ -154,7 +170,7 @@ function stubWorld(options: StubOptions = {}) {
     if (path === '/login/options') {
       return json(200, {
         challengeId: randomUUID(),
-        options: { challenge: b64(2).slice(0, 43), rpId: 'localhost' },
+        options: { challenge: b64(2).slice(0, 43), rpId },
       });
     }
     if (path === '/login/verify') {
@@ -175,6 +191,9 @@ function stubWorld(options: StubOptions = {}) {
     if (method === 'POST' && path === '/elections') {
       const electionId = body.electionId as string;
       if (elections.has(electionId)) return err(409, 'election_exists');
+      if (options.electionLimit !== undefined && elections.size >= options.electionLimit) {
+        return err(409, 'election_limit');
+      }
       const e: StubElection = {
         detail: {
           electionId,
@@ -198,6 +217,11 @@ function stubWorld(options: StubOptions = {}) {
       advance(e, null);
       elections.set(electionId, e);
       return json(201, e.detail);
+    }
+    const one = /^\/elections\/([a-z0-9-]+)$/.exec(path);
+    if (method === 'GET' && one !== null) {
+      const e = elections.get(one[1] as string);
+      return e === undefined ? err(404, 'unknown_election') : json(200, e.detail);
     }
     const m = /^\/elections\/([a-z0-9-]+)\/([a-z-]+)$/.exec(path);
     const e = m === null ? undefined : elections.get(m[1] as string);
@@ -233,6 +257,13 @@ function stubWorld(options: StubOptions = {}) {
       case 'open':
         advance(e, e.detail.manifestHash);
         return json(200, e.detail);
+      case 'close':
+        if (body.confirm !== true) return err(400, 'bad_request');
+        if (e.detail.state !== 'OPEN' || options.refuseClose?.has(e.detail.electionId)) {
+          return err(409, 'wrong_state');
+        }
+        advance(e, e.detail.manifestHash);
+        return json(200, e.detail);
       default:
         return err(404, 'not_found');
     }
@@ -247,17 +278,20 @@ function scripted(first: readonly number[]): () => number {
   return () => (i < first.length ? (first[i++] as number) : 0.5);
 }
 
-async function randomize(t: TestSim) {
-  const res = await t.sim.app.inject({
-    method: 'POST',
-    url: '/sim/randomize',
-    headers: {
-      host: `127.0.0.1:${t.port}`,
-      origin: 'http://localhost:5173',
-      'content-type': 'application/json',
-    },
-    payload: '{}',
-  });
+async function randomize(t: TestSim, mode: SimMode = 'local', client = 1) {
+  const res =
+    mode === 'public'
+      ? await publicRequest(t, { method: 'POST', path: '/sim/randomize', body: {}, client })
+      : await t.sim.app.inject({
+          method: 'POST',
+          url: '/sim/randomize',
+          headers: {
+            host: `127.0.0.1:${t.port}`,
+            origin: 'http://localhost:5173',
+            'content-type': 'application/json',
+          },
+          payload: '{}',
+        });
   assert.equal(res.statusCode, 202, res.body);
   await t.sim.idle();
   const job = t.sim.status().job;
@@ -306,6 +340,7 @@ describe('Randomize election (stub federal)', () => {
       const followers = listTiers(world.cfg).filter((x) => x.kind !== 'federal').length;
       assert.deepEqual(result.followers, { open: followers, total: followers });
       assert.equal(job.done, job.total);
+      assert.equal(job.total, 12); // local mode: no closing step
 
       // The admin's calls, in order (setup first: enroll and log in).
       const admin = world.calls.filter((c) => c.startsWith('federal '));
@@ -515,6 +550,141 @@ describe('Randomize election (stub federal)', () => {
       }
     } finally {
       await dirs.remove();
+    }
+  });
+});
+
+describe('Randomize election in public mode (stub federal)', () => {
+  it('closes the previous OPEN simulator elections and prunes beyond the newest five', async () => {
+    const cfg = fixtureConfig();
+    const clock = testClock(NOW);
+    const ids = Array.from({ length: 7 }, (_, i) => `sim-20261201-1020${String(30 + i)}`);
+    // Federal refuses to close the second election: it stays OPEN and must never be pruned.
+    const world = stubWorld({
+      rpId: cfg.web.production.rpId,
+      refuseClose: new Set([ids[1] as string]),
+    });
+    const t = await startTestSim({
+      mode: 'public',
+      cfg: world.cfg,
+      fetch: world.fetch,
+      tierBaseUrl: (id) => `http://stub.invalid/${id}`,
+      bootstrap: { admin: async () => 'AAAA-BBBB-CCCC', registrar: async () => 'AAAA-BBBB-CCCC' },
+      now: clock.now,
+      random: scripted([0.9]),
+      followTimeoutMs: 300,
+    });
+    try {
+      for (const [i, id] of ids.entries()) {
+        // One visitor may randomize 4 times an hour: seven different visitors.
+        const job = await randomize(t, 'public', i + 1);
+        assert.equal(job.state, 'succeeded', JSON.stringify(job.error));
+        assert.equal(SimRandomizeResultSchema.parse(job.result).electionId, id);
+        assert.equal(job.total, 13);
+        assert.equal(job.done, 13);
+        if (i > 0) {
+          // The step that closed the previous one ran as the admin, with confirm.
+          assert.ok(world.calls.includes(`federal POST /elections/${ids[i - 1] as string}/close`));
+        }
+        clock.advance(1000);
+      }
+      const state = (id: string): string | undefined => world.elections.get(id)?.detail.state;
+      assert.deepEqual(ids.map(state), [
+        'CLOSED',
+        'OPEN',
+        'CLOSED',
+        'CLOSED',
+        'CLOSED',
+        'CLOSED',
+        'OPEN',
+      ]);
+      // Kept: the newest five, and the one still OPEN; pruned: the first (CLOSED, beyond five).
+      const files = (await new SimStore(t.dirs.dataDir).listElections()).map((f) => f.electionId);
+      assert.deepEqual(files.sort(), ids.slice(1).sort());
+      const folders = (await readdir(t.dirs.trusteesDir)).sort();
+      assert.deepEqual(folders, ids.slice(1).sort());
+      assert.ok(
+        t.logs.some((l) => l.includes('election files pruned') && l.includes(ids[0] as string)),
+      );
+      assert.ok(
+        t.logs.some(
+          (l) =>
+            l.includes('previous election not closed') &&
+            l.includes(ids[1] as string) &&
+            l.includes('wrong_state'),
+        ),
+      );
+      // The simulator's admin passkey is bound to the production RP ID.
+      const stateFile = SimStateFileSchema.parse(
+        JSON.parse(await readFile(join(t.dirs.dataDir, 'state.json'), 'utf8')),
+      );
+      assert.deepEqual(
+        stateFile.admin?.credentials.map((c) => c.rpId),
+        [cfg.web.production.rpId],
+      );
+      const status = t.sim.status();
+      assert.equal(status.mode, 'public');
+      assert.equal(status.election?.electionId, ids[6]);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('a trustee folder is deleted only for a simulator id strictly inside the trustees folder', async () => {
+    const dirs = await tempRoot();
+    try {
+      const root = dirs.trusteesDir;
+      assert.equal(
+        prunableTrusteeDir(root, 'sim-20261201-102030'),
+        resolve(root, 'sim-20261201-102030'),
+      );
+      for (const id of [
+        'general-2026',
+        'sim',
+        '..',
+        'sim-../x',
+        'sim-a/b',
+        'sim-a\\b',
+        '',
+        'Sim-1',
+      ]) {
+        assert.equal(prunableTrusteeDir(root, id), null, id);
+      }
+      // Something outside the folder survives a public-mode prune of an odd id.
+      const outside = join(dirs.root, 'keep-me');
+      await mkdir(outside, { recursive: true });
+      assert.equal(prunableTrusteeDir(root, '../keep-me'), null);
+      await access(outside);
+    } finally {
+      await dirs.remove();
+    }
+  });
+
+  it('federal at its election limit fails the job with election_limit (both modes)', async () => {
+    for (const mode of ['local', 'public'] as const) {
+      const cfg = fixtureConfig();
+      const world = stubWorld({
+        electionLimit: 0,
+        rpId: mode === 'public' ? cfg.web.production.rpId : 'localhost',
+      });
+      const t = await startTestSim({
+        mode,
+        cfg: world.cfg,
+        fetch: world.fetch,
+        tierBaseUrl: (id) => `http://stub.invalid/${id}`,
+        bootstrap: { admin: async () => 'AAAA-BBBB-CCCC', registrar: async () => 'AAAA-BBBB-CCCC' },
+        now: () => NOW,
+        random: scripted([0.9]),
+      });
+      try {
+        const job = await randomize(t, mode);
+        assert.equal(job.state, 'failed', mode);
+        assert.equal(job.error?.code, 'election_limit', mode);
+        assert.match(job.error?.message ?? '', /most elections this demo allows/);
+        assert.equal(world.elections.size, 0);
+      } finally {
+        await t.close();
+      }
     }
   });
 });

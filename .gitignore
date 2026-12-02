@@ -31,3 +31,6 @@ Final Project*.pdf
 /demo-data/
 # Simulator state: its own passkeys, simulated voters, popularity settings (DESIGN 9, 20)
 /sim-data/
+# Hosted demo (npm run host): its own embedded PostgreSQL, passwords, simulator state and trustee
+# shares, all under one folder (hosting spec 2.3)
+/host-data/

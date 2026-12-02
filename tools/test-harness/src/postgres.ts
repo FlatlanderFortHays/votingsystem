@@ -48,6 +48,10 @@ export interface LocalPostgres {
   superuserUrl(database?: string): string;
   /** The last 500 log lines, for start-up error reports. */
   recentLog(): string[];
+  /** Resolves when the server process exits, for whatever reason: stop(), a crash, an OOM kill.
+   *  A long-running owner (the hosted demo) watches it to stop everything rather than run on with
+   *  a dead database. */
+  readonly exited: Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -170,6 +174,12 @@ export async function startLocalPostgres(options: LocalPostgresOptions): Promise
     );
   }
 
+  // embedded-postgres's private `process` field (the version is pinned exactly; see stopCluster).
+  const child = (cluster as unknown as { process?: ChildProcess }).process;
+  const exited =
+    child === undefined || child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => child.once('exit', () => resolve()));
   let stopping: Promise<void> | null = null;
   return {
     host: LOOPBACK,
@@ -177,6 +187,7 @@ export async function startLocalPostgres(options: LocalPostgresOptions): Promise
     superuserUrl: (database = 'postgres') =>
       connectionUrl(SUPERUSER, options.superuserPassword, LOOPBACK, options.port, database),
     recentLog,
+    exited,
     stop: () => {
       stopping ??= stopCluster(cluster, options, record);
       return stopping;

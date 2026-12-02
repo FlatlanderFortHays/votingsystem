@@ -4,7 +4,12 @@ import type { ElectionSummary } from '@vs/shared';
 import { useApp } from './app-context.js';
 import { useQueryParam } from './router.js';
 import { STATE_LABELS, type FederalVerification } from './lib/election.js';
-import { countyChoices, isTierDeployed, NOT_DEPLOYED_MESSAGE } from './lib/tiers.js';
+import {
+  countyChoices,
+  isTierDeployed,
+  NOT_DEPLOYED_MESSAGE,
+  WRONG_SITE_MESSAGE,
+} from './lib/tiers.js';
 
 /** The selected county, kept in the `?county=` query parameter so links can carry it. */
 export function useCounty(): [string, (countyId: string) => void] {
@@ -88,18 +93,28 @@ export function ErrorAlert({ message }: { message: string | null }) {
   );
 }
 
-/** Shown instead of a page's actions when the county's tier has no public URL yet. */
+/** Shown instead of a page's actions when this build cannot reach the tier servers. */
 export function NotDeployedNotice() {
+  const { target } = useApp();
+  if (target.siteUrl !== undefined) {
+    return (
+      <Alert tone="warning" title="Open the demo at its own address">
+        <p>
+          {WRONG_SITE_MESSAGE} <a href={target.siteUrl}>{target.siteUrl}</a>
+        </p>
+      </Alert>
+    );
+  }
   return (
-    <Alert tone="warning" title="Not available on the public site yet">
+    <Alert tone="warning" title="Not available in this build of the site">
       <p>{NOT_DEPLOYED_MESSAGE}</p>
     </Alert>
   );
 }
 
 export function useTierDeployed(tierId: string): boolean {
-  const { cfg, mode } = useApp();
-  return isTierDeployed(cfg, tierId, mode);
+  const { cfg, target } = useApp();
+  return isTierDeployed(cfg, tierId, target);
 }
 
 export function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {

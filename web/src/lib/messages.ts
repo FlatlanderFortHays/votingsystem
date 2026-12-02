@@ -51,13 +51,57 @@ const API_MESSAGES: Record<string, string> = {
     "The federal tier's config is missing a tier public key, so the manifest cannot be built.",
   unknown_optional_option:
     'The federal tier does not know one of the chosen optional ballot options. Reload the page.',
-  // the local simulator (test controls)
-  job_running: 'The simulator is already running a job. Wait for it to finish.',
+  // hosted demo bounds (hosting spec 3.5, 3.6)
+  election_limit:
+    'This demo already holds the most elections it allows (elections made on the website have a ' +
+    'smaller share; Randomize election in the test controls keeps its own). The operator can ' +
+    'reset the demo.',
+  reserved_election_id:
+    'Election ids starting with "sim-" belong to the simulator on this demo. Choose another id.',
+  application_limit:
+    'This demo county already holds the most applications it allows. The operator can reset ' +
+    'the demo.',
+  // the simulator (test controls; hosting spec 4.7)
+  job_running:
+    'The simulator is already running a job (perhaps started by someone else). Wait for it to ' +
+    'finish.',
   forbidden_origin:
-    'The simulator only accepts requests from the local website. Open the site at ' +
-    'http://localhost:5173.',
-  forbidden_host: 'The simulator refused this request. Open the site at http://localhost:5173.',
+    "The simulator only accepts requests from this demo's own website (locally " +
+    'http://localhost:5173).',
+  forbidden_host:
+    "The simulator refused this request. Open this demo's own website (locally " +
+    'http://localhost:5173).',
+  cors_forbidden: "The simulator only accepts requests from this demo's own website.",
+  client_ip_required:
+    "The request did not arrive through the demo's front door, so it was refused. Reload the " +
+    'page and try again.',
+  unknown_county: 'The simulator does not know this county. Reload the page.',
+  grant_limit:
+    'This demo has handed out all the registrar and admin accounts it allows. The operator can ' +
+    'reset the demo.',
+  grants_unavailable: 'This simulator cannot create registrar or admin accounts.',
+  tier_unavailable:
+    'The county server could not be reached to check your application. Try again in a moment.',
+  // the hosted demo's front proxy (hosting spec 2.5)
+  method_not_allowed: 'The server does not accept this kind of request.',
+  payload_too_large: 'The request was too large.',
+  expectation_failed: 'The server refused the request.',
+  upstream_unavailable: 'The demo server behind the website is not answering. Try again soon.',
+  upstream_timeout: 'The demo server took too long to answer. Try again in a moment.',
+  sim_unavailable: 'The demo runs without its simulator right now, so the test controls are off.',
+  busy: 'The demo server is busy. Try again in a moment.',
+  request_timeout: 'The request took too long to arrive. Check your connection and try again.',
+  storage_full:
+    'The demo server is low on storage, so it accepts no changes until the operator resets it. ' +
+    'Reading still works.',
 };
+
+/** "42 seconds", "1 minute", "about 59 minutes" (retry-after is in whole seconds). */
+export function waitText(seconds: number): string {
+  if (seconds < 120) return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  const minutes = Math.ceil(seconds / 60);
+  return `about ${minutes} minutes`;
+}
 
 /** Codes whose server message carries the useful detail (it is shown, escaped, as text). */
 const SERVER_DETAIL_CODES: ReadonlySet<string> = new Set(['trustees_missing']);
@@ -99,7 +143,7 @@ export function describeError(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 429 || err.code === 'rate_limited') {
       return err.retryAfterSeconds !== null
-        ? `Too many attempts. Please wait ${err.retryAfterSeconds} seconds and try again.`
+        ? `Too many attempts. Please wait ${waitText(err.retryAfterSeconds)} and try again.`
         : 'Too many attempts. Please wait a few minutes and try again.';
     }
     if (SERVER_DETAIL_CODES.has(err.code)) {
@@ -140,8 +184,7 @@ export const STATUS_EXPLANATIONS: Record<ApplicationStatus, string> = {
   pending_federal:
     'The state accepted the registration and is waiting for the federal duplicate check. This is ' +
     'retried automatically.',
-  registered:
-    'You are registered. Your registrar gives you a one-time enrollment code to create a passkey.',
+  registered: 'You are registered. A one-time enrollment code lets you create a passkey.',
   pending_review:
     'The registration needs a human review before it can continue. No enrollment code can be ' +
     'issued until then.',
@@ -164,4 +207,18 @@ export const REASON_TEXT: Record<ApplicationReason, string> = {
 
 export function reasonText(reason: ApplicationReason | null): string | null {
   return reason === null ? null : REASON_TEXT[reason];
+}
+
+/**
+ * What the applicant can do next, where the reason alone would look like a bug (review F3): every
+ * visitor of the shared demo draws from the same sample identities, so a sample may already have
+ * been registered by someone else.
+ */
+export function reasonHint(reason: ApplicationReason | null): string | null {
+  if (reason !== 'already_registered') return null;
+  return (
+    'If you used a sample identity: everyone using this demo shares the same samples, so ' +
+    'someone (perhaps you, earlier) has already registered this one. Pick another sample and ' +
+    'apply again.'
+  );
 }

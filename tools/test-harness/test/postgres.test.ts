@@ -1,8 +1,8 @@
 // LocalPostgres.stop() when PostgreSQL has already exited on its own (Ctrl+C in a console reaches
 // postgres directly; or it crashed): stop() must still resolve at once, and a throwaway cluster's
 // data folder must still be deleted. embedded-postgres's own stop() waits for an 'exit' event that
-// already fired, so without the check it never resolves. Temp folders and free ports on 127.0.0.1
-// only.
+// already fired, so without the check it never resolves. `exited` resolves then too (the hosted
+// demo stops everything on it). Temp folders and free ports on 127.0.0.1 only.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -77,8 +77,16 @@ describe('LocalPostgres.stop() after PostgreSQL exited on its own', () => {
           persistent,
           maxConnections: 10,
         });
+        // `exited` (the hosted demo watches it): pending while the server runs, then resolved.
+        let exited = false;
+        void server.exited.then(() => {
+          exited = true;
+        });
+        await new Promise((r) => setTimeout(r, 100));
+        assert.equal(exited, false, 'exited resolved while the server runs');
         const pid = await killPostmaster(dataDir);
         await waitUntil(() => !alive(pid), 30_000);
+        await waitUntil(() => exited, 30_000);
         // Let the child's 'exit' event fire before stop() is called.
         await new Promise((r) => setTimeout(r, 200));
         assert.equal(await stopsInTime(server), 'stopped');

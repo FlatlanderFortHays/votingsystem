@@ -4,13 +4,13 @@
 import type { FastifyInstance } from 'fastify';
 import { b64uToBytes, randomBytes } from '@vs/crypto/ledger';
 import {
-  clientKey,
-  enforceRateLimit,
+  clientRateLimiter,
+  enforceClientRateLimit,
   HttpError,
+  isPublicVisitor,
   parseOrBadRequest,
   RATE_LIMITS,
-  RateLimiter,
-  scaledRule,
+  VISITOR_TOTAL_LIMITS,
   withTransaction,
 } from '@vs/server-core';
 import {
@@ -45,12 +45,26 @@ export function registerApplicationRoutes(
   deps: CountyRegistrationDeps,
 ): void {
   const { ctx } = deps;
-  const multiplier = ctx.env.rateLimitMultiplier;
-  const applyLimiter = new RateLimiter(scaledRule(RATE_LIMITS.apply, multiplier));
-  const statusLimiter = new RateLimiter(scaledRule(RATE_LIMITS.applicationStatus, multiplier));
+  // Visitors and local callers (the simulator; hosting spec 3.1) have separate budgets; visitors
+  // of the public site also share one bucket (an application row is never deleted).
+  const applyLimiter = clientRateLimiter(RATE_LIMITS.apply, ctx.env, {
+    visitorTotal: VISITOR_TOTAL_LIMITS.apply,
+  });
+  const statusLimiter = clientRateLimiter(RATE_LIMITS.applicationStatus, ctx.env);
 
   app.post('/applications', async (request, reply): Promise<ApplicationCreated> => {
-    enforceRateLimit(applyLimiter, clientKey(request, ctx.env.webMode));
+    enforceClientRateLimit(applyLimiter, request, ctx.env.webMode);
+    // A visitor of the public site stops at VISITOR_APPLICATION_LIMIT, so the rest of
+    // APPLICATION_LIMIT stays free for the simulator's voters (local class).
+    const visitorLimit = isPublicVisitor(request, ctx.env.webMode)
+      ? ctx.env.visitorApplicationLimit
+      : null;
+    const total = ctx.env.applicationLimit;
+    const byVisitorLimit = visitorLimit !== null && (total === null || visitorLimit < total);
+    const applicationLimit = byVisitorLimit ? visitorLimit : total;
+    const limitText = byVisitorLimit
+      ? `this demo county takes at most ${applicationLimit} applications from the website; the operator can reset the demo`
+      : `this demo county holds at most ${applicationLimit} applications; the operator can reset the demo`;
     const body = parseOrBadRequest(ApplicationRequestSchema, request.body);
     if (body.countyId !== ctx.tier.id) {
       throw new HttpError(400, 'wrong_county', `this is ${ctx.tier.id}, not ${body.countyId}`);
@@ -59,6 +73,16 @@ export function registerApplicationRoutes(
     const token = randomBytes(32);
     const at = ctx.now();
     await withTransaction(ctx.pool, async (client) => {
+      // Bounded storage for the open public demo (hosting spec 3.6). Concurrent applies may
+      // overshoot by at most the pool size; accepted.
+      if (applicationLimit !== null) {
+        const { rows } = await client.query<{ n: number }>(
+          'SELECT count(*)::int AS n FROM applications',
+        );
+        if ((rows[0]?.n ?? 0) >= applicationLimit) {
+          throw new HttpError(409, 'application_limit', limitText);
+        }
+      }
       await insertApplication(client, {
         id,
         countyId: ctx.tier.id,
@@ -87,7 +111,7 @@ export function registerApplicationRoutes(
   });
 
   app.get('/applications/:id/status', async (request): Promise<ApplicationStatusView> => {
-    enforceRateLimit(statusLimiter, clientKey(request, ctx.env.webMode));
+    enforceClientRateLimit(statusLimiter, request, ctx.env.webMode);
     const token = statusTokenFrom(request.headers.authorization);
     const id = applicationIdParam(request.params);
     const row = await loadApplicationByStatusToken(ctx.pool, id, statusTokenHash(token));

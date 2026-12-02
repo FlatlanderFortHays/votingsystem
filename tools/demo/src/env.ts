@@ -2,7 +2,8 @@
 // shell environment it strips everything the launcher strips (database URLs, signing keys, test
 // URLs, K_states) plus VS_CONFIG_PATH and VS_KEYS_DIR, so no shell value can point a tier at
 // another database, config or key. Then it forces the demo's own local database URLs and the dev
-// modes, and sets defaults the shell may override. The demo never reads .env.
+// modes, and sets defaults the shell may override. The demo never reads .env. Hosted mode
+// (hosting spec 2.4) forces production web mode and the hosted bounds instead.
 import { listDatabaseSpecs, connectionUrl } from '@vs/db/plan';
 import { envSuffix, type JurisdictionsConfig } from '@vs/shared';
 
@@ -82,6 +83,44 @@ export function mergedTierEnv(
     ...DEFAULT_TIER_ENV,
     ...strippedEnv(inherited),
     ...FORCED_TIER_ENV,
+    ...databaseUrls,
+  };
+}
+
+// ---- hosted mode (`npm run host`, hosting spec 2.4) ----
+
+/** Forced for every tier in hosted mode: production web identity (the public site's origin and
+ *  RP ID, CORS for it), peers on loopback, the local class's budget for the simulator and peers,
+ *  and the hosted bounds (federal ELECTION_LIMIT, county APPLICATION_LIMIT). Visitors of the
+ *  public site get only part of each (VISITOR_*), so whatever they create, the simulator keeps room
+ *  for 70 Randomize elections and its at most 130 voters per county (SIM_MAX_VOTERS_PER_COUNTY). */
+export const HOSTED_FORCED_TIER_ENV: Readonly<Record<string, string>> = {
+  VS_WEB_MODE: 'production',
+  VS_PEER_MODE: 'dev', // peers stay on loopback http://127.0.0.1:<devPort>
+  LOCAL_RATE_LIMIT_MULTIPLIER: '1000',
+  ELECTION_LIMIT: '90',
+  APPLICATION_LIMIT: '2000',
+  VISITOR_ELECTION_LIMIT: '20',
+  VISITOR_APPLICATION_LIMIT: '1800',
+};
+
+export const HOSTED_DEFAULT_TIER_ENV: Readonly<Record<string, string>> = {
+  LOG_LEVEL: 'warn',
+  REGISTRATION_SYNC_INTERVAL_MS: '1000',
+  ELECTION_SYNC_INTERVAL_MS: '5000',
+};
+
+/** defaults < shell (stripped) < forced < RATE_LIMIT_MULTIPLIER < local DB URLs */
+export function hostedTierEnv(
+  inherited: Readonly<Record<string, string | undefined>>,
+  databaseUrls: Readonly<Record<string, string>>,
+  o: { visitorRateMultiplier: number },
+): Record<string, string> {
+  return {
+    ...HOSTED_DEFAULT_TIER_ENV,
+    ...strippedEnv(inherited),
+    ...HOSTED_FORCED_TIER_ENV,
+    RATE_LIMIT_MULTIPLIER: String(o.visitorRateMultiplier),
     ...databaseUrls,
   };
 }

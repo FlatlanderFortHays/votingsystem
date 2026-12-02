@@ -10,6 +10,7 @@ export type SimErrorCode =
   | 'tier_error'
   | 'trustee_keygen_failed'
   | 'manifest_refused'
+  | 'election_limit' // federal already holds ELECTION_LIMIT elections (hosting spec 4.6)
   | 'interrupted'
   | 'internal';
 

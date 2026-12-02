@@ -1,0 +1,102 @@
+// POST /sim/my-code (hosting spec 4.3): the applicant's own browser asks for the enrollment code
+// Approve pending issued for its application. The simulator holds such codes in memory only and
+// never shows them in the status. It releases one only after the county itself confirmed, with
+// GET /applications/<id>/status and the applicant's status token, that the request comes from
+// whoever holds that token and that the application is registered. The status token passes
+// through transiently: it is never stored, logged or echoed. In public mode the county is asked on
+// the visitor's behalf (their cf-connecting-ip), so it applies that visitor's own status budget and
+// the simulator's local budget stays its own (review F4); the county's 429 is passed on as a 429.
+import {
+  ApplicationStatusViewSchema,
+  listCountyIds,
+  SIM_MY_CODE_FORMAT,
+  SimMyCodeRequestSchema,
+  type ApplicationStatusView,
+  type SimMyCodeResponse,
+} from '@vs/shared';
+import { pruneManualCodes } from './approve.js';
+import type { SimContext } from './context.js';
+import { InterruptedError } from './errors.js';
+import { parseBody, SimHttpError } from './server.js';
+import { TierError } from './tiers.js';
+
+/** One try, 5 s: an interactive request must not sit through the job retry backoff. */
+export const MY_CODE_TIMEOUT_MS = 5_000;
+
+const notFound = (): SimHttpError =>
+  new SimHttpError(404, 'not_found', 'no such application, or the status token does not match');
+const unavailable = (countyId: string): SimHttpError =>
+  new SimHttpError(503, 'tier_unavailable', `${countyId} could not confirm the application now`);
+
+/**
+ * Steps 2-6 of hosting spec 4.3 (the caller applied the per-client limit, step 1). `clientIp`: the
+ * visitor's validated address in public mode (null in local mode). Throws SimHttpError: 400
+ * bad_request / unknown_county, 404 not_found, 429 rate_limited, 503 tier_unavailable.
+ */
+export async function releaseMyCode(
+  sim: SimContext,
+  body: unknown,
+  signal: AbortSignal,
+  clientIp: string | null = null,
+): Promise<SimMyCodeResponse> {
+  const request = parseBody(SimMyCodeRequestSchema, body);
+  if (!listCountyIds(sim.cfg).includes(request.countyId)) {
+    throw new SimHttpError(400, 'unknown_county', `${request.countyId} is not a county here`);
+  }
+  // The county lower-cases application ids; so do the registrar queue and the held codes.
+  const applicationId = request.applicationId.toLowerCase();
+
+  let view: ApplicationStatusView;
+  try {
+    view = await sim.client.call(
+      request.countyId,
+      {
+        method: 'GET',
+        path: `/applications/${applicationId}/status`,
+        token: request.statusToken,
+        schema: ApplicationStatusViewSchema,
+        maxTries: 1,
+        timeoutMs: MY_CODE_TIMEOUT_MS,
+        ...(clientIp !== null ? { clientIp } : {}),
+      },
+      signal,
+    );
+  } catch (error) {
+    if (error instanceof TierError && (error.status === 401 || error.status === 404)) {
+      throw notFound(); // unknown id and wrong token look the same, as at the county
+    }
+    if (error instanceof TierError && error.status === 429 && clientIp !== null) {
+      // The visitor's own status budget at the county (shared with the Register page's checks).
+      throw new SimHttpError(
+        429,
+        'rate_limited',
+        'too many status checks from your address at this county',
+        error.retryAfterMs ?? 60_000,
+      );
+    }
+    if (error instanceof TierError || error instanceof InterruptedError) {
+      throw unavailable(request.countyId); // unreachable, 5xx, 429, an invalid answer, closing
+    }
+    throw error;
+  }
+  if (view.applicationId.toLowerCase() !== applicationId || view.countyId !== request.countyId) {
+    throw notFound();
+  }
+
+  pruneManualCodes(sim);
+  const held = sim.manualCodes.get(applicationId);
+  const release =
+    held !== undefined &&
+    held.countyId === request.countyId &&
+    Date.parse(held.expiresAt) > sim.now().getTime() &&
+    view.status === 'registered';
+  if (release) sim.log('info', 'enrollment code released', { county: request.countyId });
+  return {
+    format: SIM_MY_CODE_FORMAT,
+    countyId: request.countyId,
+    applicationId,
+    status: view.status,
+    // The code stays held until it expires: the applicant may reload the page.
+    enrollmentCode: release ? { code: held.code, expiresAt: held.expiresAt } : null,
+  };
+}

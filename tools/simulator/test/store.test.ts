@@ -9,6 +9,7 @@ import { SimStatusSchema } from '@vs/shared';
 import { PERSISTED_PASSKEY_FORMAT } from '@vs/virtual-authenticator';
 import {
   SIM_ELECTION_FORMAT,
+  SIM_GRANTS_FILE_FORMAT,
   SimDataError,
   SimStore,
   writeJsonAtomic,
@@ -115,6 +116,43 @@ describe('SimStore', () => {
         }
       }
     }
+  });
+
+  it('grants.json holds counts only; deleteElection removes one popularity file', async () => {
+    assert.equal(await store.readGrants(), null);
+    await store.writeGrants({ format: SIM_GRANTS_FILE_FORMAT, registrar: { pine: 2 }, admin: 1 });
+    assert.deepEqual(await store.readGrants(), {
+      format: SIM_GRANTS_FILE_FORMAT,
+      registrar: { pine: 2 },
+      admin: 1,
+    });
+    if (!isWin) assert.equal((await stat(store.grantsPath)).mode & 0o777, 0o600);
+    // Anything but counts is refused, on write and on read.
+    assert.throws(() =>
+      store.writeGrants({
+        format: SIM_GRANTS_FILE_FORMAT,
+        registrar: {},
+        admin: 1,
+        code: 'K7M2-QX9P-4RTV',
+      } as never),
+    );
+    await writeFile(store.grantsPath, '{"format":"vs-sim-grants/v1","registrar":{},"admin":1.5}');
+    await assert.rejects(store.readGrants(), { code: 'sim_data_invalid' });
+
+    for (const id of ['sim-20261201-130000', 'sim-20261201-140000']) {
+      await store.writeElection({
+        format: SIM_ELECTION_FORMAT,
+        electionId: id,
+        createdAt: NOW.toISOString(),
+        includeOptional: [],
+        contests: [],
+      });
+    }
+    await store.deleteElection('sim-20261201-130000');
+    assert.equal(await store.readElection('sim-20261201-130000'), null);
+    assert.ok(await store.readElection('sim-20261201-140000'));
+    await store.deleteElection('sim-20261201-130000'); // already gone: fine
+    assert.throws(() => store.electionPath('../state'));
   });
 
   it('writeJsonAtomic creates its temp file exclusively and replaces the target', async () => {

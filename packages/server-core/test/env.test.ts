@@ -35,6 +35,11 @@ describe('parseServerEnv', () => {
       enrollmentCodeTtlMs: 900_000,
       webauthnChallengeTtlMs: 300_000,
       rateLimitMultiplier: 1,
+      localRateLimitMultiplier: 1,
+      electionLimit: null,
+      applicationLimit: null,
+      visitorElectionLimit: null,
+      visitorApplicationLimit: null,
       registrationSyncEnabled: true,
       registrationSyncIntervalMs: 5_000,
       electionSyncEnabled: true,
@@ -66,6 +71,11 @@ describe('parseServerEnv', () => {
       ENROLLMENT_CODE_TTL_MS: '86400000',
       WEBAUTHN_CHALLENGE_TTL_MS: '3600000',
       RATE_LIMIT_MULTIPLIER: '100000',
+      LOCAL_RATE_LIMIT_MULTIPLIER: '1000',
+      ELECTION_LIMIT: '90',
+      APPLICATION_LIMIT: '2000',
+      VISITOR_ELECTION_LIMIT: '20',
+      VISITOR_APPLICATION_LIMIT: '1800',
       REGISTRATION_SYNC_ENABLED: 'false',
       REGISTRATION_SYNC_INTERVAL_MS: '100',
       ELECTION_SYNC_ENABLED: 'false',
@@ -95,10 +105,47 @@ describe('parseServerEnv', () => {
     assert.equal(env.enrollmentCodeTtlMs, 86_400_000);
     assert.equal(env.webauthnChallengeTtlMs, 3_600_000);
     assert.equal(env.rateLimitMultiplier, 100_000);
+    assert.equal(env.localRateLimitMultiplier, 1000);
+    assert.equal(env.electionLimit, 90);
+    assert.equal(env.applicationLimit, 2000);
+    assert.equal(env.visitorElectionLimit, 20);
+    assert.equal(env.visitorApplicationLimit, 1800);
     assert.equal(env.registrationSyncEnabled, false);
     assert.equal(env.registrationSyncIntervalMs, 100);
     assert.equal(env.electionSyncEnabled, false);
     assert.equal(env.electionSyncIntervalMs, 2_147_483_647);
+  });
+
+  it('LOCAL_RATE_LIMIT_MULTIPLIER defaults to RATE_LIMIT_MULTIPLIER (hosting spec 3.1)', () => {
+    assert.equal(
+      parseServerEnv({ ...BASE, RATE_LIMIT_MULTIPLIER: '7' }).localRateLimitMultiplier,
+      7,
+    );
+    const both = parseServerEnv({
+      ...BASE,
+      RATE_LIMIT_MULTIPLIER: '1',
+      LOCAL_RATE_LIMIT_MULTIPLIER: '1000',
+    });
+    assert.equal(both.rateLimitMultiplier, 1);
+    assert.equal(both.localRateLimitMultiplier, 1000);
+    const empty = parseServerEnv({ ...BASE, ELECTION_LIMIT: '', APPLICATION_LIMIT: '' });
+    assert.equal(empty.electionLimit, null);
+    assert.equal(empty.applicationLimit, null);
+  });
+
+  it('a visitor limit may not exceed its total (hosted bounds, review F1)', () => {
+    assert.throws(
+      () => parseServerEnv({ ...BASE, ELECTION_LIMIT: '90', VISITOR_ELECTION_LIMIT: '91' }),
+      /VISITOR_ELECTION_LIMIT: must be at most ELECTION_LIMIT \(90\), got 91/,
+    );
+    assert.throws(
+      () =>
+        parseServerEnv({ ...BASE, APPLICATION_LIMIT: '2000', VISITOR_APPLICATION_LIMIT: '2001' }),
+      /VISITOR_APPLICATION_LIMIT: must be at most APPLICATION_LIMIT/,
+    );
+    const alone = parseServerEnv({ ...BASE, VISITOR_APPLICATION_LIMIT: '5' });
+    assert.equal(alone.visitorApplicationLimit, 5);
+    assert.equal(alone.applicationLimit, null);
   });
 
   it('treats empty strings as unset', () => {
@@ -155,6 +202,13 @@ describe('parseServerEnv', () => {
     ['WEBAUTHN_CHALLENGE_TTL_MS', '3600001'],
     ['RATE_LIMIT_MULTIPLIER', '0'],
     ['RATE_LIMIT_MULTIPLIER', '100001'],
+    ['LOCAL_RATE_LIMIT_MULTIPLIER', '0'],
+    ['LOCAL_RATE_LIMIT_MULTIPLIER', '100001'],
+    ['ELECTION_LIMIT', '0'],
+    ['ELECTION_LIMIT', '100001'],
+    ['ELECTION_LIMIT', 'none'],
+    ['APPLICATION_LIMIT', '0'],
+    ['APPLICATION_LIMIT', '10000001'],
     ['REGISTRATION_SYNC_ENABLED', 'yes'],
     ['REGISTRATION_SYNC_INTERVAL_MS', '99'],
     ['REGISTRATION_SYNC_INTERVAL_MS', '2147483648'],

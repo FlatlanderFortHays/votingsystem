@@ -26,13 +26,7 @@ import {
 import { isUniqueViolation, withTransaction } from '../db.js';
 import type { TierContext, TierExtension } from '../extension.js';
 import { HttpError, parseOrBadRequest } from '../http.js';
-import {
-  clientKey,
-  enforceRateLimit,
-  RATE_LIMITS,
-  RateLimiter,
-  scaledRule,
-} from '../rate-limit.js';
+import { clientRateLimiter, enforceClientRateLimit, RATE_LIMITS } from '../rate-limit.js';
 import {
   consumeChallenge,
   deleteOpenRegisterChallenges,
@@ -88,12 +82,9 @@ function displayName(ctx: TierContext, role: PrincipalRole): string {
 
 export function createAuthRoutes(ctx: TierContext, requireSession: RequireSession): TierExtension {
   const limiterClock = { now: (): number => ctx.now().getTime() };
-  const multiplier = ctx.env.rateLimitMultiplier;
-  const codeLimiter = new RateLimiter(
-    scaledRule(RATE_LIMITS.enrollmentCode, multiplier),
-    limiterClock,
-  );
-  const loginLimiter = new RateLimiter(scaledRule(RATE_LIMITS.login, multiplier), limiterClock);
+  // Visitors and local callers (hosting spec 3.1) have separate budgets.
+  const codeLimiter = clientRateLimiter(RATE_LIMITS.enrollmentCode, ctx.env, limiterClock);
+  const loginLimiter = clientRateLimiter(RATE_LIMITS.login, ctx.env, limiterClock);
   const challengeTtlMs = ctx.env.webauthnChallengeTtlMs;
   const sessionTimes = { idleMs: ctx.env.sessionIdleMs, absoluteMs: ctx.env.sessionAbsoluteMs };
   const rp = { origin: ctx.web.origin, rpId: ctx.web.rpId };
@@ -119,7 +110,7 @@ export function createAuthRoutes(ctx: TierContext, requireSession: RequireSessio
     request: FastifyRequest,
     enrollmentCode: string,
   ): Promise<PasskeyRegisterOptionsResponse> {
-    enforceRateLimit(codeLimiter, clientKey(request, ctx.env.webMode));
+    enforceClientRateLimit(codeLimiter, request, ctx.env.webMode);
     const canonical = parseEnrollmentCode(enrollmentCode);
     if (canonical === null) throw invalidCode();
     const now = ctx.now();
@@ -306,7 +297,7 @@ export function createAuthRoutes(ctx: TierContext, requireSession: RequireSessio
   // ---- login ----
   async function loginOptions(request: FastifyRequest): Promise<LoginOptionsResponse> {
     parseOrBadRequest(LoginOptionsRequestSchema, request.body);
-    enforceRateLimit(loginLimiter, clientKey(request, ctx.env.webMode));
+    enforceClientRateLimit(loginLimiter, request, ctx.env.webMode);
     const now = ctx.now();
     const challenge = await withTransaction(ctx.pool, async (client) => {
       await deleteStaleChallenges(client, now);

@@ -2,7 +2,8 @@
 // against the six fixture tiers of @vs/e2e/harness with their own background sync loops, over real
 // HTTP with the website's Origin. First-run setup from bootstrap codes, Randomize election (every
 // tier OPEN under the same manifest, trustees = config.trustees, the optional-option rule), Simulate
-// registration, Approve pending for a person's own application, GET /counts at county, state and
+// registration, Approve pending for a person's own application (whose code only its status token
+// gets, through POST /sim/my-code), GET /counts at county, state and
 // federal, the request gate's refusals, one job at a time, and no secret or identity value in the
 // log or on stdout/stderr. Only ever runs on the throwaway `npm test` cluster.
 import assert from 'node:assert/strict';
@@ -19,6 +20,7 @@ import {
   listTiers,
   listTrustees,
   SimJobViewSchema,
+  SimMyCodeResponseSchema,
   SimStatusSchema,
   TierCountsSchema,
   TierElectionStatusSchema,
@@ -51,6 +53,8 @@ let dirs: TempRoot;
 const logs: string[] = [];
 const bootstrapCodes: string[] = [];
 const manualCodes: string[] = [];
+const statusTokens: string[] = []; // the manual applicant's, never to be logged
+const ENROLLMENT_CODE_RE = /[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}/;
 const electionIds: string[] = [];
 
 // The scripted random: the first randomize includes vale (first draw 0, then 0.5 for every other
@@ -375,6 +379,7 @@ describe(
         });
         assert.equal(res.status, 201, JSON.stringify(res.body));
         const manual = ApplicationCreatedSchema.parse(res.body);
+        statusTokens.push(manual.statusToken);
 
         const job = await runJob('/sim/approve-pending', {});
         assert.equal(job.result?.kind, 'approve_pending');
@@ -385,10 +390,27 @@ describe(
         );
         assert.equal(result.codesIssued, 1);
 
-        const status = await simStatus();
-        const entry = status.manualCodes.find((m) => m.applicationId === manual.applicationId);
+        // The status shows how many codes wait, never a code.
+        const statusText = await (await fetch(`${base}/sim/status`)).text();
+        const status = SimStatusSchema.parse(JSON.parse(statusText));
+        assert.equal(status.codesWaiting, 1);
+        assert.equal(ENROLLMENT_CODE_RE.test(statusText), false);
+        // The applicant's browser asks with its status token; the county confirms it first.
+        const asked = await fetch(`${base}/sim/my-code`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+          body: JSON.stringify({
+            countyId: 'pine',
+            applicationId: manual.applicationId,
+            statusToken: manual.statusToken,
+          }),
+        });
+        assert.equal(asked.status, 200);
+        const answer = SimMyCodeResponseSchema.parse(await asked.json());
+        assert.equal(answer.countyId, 'pine');
+        assert.equal(answer.status, 'registered');
+        const entry = answer.enrollmentCode;
         assert.ok(entry);
-        assert.equal(entry.countyId, 'pine');
         manualCodes.push(entry.code);
 
         const va = new VirtualAuthenticator({ origin: WEB_ORIGIN, rpId: c.cfg.web.dev.rpId });
@@ -577,7 +599,7 @@ describe(
     });
 
     it('no code, token, key or identity value reached the log, stdout or stderr', async () => {
-      const forbidden: string[] = [...bootstrapCodes, ...manualCodes];
+      const forbidden: string[] = [...bootstrapCodes, ...manualCodes, ...statusTokens];
       const state = SimStateFileSchema.parse(
         JSON.parse(await readFile(join(dirs.dataDir, 'state.json'), 'utf8')),
       );

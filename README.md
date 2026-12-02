@@ -14,7 +14,26 @@ The goal is to show, with a threat scorecard and a simulator of real attacks, wh
   (generated from the migrations; plain SQL in [db/schema/](db/schema/))
 - [docs/REFERENCES.md](docs/REFERENCES.md): sources
 
-## Status (2026-12-01)
+## Try it online
+
+**https://votingsystem-61a.pages.dev** runs the full demo: the county map, registration, passkey
+sign-in, the registrar and admin pages, and the test controls on the home page.
+
+It is a **simulation, not a real election**. The test controls are open to everyone and shared
+by everyone: what you start, every other visitor sees. Anyone can press Randomize election,
+Simulate registration or Approve pending registrations, and anyone can become a county registrar
+or the election admin, so anyone can read the applications. **Never enter real personal data.**
+Use the generated sample identities on the Register page. Rate limits and caps, not a password,
+keep it usable; the panel lists them under "Limits on this shared demo".
+
+To register yourself: apply on `/register`, press Approve pending registrations, and your
+enrollment code appears on your own Register page (in a real election it would arrive by mail).
+Enroll a passkey with it on `/enroll`, then sign in on `/login`.
+
+Use this address only: other copies of the site (such as Pages per-deployment links) make no API
+calls and show a link back here.
+
+## Status (2026-12-02)
 
 Phase 1 is built:
 - the workspace and config;
@@ -51,6 +70,13 @@ Phase 4a is built (the 2026-12-01 redesign):
 - a county map on the home page and the `/election` page, and a "SIMULATION – not a real election"
   banner on every page.
 
+The hosting phase is built (2026-12-02):
+- the public site is the full demo: `npm run host` runs all 19 tiers, the simulator and a front
+  proxy on one server behind one tunnel hostname;
+- the test controls are open to every visitor, bounded by rate limits and caps, with **Become a
+  registrar** and **Become election admin**;
+- each applicant's enrollment code appears on their own Register page.
+
 Voting comes next (Phase 4b), then the count, the cheating flags and the scorecard (Phase 5).
 
 ## Running the demo
@@ -67,6 +93,20 @@ takes about 20 seconds to set up its database, and later runs reuse it. Ctrl+C s
 cleanly. `npm run demo -- --reset --yes` deletes the demo's local data (`demo-data/`, `sim-data/`,
 `trustees/sim-*`) for a fresh start. All of it is gitignored, and none of it should sit in a
 file-sync folder (DESIGN §17).
+
+### Hosting it (operators)
+
+```
+npm run host           # all 19 tiers + the simulator in public mode + the front proxy on 127.0.0.1:8790
+```
+
+`npm run host` runs the public demo on one Linux server, as a non-root user, with its own
+PostgreSQL and data in `host-data/` (gitignored). It never creates keys: copy `keys/` from the
+machine whose public keys are pinned in `config/jurisdictions.json`. A tunnel points one hostname
+at the front proxy, and the website's Pages build gets that origin from `VITE_VS_API_ORIGIN`
+(production environment only). `npm run host -- --reset --yes` deletes `host-data/`. How it works
+is in DESIGN §17; the step-by-step runbook is in `docs/OPS.local.md`, which is gitignored and not
+in this repo.
 
 ## Other commands
 

@@ -41,6 +41,25 @@ export interface ServerEnv {
   enrollmentCodeTtlMs: number;
   webauthnChallengeTtlMs: number;
   rateLimitMultiplier: number;
+  /** Requests a tier classifies as local (hosting spec 3.1): production web mode, a loopback socket
+   *  and no cf-connecting-ip header, i.e. the simulator and peers, never the front proxy. Default:
+   *  the same as rateLimitMultiplier. */
+  localRateLimitMultiplier: number;
+  /** Federal only: POST /elections answers 409 election_limit once this many elections exist
+   *  (hosted mode sets 90, below MAX_ELECTION_LIST). null: no limit. */
+  electionLimit: number | null;
+  /** County only: POST /applications answers 409 application_limit once this county database
+   *  holds this many applications (hosted mode sets 2000). null: no limit. */
+  applicationLimit: number | null;
+  /** Federal only, production web mode: a visitor's POST /elections (any cf-connecting-ip) answers
+   *  409 election_limit once this many elections not made by the simulator (ids not starting with
+   *  'sim-', which visitors may not use) exist, so visitors can never fill what Randomize needs.
+   *  At most electionLimit. null: no separate visitor limit. */
+  visitorElectionLimit: number | null;
+  /** County only, production web mode: a visitor's POST /applications answers 409
+   *  application_limit once the county holds this many applications, keeping the rest of
+   *  applicationLimit for the simulator's voters. At most applicationLimit. null: none. */
+  visitorApplicationLimit: number | null;
   registrationSyncEnabled: boolean;
   registrationSyncIntervalMs: number;
   electionSyncEnabled: boolean;
@@ -140,6 +159,9 @@ export function parseServerEnv(env: NodeJS.ProcessEnv): ServerEnv {
     return fallback;
   };
   const reconcileEnabled = bool('RECONCILE_ENABLED', true);
+  const rateLimitMultiplier = int('RATE_LIMIT_MULTIPLIER', 1, 1, 100_000);
+  const optionalLimit = (name: string, max: number): number | null =>
+    get(name) === undefined ? null : int(name, 1, 1, max);
 
   const result: ServerEnv = {
     tierId,
@@ -165,12 +187,30 @@ export function parseServerEnv(env: NodeJS.ProcessEnv): ServerEnv {
     sessionAbsoluteMs: int('SESSION_ABSOLUTE_MS', 28_800_000, 1_000, 604_800_000),
     enrollmentCodeTtlMs: int('ENROLLMENT_CODE_TTL_MS', 900_000, 1_000, 86_400_000),
     webauthnChallengeTtlMs: int('WEBAUTHN_CHALLENGE_TTL_MS', 300_000, 1_000, 3_600_000),
-    rateLimitMultiplier: int('RATE_LIMIT_MULTIPLIER', 1, 1, 100_000),
+    rateLimitMultiplier,
+    localRateLimitMultiplier: int('LOCAL_RATE_LIMIT_MULTIPLIER', rateLimitMultiplier, 1, 100_000),
+    electionLimit: optionalLimit('ELECTION_LIMIT', 100_000),
+    applicationLimit: optionalLimit('APPLICATION_LIMIT', 10_000_000),
+    visitorElectionLimit: optionalLimit('VISITOR_ELECTION_LIMIT', 100_000),
+    visitorApplicationLimit: optionalLimit('VISITOR_APPLICATION_LIMIT', 10_000_000),
     registrationSyncEnabled: bool('REGISTRATION_SYNC_ENABLED', true),
     registrationSyncIntervalMs: int('REGISTRATION_SYNC_INTERVAL_MS', 5_000, 100, MAX_TIMER_MS),
     electionSyncEnabled: bool('ELECTION_SYNC_ENABLED', true),
     electionSyncIntervalMs: int('ELECTION_SYNC_INTERVAL_MS', 5_000, 100, MAX_TIMER_MS),
   };
+  for (const [visitorName, visitor, totalName, total] of [
+    ['VISITOR_ELECTION_LIMIT', result.visitorElectionLimit, 'ELECTION_LIMIT', result.electionLimit],
+    [
+      'VISITOR_APPLICATION_LIMIT',
+      result.visitorApplicationLimit,
+      'APPLICATION_LIMIT',
+      result.applicationLimit,
+    ],
+  ] as const) {
+    if (visitor !== null && total !== null && visitor > total) {
+      fail(visitorName, `must be at most ${totalName} (${total}), got ${visitor}`);
+    }
+  }
   if (problems.length > 0) throw new Error(`Invalid configuration: ${problems.join('; ')}`);
   return result;
 }

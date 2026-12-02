@@ -2,11 +2,12 @@ import { createContext, useContext, type ReactNode } from 'react';
 import type { JurisdictionsConfig } from '@vs/shared';
 import type { ApiClient } from './lib/api.js';
 import type { KeyValueStore } from './lib/storage.js';
-import type { ApiMode } from './lib/tiers.js';
+import type { ApiTarget } from './lib/tiers.js';
 
 export interface AppServices {
   cfg: JurisdictionsConfig;
-  mode: ApiMode;
+  /** Where tier and simulator requests go (dev proxy, or the build's API origin). */
+  target: ApiTarget;
   api: ApiClient;
   store: KeyValueStore;
 }

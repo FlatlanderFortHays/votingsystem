@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { demoPaths, type DemoPaths } from '../src/paths.js';
+import { demoPaths, hostedPaths, type DemoPaths } from '../src/paths.js';
 import { planReset, runResetCommand } from '../src/reset.js';
 
 const exists = async (p: string): Promise<boolean> => {
@@ -124,5 +124,73 @@ describe('demo --reset', () => {
     assert.equal(plan.notes.length, 1);
     assert.equal(await runResetCommand(paths, true, out), 0);
     assert.ok(await exists(join(outside, 'sim-x')));
+  });
+});
+
+describe('host --reset (hosting spec 2.3)', () => {
+  let root: string;
+  let paths: DemoPaths;
+  let lines: string[];
+  const out = (l: string): void => {
+    lines.push(l);
+  };
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'vs-host-reset-'));
+    paths = hostedPaths(root);
+    lines = [];
+    await mkdir(paths.pgDir, { recursive: true });
+    await writeFile(join(paths.pgDir, 'PG_VERSION'), '18');
+    await writeFile(paths.secretsFile, '{}');
+    await mkdir(join(paths.simData, 'voters'), { recursive: true });
+    await mkdir(join(paths.trustees, 'sim-20261201-100000'), { recursive: true });
+    // The dev demo's state and the shared keys must survive a hosted reset.
+    const dev = demoPaths(root);
+    await mkdir(dev.demoData, { recursive: true });
+    await mkdir(dev.simData, { recursive: true });
+    await mkdir(join(dev.trustees, 'sim-x'), { recursive: true });
+    await mkdir(paths.keys, { recursive: true });
+    await writeFile(join(paths.keys, 'federal.key'), '{}');
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('plans exactly one target, host-data/ (it holds sim-data/ and trustees/)', async () => {
+    const plan = await planReset(paths, { hosted: true });
+    assert.deepEqual(
+      plan.targets.map((t) => [t.relative, t.kind]),
+      [['host-data', 'dir']],
+    );
+    assert.equal(plan.blocked, null);
+    // paths.mode selects the same plan without the option.
+    assert.deepEqual(await planReset(paths), plan);
+  });
+
+  it('--reset lists host-data/ and names npm run host; --yes deletes only host-data/', async () => {
+    assert.equal(await runResetCommand(paths, false, out), 1);
+    const text = lines.join('\n');
+    assert.ok(text.includes('host-data/'));
+    assert.ok(text.includes('npm run host -- --reset --yes'));
+    assert.equal(text.includes('demo-data'), false);
+    assert.equal(await runResetCommand(paths, true, out), 0);
+    assert.equal(await exists(paths.demoData), false);
+    const dev = demoPaths(root);
+    for (const p of [dev.demoData, dev.simData, join(dev.trustees, 'sim-x')]) {
+      assert.ok(await exists(p), p);
+    }
+    assert.ok(await exists(join(paths.keys, 'federal.key')));
+    lines = [];
+    assert.equal(await runResetCommand(paths, true, out), 0);
+    assert.match(lines.join('\n'), /nothing to reset: no host-data\//);
+  });
+
+  it('is blocked by host-data/pg/postmaster.pid', async () => {
+    await writeFile(paths.postmasterPid, '12345\n');
+    const plan = await planReset(paths, { hosted: true });
+    assert.match(plan.blocked ?? '', /^host-data\/pg\/postmaster\.pid exists/);
+    assert.equal(await runResetCommand(paths, true, out), 1);
+    assert.match(lines.join('\n'), /refusing to reset: host-data\/pg\/postmaster\.pid/);
+    assert.ok(await exists(paths.demoData));
   });
 });

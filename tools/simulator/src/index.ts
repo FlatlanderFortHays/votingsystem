@@ -2,7 +2,7 @@
 // tests use. No database code: after first-run setup it only calls the tiers' public HTTP APIs.
 export { createSimulator } from './simulator.js';
 export type { Simulator, SimulatorOptions } from './simulator.js';
-export type { BootstrapCodes } from './context.js';
+export type { AccessGrant, AccessGrants, BootstrapCodes } from './context.js';
 export { consoleSimLog, formatLogLine } from './log.js';
 export type { SimLog, SimLogLevel } from './log.js';
 export { SimJobError } from './errors.js';
@@ -22,14 +22,22 @@ export {
   SIM_DIR_MODE,
   SIM_ELECTION_FORMAT,
   SIM_FILE_MODE,
+  SIM_GRANTS_FILE_FORMAT,
   SIM_STATE_FORMAT,
   SIM_VOTERS_FORMAT,
   SimDataError,
   SimElectionFileSchema,
+  SimGrantsFileSchema,
   SimStateFileSchema,
   SimStore,
   SimVotersFileSchema,
   writeJsonAtomic,
 } from './store.js';
-export type { SimElectionFile, SimStateFile, SimVoter, SimVotersFile } from './store.js';
+export type {
+  SimElectionFile,
+  SimGrantsFile,
+  SimStateFile,
+  SimVoter,
+  SimVotersFile,
+} from './store.js';
 export { SIM_BODY_LIMIT } from './server.js';

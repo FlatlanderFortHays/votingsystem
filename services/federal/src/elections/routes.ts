@@ -1,11 +1,18 @@
 // Federal's election routes (DESIGN 14; spec 9.2): public reads anyone (followers, the website,
 // trustees) verifies against the pinned federal key, and admin-only lifecycle actions. Admin routes
-// check the session first, then the params, then the body.
+// check the session first, then the params, then the body; POST /elections checks its per-client
+// create rate limit (and, for visitors of the public site, one bucket all of them share) before all
+// of that (hosting spec 3.5).
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
+  clientRateLimiter,
+  enforceClientRateLimit,
   HttpError,
+  isPublicVisitor,
   parseOrBadRequest,
+  RATE_LIMITS,
+  VISITOR_TOTAL_LIMITS,
   withTransaction,
   type SessionInfo,
   type TierContext,
@@ -41,6 +48,10 @@ export function registerElectionRoutes(
 ): void {
   const admin = (request: FastifyRequest): Promise<SessionInfo> =>
     auth.requireSession(request, ['admin']);
+  // Visitors and local callers (the simulator; hosting spec 3.1) have separate budgets.
+  const createLimiter = clientRateLimiter(RATE_LIMITS.electionCreate, ctx.env, {
+    visitorTotal: VISITOR_TOTAL_LIMITS.electionCreate,
+  });
   const electionIdOf = (request: FastifyRequest): string =>
     parseOrBadRequest(ElectionParamsSchema, request.params).electionId;
 
@@ -65,9 +76,12 @@ export function registerElectionRoutes(
   });
 
   app.post('/elections', async (request, reply) => {
+    enforceClientRateLimit(createLimiter, request, ctx.env.webMode);
     const session = await admin(request);
     const body = parseOrBadRequest(CreateElectionRequestSchema, request.body);
-    const electionId = await createElection(ctx, session, body);
+    const electionId = await createElection(ctx, session, body, {
+      visitor: isPublicVisitor(request, ctx.env.webMode),
+    });
     return reply.code(201).send(await detailOf(electionId));
   });
 

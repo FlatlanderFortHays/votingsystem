@@ -4,6 +4,8 @@
 // never starts anything, refuses while demo-data/pg/postmaster.pid exists (a PostgreSQL may still
 // be running on that data), resolves every target under the root, and never follows a symbolic
 // link out of it: a link is removed as a link, a linked trustees/ folder is left alone.
+// Hosted mode (`npm run host -- --reset [--yes]`, hosting spec 2.3) has exactly one target,
+// host-data/ (it holds the database, sim-data/ and trustees/), blocked by host-data/pg/postmaster.pid.
 import { lstat, readdir, rm, unlink } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
 import type { DemoPaths } from './paths.js';
@@ -38,8 +40,15 @@ function inside(root: string, path: string): boolean {
   return p.startsWith(r + sep);
 }
 
-/** What --reset --yes would delete (existing targets only), and whether it may. */
-export async function planReset(paths: DemoPaths): Promise<ResetPlan> {
+/**
+ * What --reset --yes would delete (existing targets only), and whether it may. `hosted` (default:
+ * paths.mode === 'hosted') plans host-data/ alone.
+ */
+export async function planReset(
+  paths: DemoPaths,
+  options: { hosted?: boolean } = {},
+): Promise<ResetPlan> {
+  const hosted = options.hosted ?? paths.mode === 'hosted';
   const targets: ResetTarget[] = [];
   const notes: string[] = [];
   const add = async (path: string): Promise<void> => {
@@ -51,6 +60,7 @@ export async function planReset(paths: DemoPaths): Promise<ResetPlan> {
     targets.push({ path, relative: relative(paths.root, path).split(sep).join('/'), kind });
   };
   await add(paths.demoData);
+  if (hosted) return { targets, blocked: await blockedBy(paths), notes };
   await add(paths.simData);
   const trusteesKind = await kindOf(paths.trustees);
   if (trusteesKind === 'dir') {
@@ -60,12 +70,17 @@ export async function planReset(paths: DemoPaths): Promise<ResetPlan> {
   } else if (trusteesKind === 'symlink') {
     notes.push('trustees/ is a symbolic link: its sim-* folders are left alone');
   }
-  const pid = await kindOf(paths.postmasterPid);
-  const blocked =
-    pid === null
-      ? null
-      : 'demo-data/pg/postmaster.pid exists: stop the running demo first (Ctrl+C). If none is running, a previous run did not stop cleanly: make sure no postgres process is left, delete demo-data/pg/postmaster.pid, then reset again.';
-  return { targets, blocked, notes };
+  return { targets, blocked: await blockedBy(paths), notes };
+}
+
+async function blockedBy(paths: DemoPaths): Promise<string | null> {
+  if ((await kindOf(paths.postmasterPid)) === null) return null;
+  const pid = `${paths.dataName}/pg/postmaster.pid`;
+  const stop =
+    paths.mode === 'hosted'
+      ? 'stop the running hosted demo first (Ctrl+C, or stop its service)'
+      : 'stop the running demo first (Ctrl+C)';
+  return `${pid} exists: ${stop}. If none is running, a previous run did not stop cleanly: make sure no postgres process is left, delete ${pid}, then reset again.`;
 }
 
 /** Deletes the plan's targets (a symbolic link as a link only). */
@@ -89,14 +104,18 @@ export async function runResetCommand(
   const plan = await planReset(paths);
   for (const note of plan.notes) out(`[demo] note: ${note}`);
   if (plan.targets.length === 0) {
-    out('[demo] nothing to reset: no demo-data/, sim-data/ or trustees/sim-* here');
+    out(
+      paths.mode === 'hosted'
+        ? '[demo] nothing to reset: no host-data/ here'
+        : '[demo] nothing to reset: no demo-data/, sim-data/ or trustees/sim-* here',
+    );
     return confirmed ? 0 : 1;
   }
   if (!confirmed) {
     out('[demo] --reset would delete:');
     for (const t of plan.targets) out(`[demo]   ${t.relative}${t.kind === 'dir' ? '/' : ''}`);
     if (plan.blocked !== null) out(`[demo] but it would refuse now: ${plan.blocked}`);
-    out('[demo] nothing was deleted; run npm run demo -- --reset --yes to delete them');
+    out(`[demo] nothing was deleted; run ${paths.command} -- --reset --yes to delete them`);
     return 1;
   }
   if (plan.blocked !== null) {

@@ -1,54 +1,95 @@
-// The /sim HTTP API (DESIGN 20; Phase 4a spec 4.11): local only. Every request passes this gate,
-// in order:
+// The /sim HTTP API (DESIGN 20; Phase 4a spec 4.11; hosting spec 4.2). It listens on 127.0.0.1
+// only, in both modes. Every request passes this gate before any body is read.
+//
+// 'local' (`npm run demo`, reached through the Vite /sim proxy), exactly as in Phase 4a:
 //   1. Host must be 127.0.0.1:<bound port> or localhost:<bound port> (403 forbidden_host): a page
 //      on another site that rebinds its DNS name to 127.0.0.1 still sends its own name as Host;
 //   2. an Origin header, if present, must be the dev web origin (403 forbidden_origin);
 //   3. only GET and POST (405 method_not_allowed, OPTIONS included: there is no CORS here);
 //   4. a POST must carry an Origin (403 forbidden_origin) and an application/json body
 //      (415 unsupported_media_type) of at most 16 KiB (413 payload_too_large); bad JSON is 400.
-// Every answer is JSON with cache-control: no-store and x-content-type-options: nosniff, and
-// never carries an access-control-* header. Errors are { error, message? }.
+//   Answers never carry an access-control-* header.
+//
+// 'public' (`npm run host`, reached only through the front proxy, which rewrites Host to
+// 127.0.0.1:<port> and sets exactly one cf-connecting-ip):
+//   1. Host as above (403 forbidden_host);
+//   2. an Origin header, if present, must be the production web origin (403 forbidden_origin);
+//   3. OPTIONS is a CORS preflight: the production origin, access-control-request-method GET or
+//      POST, and request headers (if any) only content-type -> 204 with the CORS grant, else 403
+//      cors_forbidden. Other methods than GET and POST: 405 method_not_allowed;
+//   4. a single valid cf-connecting-ip (400 client_ip_required): the client key of the limits;
+//   5. POST as in local step 4.
+//   Every answer first loses any access-control-* header; then, iff the request's Origin is the
+//   production origin, it gets access-control-allow-origin, vary: Origin and
+//   access-control-expose-headers: retry-after (so the site can read a 429's wait).
+//
+// Every answer is JSON (except a 204 preflight) with cache-control: no-store and
+// x-content-type-options: nosniff. Errors are { error, message? }; a 429 carries retry-after.
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import type { z } from 'zod';
 import {
   SimApprovePendingRequestSchema,
   SimRandomizeRequestSchema,
   SimRegisterRequestSchema,
+  SIM_PATHS,
+  type SimAccessGrant,
   type SimJobView,
+  type SimMode,
+  type SimMyCodeResponse,
   type SimRegisterRequest,
   type SimStatus,
 } from '@vs/shared';
+import { addressBucket, CLIENT_IP_HEADER, parseClientIp } from '@vs/shared/node';
 import { JobRunningError } from './jobs.js';
 
 export const SIM_BODY_LIMIT = 16 * 1024;
+/** How long a browser may cache a preflight grant (seconds). */
+export const SIM_PREFLIGHT_MAX_AGE_S = 600;
 
 export class SimHttpError extends Error {
   constructor(
     readonly statusCode: number,
     readonly code: string,
     message?: string,
+    /** A 429's wait: sent as retry-after in whole seconds, rounded up. */
+    readonly retryAfterMs?: number,
   ) {
     super(message ?? code);
     this.name = 'SimHttpError';
   }
 }
 
+/** Who sent a request, as far as the limits care. */
+export interface SimRequestInfo {
+  /** public mode: addressBucket(cf-connecting-ip); local mode: null (no per-client limits). */
+  client: string | null;
+  /** public mode: the validated cf-connecting-ip itself (passed on to a tier for my-code); local
+   *  mode: null. */
+  clientIp: string | null;
+}
+
 export interface SimRoutes {
-  status(): SimStatus;
-  randomize(): SimJobView;
-  register(body: SimRegisterRequest): SimJobView;
-  approvePending(): SimJobView;
+  status(req: SimRequestInfo): SimStatus;
+  randomize(req: SimRequestInfo): SimJobView;
+  register(body: SimRegisterRequest, req: SimRequestInfo): SimJobView;
+  approvePending(req: SimRequestInfo): SimJobView;
+  // These three parse their own bodies (with parseBody), after their limits (hosting spec 4.3,
+  // 4.4): an attempt with a bad body still counts against POST /sim/my-code's limit.
+  myCode(body: unknown, req: SimRequestInfo): Promise<SimMyCodeResponse>;
+  becomeRegistrar(body: unknown, req: SimRequestInfo): Promise<SimAccessGrant>;
+  becomeAdmin(body: unknown, req: SimRequestInfo): Promise<SimAccessGrant>;
 }
 
 export interface SimServerOptions {
-  /** The only allowed Origin (cfg.web.dev.origin). */
+  mode: SimMode;
+  /** The only allowed Origin: cfg.web.dev.origin (local) or cfg.web.production.origin (public). */
   origin: string;
   /** The port the server listens on (null before listen: every Host is refused then). */
   boundPort(): number | null;
   routes: SimRoutes;
 }
 
-function parseBody<T>(schema: z.ZodType<T>, value: unknown): T {
+export function parseBody<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (result.success) return result.data;
   const message = result.error.issues
@@ -73,15 +114,40 @@ function send(reply: FastifyReply, status: number, body: unknown): FastifyReply 
   return reply.code(status).type('application/json; charset=utf-8').send(body);
 }
 
+/** A single header value as a string (a repeated or absent header is undefined). */
+function single(value: string | string[] | undefined): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** Whether a preflight asks only for what the website sends: GET/POST with content-type. */
+export function preflightAllowed(
+  method: string | undefined,
+  requestHeaders: string | undefined,
+): boolean {
+  if (method !== 'GET' && method !== 'POST') return false;
+  if (requestHeaders === undefined) return true;
+  return requestHeaders.split(',').every((h) => h.trim().toLowerCase() === 'content-type');
+}
+
 export function buildSimServer(options: SimServerOptions): FastifyInstance {
   const app: FastifyInstance = Fastify({
     logger: false,
     bodyLimit: SIM_BODY_LIMIT,
     forceCloseConnections: true,
   });
+  const isPublic = options.mode === 'public';
+  const originText = isPublic ? 'the website' : 'the dev website';
+  // Per request (keyed on the raw request): the client key, and whether it was a granted preflight.
+  const clients = new WeakMap<object, { client: string; ip: string }>();
+  const preflights = new WeakSet<object>();
+  const infoOf = (raw: object): SimRequestInfo => {
+    const c = clients.get(raw);
+    return { client: c?.client ?? null, clientIp: c?.ip ?? null };
+  };
 
-  // The gate (spec 4.11 order). onRequest runs before any body is read, for unknown paths too.
-  app.addHook('onRequest', async (request) => {
+  // The gate (order in the header comment). onRequest runs before any body is read, for unknown
+  // paths too.
+  app.addHook('onRequest', async (request, reply) => {
     const port = options.boundPort();
     const host = request.headers.host;
     if (port === null || (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`)) {
@@ -89,14 +155,43 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
     }
     const origin = request.headers.origin;
     if (origin !== undefined && origin !== options.origin) {
-      throw new SimHttpError(403, 'forbidden_origin', 'requests must come from the dev website');
+      throw new SimHttpError(403, 'forbidden_origin', `requests must come from ${originText}`);
+    }
+    if (isPublic && request.method === 'OPTIONS') {
+      if (
+        origin === undefined ||
+        !preflightAllowed(
+          single(request.headers['access-control-request-method']),
+          single(request.headers['access-control-request-headers']),
+        )
+      ) {
+        throw new SimHttpError(
+          403,
+          'cors_forbidden',
+          'only GET and POST with content-type from the website',
+        );
+      }
+      preflights.add(request.raw);
+      await reply.code(204).send();
+      return reply;
     }
     if (request.method !== 'GET' && request.method !== 'POST') {
       throw new SimHttpError(405, 'method_not_allowed', 'only GET and POST');
     }
+    if (isPublic) {
+      const ip = parseClientIp(request.headers[CLIENT_IP_HEADER]);
+      if (ip === null) {
+        throw new SimHttpError(
+          400,
+          'client_ip_required',
+          'the request did not come through the front proxy',
+        );
+      }
+      clients.set(request.raw, { client: addressBucket(ip), ip });
+    }
     if (request.method === 'POST') {
       if (origin === undefined) {
-        throw new SimHttpError(403, 'forbidden_origin', 'a POST must carry the website origin');
+        throw new SimHttpError(403, 'forbidden_origin', `a POST must carry ${originText} origin`);
       }
       if (mediaType(request.headers['content-type']) !== 'application/json') {
         throw new SimHttpError(415, 'unsupported_media_type', 'send application/json');
@@ -106,14 +201,27 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
         throw new SimHttpError(413, 'payload_too_large', `at most ${SIM_BODY_LIMIT} bytes`);
       }
     }
+    return undefined;
   });
 
-  // Every answer, errors included: JSON, not cached, not sniffed, and never a CORS grant.
-  app.addHook('onSend', async (_request, reply, payload) => {
+  // Every answer, errors included: not cached, not sniffed, and a CORS grant only for the
+  // production origin in public mode.
+  app.addHook('onSend', async (request, reply, payload) => {
     void reply.header('cache-control', 'no-store');
     void reply.header('x-content-type-options', 'nosniff');
     for (const name of Object.keys(reply.getHeaders())) {
       if (name.toLowerCase().startsWith('access-control-')) reply.removeHeader(name);
+    }
+    if (isPublic && request.headers.origin === options.origin) {
+      void reply.header('access-control-allow-origin', options.origin);
+      void reply.header('vary', 'Origin');
+      if (preflights.has(request.raw)) {
+        void reply.header('access-control-allow-methods', 'GET, POST');
+        void reply.header('access-control-allow-headers', 'content-type');
+        void reply.header('access-control-max-age', String(SIM_PREFLIGHT_MAX_AGE_S));
+      } else {
+        void reply.header('access-control-expose-headers', 'retry-after');
+      }
     }
     return payload;
   });
@@ -125,6 +233,9 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
     if (error instanceof SimHttpError) {
       const body: { error: string; message?: string } = { error: error.code };
       if (error.message !== error.code) body.message = error.message;
+      if (error.retryAfterMs !== undefined) {
+        void reply.header('retry-after', String(Math.max(1, Math.ceil(error.retryAfterMs / 1000))));
+      }
       return send(reply, error.statusCode, body);
     }
     if (error instanceof JobRunningError) {
@@ -140,22 +251,36 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
     return send(reply, 500, { error: 'internal' });
   });
 
-  app.get('/sim/status', async () => options.routes.status());
+  const { routes } = options;
 
-  app.post('/sim/randomize', async (request, reply) => {
+  app.get(SIM_PATHS.status, async (request) => routes.status(infoOf(request.raw)));
+
+  app.post(SIM_PATHS.randomize, async (request, reply) => {
     parseBody(SimRandomizeRequestSchema, request.body);
-    return send(reply, 202, options.routes.randomize());
+    return send(reply, 202, routes.randomize(infoOf(request.raw)));
   });
 
-  app.post('/sim/register', async (request, reply) => {
+  app.post(SIM_PATHS.register, async (request, reply) => {
     const body = parseBody(SimRegisterRequestSchema, request.body);
-    return send(reply, 202, options.routes.register(body));
+    return send(reply, 202, routes.register(body, infoOf(request.raw)));
   });
 
-  app.post('/sim/approve-pending', async (request, reply) => {
+  app.post(SIM_PATHS.approvePending, async (request, reply) => {
     parseBody(SimApprovePendingRequestSchema, request.body);
-    return send(reply, 202, options.routes.approvePending());
+    return send(reply, 202, routes.approvePending(infoOf(request.raw)));
   });
+
+  app.post(SIM_PATHS.myCode, async (request, reply) =>
+    send(reply, 200, await routes.myCode(request.body, infoOf(request.raw))),
+  );
+
+  app.post(SIM_PATHS.becomeRegistrar, async (request, reply) =>
+    send(reply, 201, await routes.becomeRegistrar(request.body, infoOf(request.raw))),
+  );
+
+  app.post(SIM_PATHS.becomeAdmin, async (request, reply) =>
+    send(reply, 201, await routes.becomeAdmin(request.body, infoOf(request.raw))),
+  );
 
   return app;
 }

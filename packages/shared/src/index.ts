@@ -18,3 +18,4 @@ export * from './election.js';
 export * from './template.js';
 export * from './counts.js';
 export * from './sim.js';
+export * from './host.js';

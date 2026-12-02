@@ -1,10 +1,11 @@
-import { useEffect, useId, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   IDENTITY_FIELDS,
   IdentityInputSchema,
   type ApplicationCreated,
   type ApplicationStatusView,
   type IdentityInput,
+  type SimMyCodeResponse,
 } from '@vs/shared';
 import type { SampleKind } from '@vs/identities';
 import { useApp } from '../app-context.js';
@@ -16,19 +17,29 @@ import {
   ErrorAlert,
   NotDeployedNotice,
   PageTitle,
+  formatRemaining,
   formatTime,
   useCounty,
+  useNow,
   useTierDeployed,
 } from '../components.js';
 import { Link } from '../router.js';
 import { joinStatusCode, splitStatusCode } from '../lib/codes.js';
-import { describeError, reasonText, STATUS_EXPLANATIONS, STATUS_LABELS } from '../lib/messages.js';
+import {
+  describeError,
+  reasonHint,
+  reasonText,
+  STATUS_EXPLANATIONS,
+  STATUS_LABELS,
+} from '../lib/messages.js';
 import {
   availableSampleKinds,
   pickSampleIdentity,
   randomSampleIndex,
   SAMPLE_KINDS,
 } from '../lib/samples.js';
+import { ApiError } from '../lib/api.js';
+import { createSimClient, type SimClient } from '../lib/sim.js';
 import { loadApplications, saveApplication, type SavedApplication } from '../lib/storage.js';
 import { countyName } from '../lib/tiers.js';
 
@@ -118,10 +129,12 @@ const EMPTY_FORM: FormState = {
 };
 
 export function RegisterPage() {
-  const { cfg, store } = useApp();
+  const { cfg, store, target } = useApp();
   const [countyId, setCountyId] = useCounty();
   const deployed = useTierDeployed(countyId);
   const [saved, setSaved] = useState<SavedApplication[]>(() => loadApplications(store));
+  const sim = useMemo(() => createSimClient({ target }), [target]);
+  const publicDemo = target.mode === 'production' && target.apiOrigin !== null;
 
   return (
     <>
@@ -130,6 +143,14 @@ export function RegisterPage() {
         Apply at your county. A registrar will check your ID in person before approving the
         application. All identities in this simulation are made up.
       </p>
+      {publicDemo && (
+        <Alert tone="warning" title="Public demo">
+          <p>
+            Anyone can become a registrar here and read applications. Use a sample identity; never
+            enter real personal details.
+          </p>
+        </Alert>
+      )}
       <CountySelect value={countyId} onChange={setCountyId} label="Your county" />
       {deployed ? (
         <>
@@ -147,7 +168,7 @@ export function RegisterPage() {
               )
             }
           />
-          <StatusCheck countyId={countyId} saved={saved} />
+          <StatusCheck countyId={countyId} saved={saved} sim={sim} />
         </>
       ) : (
         <NotDeployedNotice />
@@ -329,25 +350,78 @@ function ApplicationForm({
   );
 }
 
-function StatusCheck({ countyId, saved }: { countyId: string; saved: SavedApplication[] }) {
+/** The applicant's own enrollment code from the simulator (hosting spec 5.4); never stored. */
+type MyCodeState =
+  | { state: 'idle' }
+  | { state: 'loading' }
+  | { state: 'answer'; answer: SimMyCodeResponse }
+  | { state: 'error'; message: string };
+
+function myCodeErrorMessage(err: unknown): string {
+  if (err instanceof ApiError && err.status === 404) {
+    return (
+      'The simulator could not confirm this application with the county, so it cannot show ' +
+      'an enrollment code for it.'
+    );
+  }
+  return `Your enrollment code could not be fetched: ${describeError(err)}`;
+}
+
+function StatusCheck({
+  countyId,
+  saved,
+  sim,
+}: {
+  countyId: string;
+  saved: SavedApplication[];
+  sim: SimClient;
+}) {
   const { cfg, api } = useApp();
   const id = useId();
   const [checkCounty, setCheckCounty] = useState(countyId);
   const [code, setCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ApplicationStatusView | null>(null);
+  const [myCode, setMyCode] = useState<MyCodeState>({ state: 'idle' });
+  // Only the newest check may write its answers (a slow one for another application is dropped).
+  const generation = useRef(0);
 
   useEffect(() => setCheckCounty(countyId), [countyId]);
+  useEffect(
+    () => () => {
+      generation.current++;
+    },
+    [],
+  );
 
   const check = async (target: SavedApplication) => {
+    const mine = ++generation.current;
+    const current = () => mine === generation.current;
     setError(null);
     setResult(null);
+    setMyCode({ state: 'idle' });
+    let view: ApplicationStatusView;
     try {
-      setResult(
-        await api.applicationStatus(target.countyId, target.applicationId, target.statusToken),
-      );
+      view = await api.applicationStatus(target.countyId, target.applicationId, target.statusToken);
     } catch (err) {
-      setError(describeError(err));
+      if (current()) setError(describeError(err));
+      return;
+    }
+    if (!current()) return;
+    setResult(view);
+    if (view.status !== 'registered' || !sim.available) return;
+    // The status token goes to the simulator, which has the county verify it before it releases
+    // the code it holds for this application. Nothing here is stored.
+    setMyCode({ state: 'loading' });
+    try {
+      const answer = await sim.myCode({
+        countyId: target.countyId,
+        applicationId: target.applicationId,
+        statusToken: target.statusToken,
+      });
+      if (current()) setMyCode({ state: 'answer', answer });
+    } catch (err) {
+      if (current()) setMyCode({ state: 'error', message: myCodeErrorMessage(err) });
     }
   };
 
@@ -412,6 +486,7 @@ function StatusCheck({ countyId, saved }: { countyId: string; saved: SavedApplic
       <div aria-live="polite">
         <ErrorAlert message={error} />
         {result !== null && <StatusResult view={result} />}
+        {result !== null && <MyCodeView state={myCode} />}
       </div>
     </section>
   );
@@ -420,12 +495,14 @@ function StatusCheck({ countyId, saved }: { countyId: string; saved: SavedApplic
 function StatusResult({ view }: { view: ApplicationStatusView }) {
   const { cfg } = useApp();
   const reason = reasonText(view.reason);
+  const hint = reasonHint(view.reason);
   const tone =
     view.status === 'registered' ? 'success' : view.status === 'rejected' ? 'error' : 'info';
   return (
     <Alert tone={tone === 'error' ? 'warning' : tone} title={STATUS_LABELS[view.status]}>
       <p>{STATUS_EXPLANATIONS[view.status]}</p>
       {reason !== null && <p>Reason: {reason}</p>}
+      {hint !== null && <p>{hint}</p>}
       <p className="hint">
         {countyName(cfg, view.countyId)} · submitted {formatTime(view.submittedAt)} · last updated{' '}
         {formatTime(view.updatedAt)}
@@ -436,6 +513,61 @@ function StatusResult({ view }: { view: ApplicationStatusView }) {
           <Link to={`/enroll?county=${view.countyId}`}>Create your passkey</Link>.
         </p>
       )}
+    </Alert>
+  );
+}
+
+function MyCodeView({ state }: { state: MyCodeState }) {
+  if (state.state === 'idle') return null;
+  if (state.state === 'loading') return <p className="hint">Asking for your enrollment code…</p>;
+  if (state.state === 'error') {
+    return (
+      <Alert tone="warning">
+        <p>{state.message}</p>
+      </Alert>
+    );
+  }
+  const { answer } = state;
+  if (answer.enrollmentCode === null) {
+    return (
+      <Alert tone="info" title="No enrollment code waiting">
+        <p>
+          No code is waiting for this application. Press Approve pending registrations in the{' '}
+          <Link to="/">test controls on the home page</Link> to get one (a new code replaces an
+          expired one), or ask a registrar.
+        </p>
+      </Alert>
+    );
+  }
+  return <MyCodeShown countyId={answer.countyId} code={answer.enrollmentCode} />;
+}
+
+function MyCodeShown({
+  countyId,
+  code,
+}: {
+  countyId: string;
+  code: { code: string; expiresAt: string };
+}) {
+  const now = useNow(1000);
+  const left = Date.parse(code.expiresAt) - now;
+  return (
+    <Alert tone="success" title="Your enrollment code">
+      <p className="my-code">
+        <code className="mono sim-code-value">{code.code}</code>
+        <CopyButton text={code.code} />
+        <span className="hint countdown">
+          {left > 0 ? `expires in ${formatRemaining(left)}` : 'expired'}
+        </span>
+      </p>
+      <p>
+        In a real election this code would arrive by mail at your registered address; this
+        simulation shows it here.
+      </p>
+      <p>
+        <Link to={`/enroll?county=${encodeURIComponent(countyId)}`}>Create your passkey</Link> with
+        it before it expires. It works once.
+      </p>
     </Alert>
   );
 }

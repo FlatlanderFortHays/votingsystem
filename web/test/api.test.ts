@@ -3,8 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { ApiError, createApiClient, type FetchLike } from '../src/lib/api.js';
 import { describeError, isSessionEnded, passkeyErrorMessage } from '../src/lib/messages.js';
-import { TierNotDeployedError } from '../src/lib/tiers.js';
+import { TierNotDeployedError, type ApiTarget } from '../src/lib/tiers.js';
 import { cfg, deployedConfig } from './helpers.js';
+
+const DEV: ApiTarget = { mode: 'dev', apiOrigin: null };
+const PROD: ApiTarget = { mode: 'production', apiOrigin: null };
 
 const TOKEN = 'C'.repeat(42) + 'Q';
 
@@ -64,7 +67,7 @@ describe('api client', () => {
   it('POSTs JSON to the dev proxy path and validates the response', async () => {
     const body = created();
     const { fetch, calls } = mockFetch(() => json(201, body));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     const result = await api.submitApplication('pine', identity);
     assert.deepEqual(result, body);
     assert.equal(calls.length, 1);
@@ -78,7 +81,7 @@ describe('api client', () => {
 
   it('sends an empty JSON object for empty POSTs and the Bearer token', async () => {
     const { fetch, calls } = mockFetch(() => json(200, { ok: true }));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     assert.deepEqual(await api.logout('cedar', TOKEN), { ok: true });
     const call = calls[0] as Recorded;
     assert.equal(call.url, '/api/county/cedar/logout');
@@ -98,7 +101,7 @@ describe('api client', () => {
       updatedAt: '2026-11-30T12:05:00.000Z',
     };
     const { fetch, calls } = mockFetch(() => json(200, view));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     assert.deepEqual(await api.applicationStatus('pine', applicationId, TOKEN), view);
     const call = calls[0] as Recorded;
     assert.equal(call.url, `/api/county/pine/applications/${applicationId}/status`);
@@ -110,7 +113,7 @@ describe('api client', () => {
 
   it('uses the enrollment code body or the session for register options', async () => {
     const { fetch, calls } = mockFetch(() => json(500, {}));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     await assert.rejects(api.passkeyRegisterOptions('pine', { enrollmentCode: 'ABCD-EFGH-JKMN' }));
     await assert.rejects(api.passkeyRegisterOptions('pine', { token: TOKEN }));
     const [byCode, bySession] = calls as [Recorded, Recorded];
@@ -122,7 +125,7 @@ describe('api client', () => {
 
   it('maps { error, message } bodies to ApiError', async () => {
     const { fetch } = mockFetch(() => json(400, { error: 'invalid_code', message: 'bad code' }));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     await rejectsWith(api.passkeyRegisterOptions('pine', { enrollmentCode: 'x' }), (e) => {
       assert.equal(e.status, 400);
       assert.equal(e.code, 'invalid_code');
@@ -135,7 +138,7 @@ describe('api client', () => {
     const { fetch } = mockFetch(() =>
       json(429, { error: 'rate_limited' }, { 'retry-after': '42' }),
     );
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     await rejectsWith(api.loginOptions('pine'), (e) => {
       assert.equal(e.status, 429);
       assert.equal(e.code, 'rate_limited');
@@ -146,7 +149,7 @@ describe('api client', () => {
 
   it('maps non-JSON error bodies to http_<status>', async () => {
     const { fetch } = mockFetch(() => new Response('<html>oops</html>', { status: 502 }));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     await rejectsWith(api.loginOptions('pine'), (e) => {
       assert.equal(e.status, 502);
       assert.equal(e.code, 'http_502');
@@ -156,7 +159,7 @@ describe('api client', () => {
 
   it('maps 401 to a session-ended error', async () => {
     const { fetch } = mockFetch(() => json(401, { error: 'session_expired' }));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     await rejectsWith(api.getSession('pine', TOKEN), (e) => {
       assert.equal(e.status, 401);
       assert.ok(isSessionEnded(e));
@@ -165,7 +168,7 @@ describe('api client', () => {
 
   it('maps a network failure to status 0', async () => {
     const fetch: FetchLike = () => Promise.reject(new TypeError('Failed to fetch'));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     await rejectsWith(api.loginOptions('pine'), (e) => {
       assert.equal(e.status, 0);
       assert.equal(e.code, 'network_error');
@@ -174,30 +177,48 @@ describe('api client', () => {
 
   it('rejects a 2xx response that does not match the schema', async () => {
     const { fetch } = mockFetch(() => json(200, { ok: true, extra: 1 }));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     await rejectsWith(api.logout('pine', TOKEN), (e) => {
       assert.equal(e.code, 'bad_response');
       assert.equal(e.status, 200);
     });
     const { fetch: notJson } = mockFetch(() => new Response('hello', { status: 200 }));
-    const api2 = createApiClient({ cfg, mode: 'dev', fetch: notJson });
+    const api2 = createApiClient({ cfg, target: DEV, fetch: notJson });
     await rejectsWith(api2.logout('pine', TOKEN), (e) => assert.equal(e.code, 'bad_response'));
   });
 
   it('uses publicUrl in production and refuses an undeployed tier without fetching', async () => {
     const { fetch, calls } = mockFetch(() => json(200, { ok: true }));
-    const prod = createApiClient({ cfg: deployedConfig(), mode: 'production', fetch });
+    const prod = createApiClient({ cfg: deployedConfig(), target: PROD, fetch });
     await prod.logout('harbor', TOKEN);
     assert.equal(calls[0]?.url, 'https://harbor.tiers.example/logout');
 
-    const notDeployed = createApiClient({ cfg, mode: 'production', fetch });
+    const notDeployed = createApiClient({ cfg, target: PROD, fetch });
     await assert.rejects(notDeployed.logout('pine', TOKEN), TierNotDeployedError);
     assert.equal(calls.length, 1);
   });
 
+  it('sends every tier request under the API origin when the build has one', async () => {
+    const { fetch, calls } = mockFetch(() => json(200, { ok: true }));
+    const hosted = createApiClient({
+      cfg,
+      target: { mode: 'production', apiOrigin: 'https://api.example.test' },
+      fetch,
+    });
+    await hosted.logout('pine', TOKEN);
+    await hosted.logout('aurora', TOKEN);
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      [
+        'https://api.example.test/api/county/pine/logout',
+        'https://api.example.test/api/state/aurora/logout',
+      ],
+    );
+  });
+
   it('url-encodes application ids in paths', async () => {
     const { fetch, calls } = mockFetch(() => json(404, { error: 'not_found' }));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     await assert.rejects(api.approve('pine', TOKEN, '../session'));
     assert.equal(calls[0]?.url, '/api/county/pine/registrar/applications/..%2Fsession/approve');
   });
@@ -261,7 +282,7 @@ describe('election api client', () => {
     const { fetch, calls } = mockFetch((url) =>
       url.endsWith('/elections') ? json(200, list) : json(200, detail),
     );
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     assert.deepEqual(await api.listElections(), list);
     assert.deepEqual(await api.electionDetail('a/b'), detail);
     const [l, d] = calls as [Recorded, Recorded];
@@ -274,7 +295,7 @@ describe('election api client', () => {
 
   it('sends each admin action to the right path with the body and Bearer token', async () => {
     const { fetch, calls } = mockFetch(() => json(200, detail));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     await api.createElection(TOKEN, { electionId: ELECTION });
     await api.createElection(TOKEN, {
       electionId: ELECTION,
@@ -319,7 +340,7 @@ describe('election api client', () => {
       updatedAt: null,
     };
     const { fetch, calls } = mockFetch(() => json(200, status));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     assert.deepEqual(await api.tierElectionStatus('pine', ELECTION), status);
     await api.tierElectionStatus('aurora', ELECTION).catch(() => undefined);
     await api.tierElectionStatus('federal', ELECTION).catch(() => undefined);
@@ -347,7 +368,7 @@ describe('election api client', () => {
       ],
     };
     const { fetch, calls } = mockFetch(() => json(200, counts));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     assert.deepEqual(await api.tierCounts('aurora'), counts);
     await api.tierCounts('pine', 'a b').catch(() => undefined);
     await api.tierCounts('federal').catch(() => undefined);
@@ -357,14 +378,14 @@ describe('election api client', () => {
     );
     assert.equal(calls[0]?.init.method, 'GET');
     const { fetch: bad } = mockFetch(() => json(200, { ...counts, electionId: ELECTION }));
-    await rejectsWith(createApiClient({ cfg, mode: 'dev', fetch: bad }).tierCounts('aurora'), (e) =>
+    await rejectsWith(createApiClient({ cfg, target: DEV, fetch: bad }).tierCounts('aurora'), (e) =>
       assert.equal(e.code, 'bad_response'),
     );
     const { fetch: f3, calls: c3 } = mockFetch(() => json(200, counts));
     await assert.rejects(
       createApiClient({
         cfg: deployedConfig(['aurora']),
-        mode: 'production',
+        target: PROD,
         fetch: f3,
       }).tierCounts('aurora'),
       TierNotDeployedError,
@@ -374,13 +395,13 @@ describe('election api client', () => {
 
   it('rejects schema-invalid election answers as bad_response', async () => {
     const { fetch } = mockFetch(() => json(200, { ...detail, records: [] }));
-    const api = createApiClient({ cfg, mode: 'dev', fetch });
+    const api = createApiClient({ cfg, target: DEV, fetch });
     await rejectsWith(api.electionDetail(ELECTION), (e) => assert.equal(e.code, 'bad_response'));
     await rejectsWith(api.openElection(TOKEN, ELECTION), (e) =>
       assert.equal(e.code, 'bad_response'),
     );
     const { fetch: f2 } = mockFetch(() => json(200, { tier: 'pine', electionId: ELECTION }));
-    const api2 = createApiClient({ cfg, mode: 'dev', fetch: f2 });
+    const api2 = createApiClient({ cfg, target: DEV, fetch: f2 });
     await rejectsWith(api2.tierElectionStatus('pine', ELECTION), (e) =>
       assert.equal(e.code, 'bad_response'),
     );
@@ -388,12 +409,12 @@ describe('election api client', () => {
 
   it('uses the federal publicUrl in production and refuses an undeployed federal', async () => {
     const { fetch, calls } = mockFetch(() => json(200, detail));
-    const prod = createApiClient({ cfg: deployedConfig(), mode: 'production', fetch });
+    const prod = createApiClient({ cfg: deployedConfig(), target: PROD, fetch });
     await prod.electionDetail(ELECTION);
     assert.equal(calls[0]?.url, `https://federal.tiers.example/elections/${ELECTION}`);
     const notDeployed = createApiClient({
       cfg: deployedConfig(['federal']),
-      mode: 'production',
+      target: PROD,
       fetch,
     });
     await assert.rejects(notDeployed.listElections(), TierNotDeployedError);
@@ -416,7 +437,7 @@ describe('election api client', () => {
       ['config_incomplete', /missing a tier public key/],
       ['unknown_optional_option', /optional ballot options/],
       ['job_running', /already running a job/],
-      ['forbidden_origin', /local website/],
+      ['forbidden_origin', /own website/],
     ];
     for (const [code, re] of codes) {
       assert.match(describeError(new ApiError(409, code, 'server text')), re, code);

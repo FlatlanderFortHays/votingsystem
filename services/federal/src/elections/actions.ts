@@ -173,18 +173,64 @@ export function normalizeIncludeOptional(
   );
 }
 
-/** POST /elections: record 1 (DRAFT), and the election's choice of optional ballot options. */
+/** Election ids the simulator's Randomize uses ('sim-YYYYMMDD-HHMMSS'); visitors may not. */
+export const SIM_ELECTION_ID_PREFIX = 'sim-';
+
+/**
+ * POST /elections: record 1 (DRAFT), and the election's choice of optional ballot options.
+ * `visitor`: a request from a visitor of the public site (production web mode, through the front
+ * proxy). When VISITOR_ELECTION_LIMIT is set, such a request may not use the simulator's 'sim-' ids
+ * and is refused once that many other elections exist, so visitors (who can all become the
+ * election admin there) never use up the room Randomize election needs.
+ */
 export async function createElection(
   ctx: TierContext,
   actor: ElectionActor,
   body: CreateElectionRequest,
+  o: { visitor?: boolean } = {},
 ): Promise<string> {
   const electionId = body.electionId;
+  const visitorLimit = o.visitor === true ? ctx.env.visitorElectionLimit : null;
+  if (visitorLimit !== null && electionId.startsWith(SIM_ELECTION_ID_PREFIX)) {
+    throw new HttpError(
+      400,
+      'reserved_election_id',
+      `election ids starting with ${SIM_ELECTION_ID_PREFIX} are reserved for the simulator`,
+    );
+  }
   // Checked before the transaction: a bad request takes no lock and writes nothing.
   const includeOptional = normalizeIncludeOptional(ctx.jurisdictions, body.includeOptional);
   return runAction(ctx, actor, 'create', async (client, now) => {
     if ((await readElectionHead(client, electionId)) !== null) {
       throw new HttpError(409, 'election_exists', `election ${electionId} already exists`);
+    }
+    // Bounded storage for the open public demo (hosting spec 3.5): hosted mode sets 90, below
+    // MAX_ELECTION_LIST, so every election stays in federal's list. Nothing is written.
+    const limit = ctx.env.electionLimit;
+    if (limit !== null) {
+      const { rows } = await client.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM election_state',
+      );
+      if ((rows[0]?.n ?? 0) >= limit) {
+        throw new HttpError(
+          409,
+          'election_limit',
+          `this demo holds at most ${limit} elections; the operator can reset it`,
+        );
+      }
+    }
+    if (visitorLimit !== null) {
+      const { rows } = await client.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM election_state WHERE NOT starts_with(election_id, $1)`,
+        [SIM_ELECTION_ID_PREFIX],
+      );
+      if ((rows[0]?.n ?? 0) >= visitorLimit) {
+        throw new HttpError(
+          409,
+          'election_limit',
+          `visitors of this demo may create at most ${visitorLimit} elections; Randomize election still works, and the operator can reset the demo`,
+        );
+      }
     }
     await advance(ctx, client, { electionId, prev: null, now, manifestHash: null });
     await client.query(

@@ -1,7 +1,7 @@
 // What every job shares: the config, the HTTP client, sim-data, the actors' in-memory sessions and
 // the voter cache the status view reads. Voter flows run through forEachLimited with
 // MAX_VOTER_FLOWS, and only one job runs at a time, so at most 8 are in flight overall.
-import type { JurisdictionsConfig, SimManualCode, SimStatus } from '@vs/shared';
+import type { JurisdictionsConfig, SimManualCode, SimMode, SimStatus } from '@vs/shared';
 import type { ActorSession, WebIdentity } from './actors.js';
 import type { SimLog } from './log.js';
 import type { Random } from './popularity.js';
@@ -15,6 +15,25 @@ export interface BootstrapCodes {
   registrar(countyId: string): Promise<string>;
 }
 
+/**
+ * One visitor's grant (hosting spec 4.4): a NEW principal and its one-time bootstrap code, made
+ * exactly like `npm run admin:bootstrap` (server-core's BootstrapResult has this shape). The code
+ * goes only into the requester's HTTP answer: never logged, stored or shown in the status.
+ */
+export interface AccessGrant {
+  principalId: string; // uuid
+  code: string; // XXXX-XXXX-XXXX
+  expiresAt: Date;
+}
+
+/** The demo process's grant callback (tools/demo database.ts demoAccessGrants). */
+export interface AccessGrants {
+  /** A new election admin at federal. */
+  admin(): Promise<AccessGrant>;
+  /** A new registrar of this county (a configured county id; the simulator checks it first). */
+  registrar(countyId: string): Promise<AccessGrant>;
+}
+
 export const MAX_VOTER_FLOWS = 8;
 
 export interface SimContext {
@@ -23,6 +42,12 @@ export interface SimContext {
   readonly trusteesDir: string;
   readonly instanceId: string;
   readonly bootstrap: BootstrapCodes | null;
+  /** 'local' (`npm run demo`) or 'public' (`npm run host`; hosting spec 4.1). */
+  readonly mode: SimMode;
+  /** Visitors' registrar and admin grants (hosting spec 4.4); null: become-* answer 503. */
+  readonly access: AccessGrants | null;
+  /** The web identity of the simulator's passkeys and its Origin header: cfg.web.dev in local
+   *  mode, cfg.web.production in public mode. */
   readonly web: WebIdentity;
   readonly client: TierClient;
   readonly store: SimStore;
@@ -37,7 +62,8 @@ export interface SimContext {
   readonly registrars: Map<string, ActorSession>;
   /** Simulated voters per county, as last read from or written to sim-data. */
   readonly voters: Map<string, SimVoter[]>;
-  /** Codes for applicants the simulator did not create, by application id (memory only). */
+  /** Codes for applicants the simulator did not create, by application id (memory only; released
+   *  only through POST /sim/my-code to the holder of the application's status token). */
   readonly manualCodes: Map<string, SimManualCode>;
   /** The newest election the simulator randomized. */
   election: SimStatus['election'];

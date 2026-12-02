@@ -19,8 +19,8 @@ import { VirtualAuthenticator, type PersistedCredential } from '@vs/virtual-auth
 import { TierError, type TierCall, type TierClient } from './tiers.js';
 
 export interface WebIdentity {
-  origin: string; // cfg.web.dev.origin
-  rpId: string; // cfg.web.dev.rpId
+  origin: string; // cfg.web.dev.origin (local mode) or cfg.web.production.origin (public mode)
+  rpId: string; // the matching rpId
 }
 
 export function newAuthenticator(

@@ -9,6 +9,15 @@
 //   8. a summary; Ctrl+C (or stdin end with --stop-on-stdin-end) stops everything cleanly.
 // It never reads .env and never connects to any database but its own on 127.0.0.1. Every line it
 // prints passes through a redactor that removes the generated passwords.
+//
+// `npm run host` (= --hosted, hosting spec 2.2) runs the same bundle for the public site on one
+// Linux server: it refuses root, never creates keys (verify only), keeps its data in host-data/,
+// forces production web mode and the hosted bounds on the tiers, runs the simulator in public mode,
+// starts no Vite, and finally starts the front proxy that the one tunnel hostname points at.
+// SIGTERM (systemd) runs the ordered shutdown: front proxy, simulator, tiers, PostgreSQL. In hosted
+// mode PostgreSQL exiting on its own also stops everything (exit 1, so systemd restarts the tree),
+// its serious log lines reach the journal, and a storage guard makes the proxy refuse every POST
+// while host-data/ is too big or its disk too full.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -17,14 +26,28 @@ import { DEFAULT_CONFIG_PATH, loadJurisdictionsConfig, REPO_ROOT } from '@vs/sha
 import { createSimulator, formatLogLine, type Simulator } from '@vs/simulator';
 import { LocalPostgresError, type LocalPostgres } from '@vs/test-harness/postgres';
 import { DEMO_USAGE, DemoUsageError, parseDemoArgs, WEB_DEV_PORT } from './args.js';
-import { demoBootstrapCodes, DemoStateError, prepareDatabase } from './database.js';
-import { localDatabaseUrls, mergedTierEnv, strippedEnv } from './env.js';
-import { DemoKeysError, prepareKeys } from './keys.js';
-import { demoPaths } from './paths.js';
+import {
+  demoAccessGrants,
+  demoBootstrapCodes,
+  DemoStateError,
+  prepareDatabase,
+} from './database.js';
+import { hostedTierEnv, localDatabaseUrls, mergedTierEnv, strippedEnv } from './env.js';
+import {
+  formatHostedSummary,
+  hostedPostgresLogLine,
+  hostedReadyLine,
+  ROOT_REFUSAL,
+  runsAsRoot,
+} from './hosted.js';
+import { DemoKeysError, keyFilePaths, looseKeyFiles, prepareKeys } from './keys.js';
+import { demoPaths, hostedPaths } from './paths.js';
+import { startFrontProxy, type FrontProxyHandle } from './proxy.js';
 import { busyPorts, demoPorts, duplicatePorts, portInUse } from './ports.js';
 import { createRedactor, type Redactor } from './redact.js';
 import { runResetCommand } from './reset.js';
 import { allPasswords, passwordMap } from './secrets.js';
+import { startStorageGuard, type StorageGuard } from './storage.js';
 import {
   DEMO_STOP_SIGNALS,
   leftoverPostgresHint,
@@ -36,8 +59,14 @@ import { formatSummary } from './summary.js';
 
 const HEALTH_TIMEOUT_MS = 180_000;
 
+/** The front proxy's per-client budget per minute, times --visitor-rate-multiplier. */
+const PROXY_PER_CLIENT_MAX = 1200;
+
+/** Hosted: how long after PostgreSQL exited a stop must have begun for it to count as asked for
+ *  (an interactive Ctrl+C reaches PostgreSQL and this process at about the same time). */
+const PG_EXIT_GRACE_MS = 2_000;
+
 async function main(): Promise<number> {
-  const paths = demoPaths(REPO_ROOT);
   let redact: Redactor = createRedactor([]);
   const out = (line: string): void => console.log(redact(line));
   const err = (line: string): void => console.error(redact(line));
@@ -51,9 +80,16 @@ async function main(): Promise<number> {
     err(DEMO_USAGE);
     return 1;
   }
+  const paths = args.hosted ? hostedPaths(REPO_ROOT) : demoPaths(REPO_ROOT);
   if (args.mode === 'reset') return runResetCommand(paths, args.confirmed, out);
+  if (args.hosted && runsAsRoot()) {
+    err(ROOT_REFUSAL);
+    return 1;
+  }
 
   // ---- shutdown, whatever has started so far ----
+  let proxy: FrontProxyHandle | null = null;
+  let storageGuard: StorageGuard | null = null;
   let pg: LocalPostgres | null = null;
   let launcher: LauncherHandle | null = null;
   let sim: Simulator | null = null;
@@ -64,6 +100,12 @@ async function main(): Promise<number> {
       // Set now, so that whatever ends the process from here on reports this code.
       process.exitCode = code;
       out('[demo] stopping...');
+      storageGuard?.stop();
+      try {
+        await proxy?.close();
+      } catch (error) {
+        err(`[demo] stopping the front proxy failed: ${(error as Error).message}`);
+      }
       try {
         await sim?.close();
       } catch (error) {
@@ -136,6 +178,7 @@ async function main(): Promise<number> {
       sim: args.sim,
       web: args.web,
       webPort: WEB_DEV_PORT,
+      proxyPort: args.hosted ? args.proxyPort : null,
     });
     const dups = duplicatePorts(uses);
     if (dups.length > 0) return await fail(dups.join('; '));
@@ -150,20 +193,28 @@ async function main(): Promise<number> {
         } catch {
           // unreadable: the hint names no pid
         }
-        for (const line of leftoverPostgresHint(pid)) err(line);
+        for (const line of leftoverPostgresHint(pid, paths.command)) err(line);
       }
-      return await fail('stop whatever uses those ports, then run npm run demo again');
+      return await fail(`stop whatever uses those ports, then run ${paths.command} again`);
     }
     if (existsSync(paths.postmasterPid) && !(await portInUse(args.pgPort))) {
+      const pidFile = `${paths.dataName}/pg/postmaster.pid`;
       out(
-        '[demo] note: demo-data/pg/postmaster.pid is left over from a run that did not stop cleanly. ' +
+        `[demo] note: ${pidFile} is left over from a run that did not stop cleanly. ` +
           'PostgreSQL normally recovers by itself; if it does not start, make sure no postgres ' +
-          'process is left (Task Manager), delete demo-data/pg/postmaster.pid and run npm run demo again.',
+          `process is left (${args.hosted ? 'ps' : 'Task Manager'}), delete ${pidFile} and run ${paths.command} again.`,
       );
     }
 
-    // ---- 3. keys ----
-    const cfg = await prepareKeys(args.configPath, paths.keys, out);
+    // ---- 3. keys (hosted: verify only, never create) ----
+    const cfg = await prepareKeys(args.configPath, paths.keys, out, { create: !args.hosted });
+    if (args.hosted) {
+      for (const file of looseKeyFiles(keyFilePaths(cfg, paths.keys))) {
+        out(
+          `[demo] warning: ${file} can be read by other users; run chmod 600 on it (and chmod 700 on keys/)`,
+        );
+      }
+    }
     let stop = await checkpoint();
     if (stop !== null) return stop;
 
@@ -173,14 +224,37 @@ async function main(): Promise<number> {
       onSecrets: (secrets) => {
         redact = createRedactor(allPasswords(secrets));
       },
+      // Hosted (systemd): the journal must say why the database failed (FATAL/PANIC only).
+      ...(args.hosted
+        ? {
+            onPostgresLog: (line: string) => {
+              const keep = hostedPostgresLogLine(line);
+              if (keep !== null) err(keep);
+            },
+          }
+        : {}),
     });
     pg = db.pg;
+    if (args.hosted) {
+      // Tiers swallow pool errors and would answer 500 for ever: stop everything instead, with
+      // exit 1, so systemd's Restart=on-failure restarts the whole tree (PostgreSQL recovers from
+      // its WAL).
+      void db.pg.exited.then(() => {
+        setTimeout(() => {
+          if (stopping !== null) return;
+          err('[demo] PostgreSQL stopped on its own; stopping everything');
+          void shutdown(1).then(resolveExit);
+        }, PG_EXIT_GRACE_MS).unref();
+      });
+    }
     stop = await checkpoint();
     if (stop !== null) return stop;
     const urls = localDatabaseUrls(cfg, passwordMap(db.secrets), args.pgPort);
 
     // ---- 5. tiers ----
-    const merged = mergedTierEnv(process.env, urls);
+    const merged = args.hosted
+      ? hostedTierEnv(process.env, urls, { visitorRateMultiplier: args.visitorRateMultiplier })
+      : mergedTierEnv(process.env, urls);
     const { instances, missing } = planInstances(cfg, merged, {
       configPath: args.configPath,
       keysDir: paths.keys,
@@ -210,6 +284,11 @@ async function main(): Promise<number> {
         trusteesDir: paths.trustees,
         instanceId: db.info.instanceId,
         bootstrap: demoBootstrapCodes(cfg, urls),
+        // Visitors' "Become a registrar / election admin" grants (hosting spec 2.10, 4.4).
+        access: demoAccessGrants(cfg, urls),
+        mode: args.hosted ? 'public' : 'local',
+        // A class behind one NAT address (runbook): the same factor as the tiers and the proxy.
+        ...(args.hosted ? { visitorRateMultiplier: args.visitorRateMultiplier } : {}),
         // The default sink's format, through the redactor.
         log: (level, message, data) => {
           const line = redact(formatLogLine(message, data));
@@ -249,6 +328,44 @@ async function main(): Promise<number> {
       child.on('exit', (code) => {
         if (stopping === null) err(`[web] the Vite dev server exited (code ${code ?? 'none'})`);
       });
+    }
+
+    // ---- 7h. the front proxy (hosted): the one door from the tunnel ----
+    if (args.hosted) {
+      const guard = startStorageGuard({
+        dir: paths.demoData,
+        name: paths.dataName,
+        resetCommand: `${paths.command} -- --reset --yes`,
+        log: out,
+      });
+      storageGuard = guard;
+      await guard.check();
+      proxy = await startFrontProxy({
+        cfg,
+        webOrigin: cfg.web.production.origin,
+        port: args.proxyPort,
+        simPort: args.simPort,
+        limits: { perClientMax: PROXY_PER_CLIENT_MAX * args.visitorRateMultiplier },
+        storageLow: guard.low,
+        log: out,
+      });
+      stop = await checkpoint();
+      if (stop !== null) return stop;
+      for (const line of formatHostedSummary(cfg, {
+        proxyPort: proxy.port,
+        webOrigin: cfg.web.production.origin,
+        simPort: args.simPort,
+        pgPort: args.pgPort,
+        pgDir: paths.pgDir,
+        visitorRateMultiplier: args.visitorRateMultiplier,
+      })) {
+        out(line);
+      }
+      out(hostedReadyLine(proxy.port, instances.length));
+      started = true;
+      stop = await checkpoint();
+      if (stop !== null) return stop;
+      return exit;
     }
 
     // ---- 8. summary ----

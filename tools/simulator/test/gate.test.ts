@@ -1,6 +1,8 @@
-// The /sim request gate (Phase 4a spec 4.11): Host, Origin, methods, content type, body size and
-// JSON, in that order; every answer JSON, no-store, nosniff and without any access-control-*
-// header. No tier is reachable here: only the gate and the job-independent routes are exercised.
+// The local /sim request gate (Phase 4a spec 4.11; hosting spec 4.2 'local', unchanged): Host,
+// Origin, methods, content type, body size and JSON, in that order; every answer JSON, no-store,
+// nosniff and without any access-control-* header. The hosting phase's new routes (my-code,
+// become-*) pass the same gate. No tier is reachable here: only the gate and the job-independent
+// routes are exercised. The public gate is in public-gate.test.ts.
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { ErrorBodySchema, SimStatusSchema } from '@vs/shared';
@@ -52,7 +54,7 @@ describe('simulator request gate', () => {
           ['harbor', 3, 0, 0],
         ],
       );
-      assert.deepEqual(status.manualCodes, []);
+      assert.equal(status.codesWaiting, 0);
     }
     // The dev origin itself is fine on a GET too.
     const withOrigin = await simRequest(t, { path: '/sim/status', origin: WEB_ORIGIN });
@@ -248,4 +250,130 @@ describe('simulator request gate', () => {
     const address = t.sim.app.server.address();
     assert.equal(typeof address === 'object' && address?.address, '127.0.0.1');
   });
+
+  it('local mode: the status says so, with no limits and no grant callback', async () => {
+    const status = SimStatusSchema.parse((await simRequest(t, { path: '/sim/status' })).json());
+    assert.equal(status.mode, 'local');
+    assert.equal(status.limits, null);
+    assert.deepEqual(status.access, {
+      available: false,
+      registrarGrants: 0,
+      adminGrants: 0,
+      remaining: 500,
+    });
+  });
+
+  it('the new routes pass the same local gate (hosting spec 4.2)', async () => {
+    const routes = [
+      ['/sim/my-code', { countyId: 'pine', applicationId: UUID, statusToken: TOKEN }],
+      ['/sim/become-registrar', { countyId: 'pine' }],
+      ['/sim/become-admin', {}],
+    ] as const;
+    for (const [path, body] of routes) {
+      expectError(
+        await simRequest(t, { method: 'POST', path, body, origin: null }),
+        403,
+        'forbidden_origin',
+        `${path} no origin`,
+      );
+      // The production origin is not this mode's origin.
+      for (const origin of ['https://votingsystem-61a.pages.dev', 'http://evil.example']) {
+        expectError(
+          await simRequest(t, { method: 'POST', path, body, origin }),
+          403,
+          'forbidden_origin',
+          `${path} ${origin}`,
+        );
+      }
+      expectError(
+        await simRequest(t, { method: 'POST', path, body, host: 'evil.example' }),
+        403,
+        'forbidden_host',
+        `${path} host`,
+      );
+      expectError(
+        await simRequest(t, { method: 'POST', path, body: '{}', contentType: 'text/plain' }),
+        415,
+        'unsupported_media_type',
+        `${path} text/plain`,
+      );
+      const options = await t.sim.app.inject({
+        method: 'OPTIONS',
+        url: path,
+        headers: {
+          host: `127.0.0.1:${t.port}`,
+          origin: WEB_ORIGIN,
+          'access-control-request-method': 'POST',
+        },
+      });
+      assert.equal(options.statusCode, 405, path);
+      assert.deepEqual(corsHeaders(options), [], path);
+    }
+  });
+
+  it('local mode needs no cf-connecting-ip and validates the new bodies', async () => {
+    for (const [path, body] of [
+      ['/sim/my-code', { countyId: 'pine' }],
+      ['/sim/my-code', { countyId: 'pine', applicationId: 'x', statusToken: TOKEN }],
+      ['/sim/my-code', { countyId: 'pine', applicationId: UUID, statusToken: 'short' }],
+      ['/sim/become-registrar', {}],
+      ['/sim/become-registrar', { countyId: 'pine', extra: 1 }],
+      ['/sim/become-admin', { countyId: 'pine' }],
+    ] as const) {
+      expectError(
+        await simRequest(t, { method: 'POST', path, body }),
+        400,
+        'bad_request',
+        `${path} ${JSON.stringify(body)}`,
+      );
+    }
+    expectError(
+      await simRequest(t, {
+        method: 'POST',
+        path: '/sim/my-code',
+        body: { countyId: 'aurora', applicationId: UUID, statusToken: TOKEN },
+      }),
+      400,
+      'unknown_county',
+      'a state is not a county',
+    );
+    expectError(
+      await simRequest(t, {
+        method: 'POST',
+        path: '/sim/become-registrar',
+        body: { countyId: 'nowhere' },
+      }),
+      400,
+      'unknown_county',
+      'unknown county',
+    );
+    // No grant callback: 503 (after the county check).
+    for (const [path, body] of [
+      ['/sim/become-registrar', { countyId: 'pine' }],
+      ['/sim/become-admin', {}],
+    ] as const) {
+      expectError(
+        await simRequest(t, { method: 'POST', path, body }),
+        503,
+        'grants_unavailable',
+        path,
+      );
+    }
+    // The county cannot be reached (this simulator reaches no tier): 503, after one try.
+    expectError(
+      await simRequest(t, {
+        method: 'POST',
+        path: '/sim/my-code',
+        body: { countyId: 'pine', applicationId: UUID, statusToken: TOKEN },
+        clientIp: '2001:db8::1', // ignored in local mode
+      }),
+      503,
+      'tier_unavailable',
+      'county down',
+    );
+    assert.equal(t.logs.join('\n').includes(TOKEN), false);
+  });
 });
+
+const UUID = '00000000-0000-4000-8000-000000000001';
+const TOKEN = 'T0kenT0kenT0kenT0kenT0kenT0kenT0kenT0kenT0A';

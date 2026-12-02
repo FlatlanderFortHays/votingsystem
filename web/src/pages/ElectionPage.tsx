@@ -2,7 +2,7 @@
 // against the federal key pinned in the site's build, and every tier's own view side by side
 // (Phase 4a: all 19 tiers, grouped Federal, then each state followed by its counties, plus a county
 // map coloured by each county tier's status).
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { listTiers, type ElectionDetail, type ElectionList } from '@vs/shared';
 import { useApp } from '../app-context.js';
 import {
@@ -36,7 +36,9 @@ import {
 } from '../lib/election.js';
 import { statusColouring } from '../lib/map.js';
 import { describeError } from '../lib/messages.js';
+import { fixedDelay } from '../lib/polling.js';
 import { NOT_DEPLOYED_MESSAGE } from '../lib/tiers.js';
+import { usePolling } from '../use-polling.js';
 
 const POLL_MS = 5000;
 
@@ -68,14 +70,12 @@ function ElectionStatus() {
   const [checkedAt, setCheckedAt] = useState<Date | null>(null);
   // Only the newest refresh may write state (a slow answer for another election is dropped).
   const generation = useRef(0);
-  const running = useRef(false);
 
   const selected = param ?? list?.elections[0]?.electionId ?? null;
 
   const refresh = useCallback(async () => {
     const mine = ++generation.current;
     const current = () => mine === generation.current;
-    running.current = true;
     try {
       const nextList = await api.listElections();
       if (!current()) return;
@@ -105,18 +105,19 @@ function ElectionStatus() {
       setCheckedAt(new Date());
     } catch (err) {
       if (current()) setError(describeError(err));
-    } finally {
-      if (current()) running.current = false;
     }
   }, [api, cfg, param]);
 
-  useEffect(() => {
-    void refresh();
-    const t = window.setInterval(() => {
-      if (!running.current) void refresh();
-    }, POLL_MS);
-    return () => window.clearInterval(t);
-  }, [refresh]);
+  // Every 5 s while the page is visible (hosting spec 5.5); the next poll is scheduled only after
+  // the previous one ended, so polls never overlap. A new election choice restarts it.
+  usePolling(
+    async () => {
+      await refresh();
+      return { ok: true, running: false };
+    },
+    fixedDelay(POLL_MS),
+    refresh,
+  );
 
   const verification = useMemo(
     () => (detail === null ? null : verifyFederalDetail(cfg, detail)),

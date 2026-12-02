@@ -21,6 +21,7 @@
     "format:check": "prettier --check .",
     "dev": "node --import tsx services/launcher/src/main.ts",
     "demo": "node --import tsx tools/demo/src/main.ts",
+    "host": "node --import tsx tools/demo/src/main.ts --hosted",
     "keys:generate": "node --import tsx tools/keys/src/generate.ts",
     "admin:bootstrap": "node --import tsx tools/admin/src/bootstrap.ts",
     "trustee:keygen": "node --import tsx tools/trustee/src/keygen-main.ts",

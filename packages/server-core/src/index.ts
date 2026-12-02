@@ -61,14 +61,27 @@ export type {
 export { corsOriginsFor, installCors } from './cors.js';
 export {
   addressBucket,
+  ClientRateLimiter,
   clientKey,
+  clientRateLimiter,
+  enforceClientRateLimit,
   enforceRateLimit,
+  enforceSubjectRateLimit,
+  INVALID_CLIENT_IP_KEY,
+  isPublicVisitor,
   RATE_LIMITS,
   RateLimiter,
+  rateLimitClient,
   rateLimitedError,
   scaledRule,
+  VISITOR_TOTAL_LIMITS,
 } from './rate-limit.js';
-export type { RateLimitRule } from './rate-limit.js';
+export type {
+  ClientRateLimiterOptions,
+  RateLimitClass,
+  RateLimitClient,
+  RateLimitRule,
+} from './rate-limit.js';
 export { createPeerClient } from './peer-client.js';
 export type {
   PeerCallInput,

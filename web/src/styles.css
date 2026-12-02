@@ -948,13 +948,14 @@ fieldset.choice legend {
 }
 
 .map-table summary,
-.sim-voters summary {
+.sim-voters summary,
+.sim-limits summary {
   cursor: pointer;
   color: var(--accent);
   font-weight: 600;
 }
 
-/* ---- test controls (local simulator) ---- */
+/* ---- test controls (the simulator: local, or the hosted demo's shared one) ---- */
 
 .test-controls {
   border-style: dashed;
@@ -1022,4 +1023,22 @@ fieldset.choice legend {
   border-radius: 6px;
   padding: 0.1rem 0.5rem;
   user-select: all;
+}
+
+.sim-access {
+  border-top: 1px solid var(--border);
+  margin-top: 0.75rem;
+  padding-top: 0.5rem;
+}
+
+.sim-access .sim-action-row {
+  align-items: flex-end;
+  margin: 0.5rem 0;
+}
+
+.my-code {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.9rem;
 }

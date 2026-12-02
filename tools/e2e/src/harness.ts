@@ -91,9 +91,9 @@ export interface E2eCluster {
     values?: unknown[],
   ): Promise<R[]>;
   /** A registrar enrollment code from bootstrapRegistrar (what `npm run admin:bootstrap` prints). */
-  bootstrapRegistrar(countyId: string): Promise<{ principalId: string; code: string }>;
+  bootstrapRegistrar(countyId: string): Promise<BootstrapGrant>;
   /** An election admin enrollment code at federal (`npm run admin:bootstrap -- --tier federal`). */
-  bootstrapAdmin(): Promise<{ principalId: string; code: string }>;
+  bootstrapAdmin(): Promise<BootstrapGrant>;
   request<T = unknown>(
     tierId: string,
     method: 'GET' | 'POST',
@@ -113,11 +113,20 @@ export interface E2eCluster {
   close(): Promise<void>;
 }
 
+/** One bootstrap enrollment code (hosting spec 10.1: expiresAt as server-core returns it). */
+export interface BootstrapGrant {
+  principalId: string;
+  code: string;
+  expiresAt: Date;
+}
+
 export interface StartClusterOptions {
   /** true: every tier runs its registration and election sync loops on its own every
    *  syncIntervalMs (the simulator e2e); false (default): only runOnce() drives them. */
   backgroundSync?: boolean;
   syncIntervalMs?: number; // default 200; only used with backgroundSync
+  /** Merged last into every tier's env (hosting spec 10.1), e.g. VS_WEB_MODE=production. */
+  env?: Readonly<Record<string, string>>;
 }
 
 const START_ORDER = ['federal', 'aurora', 'borealis', 'pine', 'cedar', 'harbor'] as const;
@@ -231,6 +240,7 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
         RATE_LIMIT_MULTIPLIER: '100',
         LOG_LEVEL: 'silent',
         VS_WEB_MODE: 'dev',
+        ...options.env,
       };
       let handle: TierServiceHandle | null = null;
       const tier: E2eTier = {
@@ -336,7 +346,7 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
             codeTtlMs: 900_000,
             now: clock.now,
           });
-          return { principalId: out.principalId, code: out.code };
+          return { principalId: out.principalId, code: out.code, expiresAt: out.expiresAt };
         } finally {
           await pool.end();
         }
@@ -345,7 +355,7 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
         const pool = createPool(superuserUrlFor(demoDb(cfg.federal.id).database), 1);
         try {
           const out = await bootstrapAdmin(pool, { codeTtlMs: 900_000, now: clock.now });
-          return { principalId: out.principalId, code: out.code };
+          return { principalId: out.principalId, code: out.code, expiresAt: out.expiresAt };
         } finally {
           await pool.end();
         }

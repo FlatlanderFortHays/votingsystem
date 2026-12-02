@@ -123,6 +123,8 @@ export async function startElectionsRig(
   options: {
     withoutKey?: readonly string[];
     configure?: (cfg: JurisdictionsConfig) => JurisdictionsConfig;
+    /** Server env overrides (e.g. VS_WEB_MODE, ELECTION_LIMIT, RATE_LIMIT_MULTIPLIER). */
+    env?: Record<string, string>;
   } = {},
 ): Promise<ElectionsRig> {
   const fixture = loadJurisdictionsConfig(TEST_CONFIG_PATH);
@@ -147,7 +149,14 @@ export async function startElectionsRig(
     await ownerPool.end();
   }
 
-  const env = parseServerEnv({ TIER_ID: 'federal', DATABASE_URL: testDb('federal').app });
+  // RATE_LIMIT_MULTIPLIER 100 like the other tier test helpers: the route tests create far more
+  // than 10 elections an hour from one address (hosting spec 3.5's create limit).
+  const env = parseServerEnv({
+    TIER_ID: 'federal',
+    DATABASE_URL: testDb('federal').app,
+    RATE_LIMIT_MULTIPLIER: '100',
+    ...options.env,
+  });
   const pool = createPool(env.databaseUrl, 3);
   const board = createBoardStore(federal);
   const tier = getTier(cfg, 'federal');

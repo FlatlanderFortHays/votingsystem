@@ -4,9 +4,11 @@
 // the trustee CLI's own keygen), finalize, the trustees' manifest check, a cross-check that every
 // state and county holds that same manifest (what trustee:check does before Open, so an
 // equivocating federal is caught), open; then it waits for every state and county to follow. The popularity numbers it draws stay in sim-data; no tier ever
-// sees them.
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+// sees them. In public mode (hosting spec 4.6) a 13th step closes the simulator's previous OPEN
+// elections and prunes the trustee folders and popularity files beyond the newest
+// SIM_PUBLIC_KEPT_ELECTIONS, so an open public panel cannot pile up open elections or shares.
+import { readFile, rm } from 'node:fs/promises';
+import { join, relative, resolve, isAbsolute } from 'node:path';
 import {
   manifestExpectations,
   verifyElectionRecordSignature,
@@ -17,6 +19,8 @@ import {
   listTiers,
   listTrustees,
   matchTemplateContests,
+  ElectionIdSchema,
+  SIM_PUBLIC_KEPT_ELECTIONS,
   TierElectionStatusSchema,
   TrusteePublicKeySchema,
   type ElectionDetail,
@@ -28,7 +32,7 @@ import {
 import { runKeygen } from '@vs/trustee';
 import type { ActorSession } from './actors.js';
 import type { SimContext } from './context.js';
-import { SimJobError, sleep, throwIfAborted } from './errors.js';
+import { InterruptedError, SimJobError, sleep, throwIfAborted } from './errors.js';
 import type { JobControl } from './jobs.js';
 import { drawIncludeOptional, drawPopularity } from './popularity.js';
 import { runSetup } from './setup.js';
@@ -39,6 +43,7 @@ const DAY_MS = 86_400_000;
 export const ELECTION_WINDOW_MS = 7 * DAY_MS;
 const MAX_ID_SUFFIX = 9;
 const STEPS = 12;
+const STEPS_PUBLIC = 13; // + closing and pruning the previous simulator elections
 
 const pad = (n: number, w = 2): string => String(n).padStart(w, '0');
 
@@ -154,16 +159,17 @@ export async function runRandomize(
   control: JobControl,
 ): Promise<SimRandomizeResult> {
   const signal = control.signal;
+  const steps = sim.mode === 'public' ? STEPS_PUBLIC : STEPS;
   let step = 0;
   const advance = (text: string): void => {
     step += 1;
-    control.progress({ step: text, done: step - 1, total: STEPS });
+    control.progress({ step: text, done: step - 1, total: steps });
   };
 
   // 1. setup if needed (the admin only)
   advance('Signing in as the federal election admin');
   await runSetup(sim, control, { admin: true, registrars: false });
-  control.progress({ done: step, total: STEPS });
+  control.progress({ done: step, total: steps });
   const admin: ActorSession | null = sim.admin;
   if (admin === null) throw new SimJobError('setup_failed', 'no federal admin session');
 
@@ -189,6 +195,12 @@ export async function runRandomize(
         signal,
       );
     } catch (error) {
+      if (error instanceof TierError && error.errorCode === 'election_limit') {
+        throw new SimJobError(
+          'election_limit',
+          'federal already holds the most elections this demo allows; the operator can reset the demo',
+        );
+      }
       if (!(error instanceof TierError) || error.errorCode !== 'election_exists') throw error;
       if (n >= MAX_ID_SUFFIX) throw error;
     }
@@ -376,7 +388,13 @@ export async function runRandomize(
     if (open.size === followers.length || Date.now() >= deadline) break;
     await sleep(sim.pollIntervalMs, signal);
   }
-  control.progress({ done: STEPS, total: STEPS });
+
+  // 13 (public mode). Nothing here fails the job.
+  if (sim.mode === 'public') {
+    advance('Closing the previous simulator elections');
+    await closeAndPrunePrevious(sim, admin, electionId, signal);
+  }
+  control.progress({ done: steps, total: steps });
   if (mismatched.size > 0) {
     sim.log('warn', 'a tier holds another manifest than the one opened', {
       electionId,
@@ -395,4 +413,94 @@ export async function runRandomize(
     manifestHash,
     followers: { open: open.size, total: followers.length },
   };
+}
+
+/** The error code a step-13 failure is logged with (never a message: it may quote a path). */
+function failureCode(error: unknown): string {
+  if (error instanceof TierError) return error.errorCode ?? error.code;
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' ? code : 'internal';
+}
+
+/** `<trusteesDir>/<electionId>` when it is safe to delete (a simulator id strictly inside). */
+export function prunableTrusteeDir(trusteesDir: string, electionId: string): string | null {
+  if (!electionId.startsWith('sim-') || !ElectionIdSchema.safeParse(electionId).success) {
+    return null;
+  }
+  const root = resolve(trusteesDir);
+  const dir = resolve(root, electionId);
+  const rel = relative(root, dir);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel) || rel !== electionId) return null;
+  return dir;
+}
+
+/**
+ * Hosting spec 4.6 step 13: close every OPEN election the simulator randomized before
+ * `currentId` (as the federal admin), then delete the trustee folder and popularity file of each
+ * one beyond the newest SIM_PUBLIC_KEPT_ELECTIONS that federal reports as not OPEN. Failures are
+ * logged and skipped; only an abort (the simulator stopping) passes up.
+ */
+export async function closeAndPrunePrevious(
+  sim: SimContext,
+  admin: ActorSession,
+  currentId: string,
+  signal: AbortSignal,
+): Promise<void> {
+  let files;
+  try {
+    files = await sim.store.listElections();
+  } catch (error) {
+    sim.log('warn', 'previous elections not listed', { code: failureCode(error) });
+    return;
+  }
+  const federal = sim.cfg.federal.id;
+  const stateOf = new Map<string, ElectionDetail['state']>(); // what federal last said
+  for (const file of files) {
+    if (file.electionId === currentId) continue;
+    throwIfAborted(signal);
+    try {
+      const detail = await sim.client.call(
+        federal,
+        { method: 'GET', path: `/elections/${file.electionId}`, schema: ElectionDetailSchema },
+        signal,
+      );
+      stateOf.set(file.electionId, detail.state);
+      if (detail.state !== 'OPEN') continue;
+      const closed = await admin.call(
+        {
+          method: 'POST',
+          path: `/elections/${file.electionId}/close`,
+          body: { confirm: true },
+          schema: ElectionDetailSchema,
+          once: true,
+        },
+        signal,
+      );
+      stateOf.set(file.electionId, closed.state);
+      sim.log('info', 'previous election closed', { electionId: file.electionId });
+    } catch (error) {
+      if (error instanceof InterruptedError) throw error;
+      sim.log('warn', 'previous election not closed', {
+        electionId: file.electionId,
+        code: failureCode(error),
+      });
+    }
+  }
+  for (const file of files.slice(SIM_PUBLIC_KEPT_ELECTIONS)) {
+    if (file.electionId === currentId) continue;
+    const state = stateOf.get(file.electionId);
+    if (state === undefined || state === 'OPEN') continue; // unknown or still open: keep
+    throwIfAborted(signal);
+    try {
+      const dir = prunableTrusteeDir(sim.trusteesDir, file.electionId);
+      if (dir !== null) await rm(dir, { recursive: true, force: true });
+      await sim.store.deleteElection(file.electionId);
+      sim.log('info', 'election files pruned', { electionId: file.electionId });
+    } catch (error) {
+      sim.log('warn', 'election files not pruned', {
+        electionId: file.electionId,
+        code: failureCode(error),
+      });
+    }
+  }
 }

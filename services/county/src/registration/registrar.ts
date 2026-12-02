@@ -1,10 +1,21 @@
 // The registrar routes (spec 9.2, 11.3). The registrar's approval stands in for the in-person ID
 // check; the county then asks its state's DMV, records the decision, and submits the registration.
 // No pooled client or open transaction is ever held across a call to the state.
+//
+// On the public demo anyone can become a registrar (hosting spec 4.4), and an enrollment code or a
+// recovery adds rows that are never deleted (enrollment_codes, application_events). Those two
+// routes are therefore rate-limited per client, per registrar account and, for visitors of the
+// public site, for all visitors together (review F2); approve and reject act at most once per
+// application, so the application limit already bounds them.
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
+  clientRateLimiter,
+  enforceClientRateLimit,
+  enforceSubjectRateLimit,
   HttpError,
   parseOrBadRequest,
+  RATE_LIMITS,
+  VISITOR_TOTAL_LIMITS,
   withTransaction,
   type IssuedEnrollmentCode,
   type PoolClient,
@@ -187,6 +198,23 @@ export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegist
   const { ctx, auth } = deps;
   const registrar = (request: FastifyRequest): Promise<SessionInfo> =>
     auth.requireSession(request, ['registrar']);
+  // Enrollment codes and recoveries (shared budget): per client before the session, then per
+  // registrar account.
+  const codeClientLimiter = clientRateLimiter(RATE_LIMITS.registrarCode, ctx.env, {
+    visitorTotal: VISITOR_TOTAL_LIMITS.registrarCode,
+  });
+  const codeAccountLimiter = clientRateLimiter(RATE_LIMITS.registrarCode, ctx.env);
+  const codeWriter = async (request: FastifyRequest): Promise<SessionInfo> => {
+    enforceClientRateLimit(codeClientLimiter, request, ctx.env.webMode);
+    const session = await registrar(request);
+    enforceSubjectRateLimit(
+      codeAccountLimiter,
+      request,
+      ctx.env.webMode,
+      `principal:${session.principalId}`,
+    );
+    return session;
+  };
 
   app.get('/registrar/queue', async (request): Promise<RegistrarQueue> => {
     await registrar(request);
@@ -251,7 +279,7 @@ export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegist
   app.post(
     '/registrar/applications/:id/enrollment-code',
     async (request): Promise<RegistrarActionResponse> => {
-      const session = await registrar(request);
+      const session = await codeWriter(request);
       const id = applicationIdParam(request.params);
       parseOrBadRequest(EmptyRequestSchema, request.body);
       const result = await withTransaction(ctx.pool, async (client) => {
@@ -291,7 +319,7 @@ export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegist
   app.post(
     '/registrar/applications/:id/recovery',
     async (request): Promise<RegistrarActionResponse> => {
-      const session = await registrar(request);
+      const session = await codeWriter(request);
       const id = applicationIdParam(request.params);
       parseOrBadRequest(RecoveryRequestSchema, request.body);
       const result = await withTransaction(ctx.pool, async (client) => {

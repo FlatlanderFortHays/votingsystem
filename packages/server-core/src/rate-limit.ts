@@ -1,154 +1,185 @@
-// In-memory fixed-window rate limits for the public county endpoints (spec 1.5). Per process, so a
-// restart resets them; good enough for a simulation, and the multiplier lets simulator and e2e
+// In-memory fixed-window rate limits for the public endpoints (spec 1.5; DESIGN 6). Per process, so
+// a restart resets them; good enough for a simulation, and the multipliers let simulator and e2e
 // runs lift them.
-import { isIP } from 'node:net';
+//
+// Client classes (hosting spec 3.1). In production web mode a request is either a *visitor* (it
+// came through the front proxy, which always sets exactly one cf-connecting-ip, or carries any
+// cf-connecting-ip at all) or *local* (no cf-connecting-ip header and a loopback socket: the
+// simulator on the same host and tier-to-tier peers). The two classes have separate limiters with
+// separate multipliers, so the simulator's heavy traffic never uses up the visitors' budget and a
+// visitor can never obtain the local one: the presence of the header, valid or not, always means
+// visitor. In dev web mode every request is a visitor keyed on its socket address, as before.
+//
+// A per-client key can be rotated: an IPv6 client is one /64, but one home line often holds a /56
+// or /60 and a free tunnel broker hands out a /48. So the routes that add rows the app can never
+// delete (applications, elections, enrollment codes) also count every visitor together in one
+// shared bucket (`visitorTotal`, production web mode only), and the bounded tables keep room for
+// the local class (VISITOR_ELECTION_LIMIT, VISITOR_APPLICATION_LIMIT): a visitor who rotates
+// addresses can slow other visitors down for one window, but never fill what the simulator needs.
 import type { FastifyRequest } from 'fastify';
+import {
+  addressBucket,
+  CLIENT_IP_HEADER,
+  isLoopbackAddress,
+  parseClientIp,
+  RateLimiter,
+  type RateLimitRule,
+} from '@vs/shared/node';
+import type { ServerEnv } from './env.js';
 import { HttpError } from './http.js';
 
-export interface RateLimitRule {
-  max: number;
-  windowMs: number;
-}
+// The limiter and the address bucket live in @vs/shared/node (the simulator and the front proxy
+// use them too); re-exported so every existing import keeps working.
+export { addressBucket, RateLimiter };
+export type { RateLimitRule };
 
 export const RATE_LIMITS = {
   apply: { max: 5, windowMs: 600_000 },
   applicationStatus: { max: 30, windowMs: 600_000 },
   enrollmentCode: { max: 10, windowMs: 600_000 },
   login: { max: 20, windowMs: 60_000 },
+  // Federal POST /elections (hosting spec 3.5): 10 per hour per visitor, times the multiplier.
+  electionCreate: { max: 10, windowMs: 3_600_000 },
+  // Registrar writes that add rows for good (an enrollment code or a recovery: enrollment_codes
+  // and application_events have no DELETE): per client and per registrar account.
+  registrarCode: { max: 20, windowMs: 600_000 },
+} as const satisfies Record<string, RateLimitRule>;
+
+/**
+ * Every visitor together (production web mode only), in front of the routes that add rows the app
+ * can never delete: rotating addresses gains nothing beyond these (times the visitor multiplier).
+ */
+export const VISITOR_TOTAL_LIMITS = {
+  apply: { max: 60, windowMs: 600_000 }, // per county
+  electionCreate: { max: 20, windowMs: 3_600_000 },
+  registrarCode: { max: 200, windowMs: 600_000 }, // per county
 } as const satisfies Record<string, RateLimitRule>;
 
 export function scaledRule(rule: RateLimitRule, multiplier: number): RateLimitRule {
   return { max: rule.max * multiplier, windowMs: rule.windowMs };
 }
 
-interface Window {
-  start: number;
-  count: number;
+export type RateLimitClass = 'visitor' | 'local';
+
+export interface RateLimitClient {
+  key: string;
+  class: RateLimitClass;
 }
 
-export class RateLimiter {
-  private readonly rule: RateLimitRule;
-  private readonly now: () => number;
-  private readonly maxKeys: number;
-  // Map iteration order is insertion order, so the first key is the oldest window.
-  private readonly windows = new Map<string, Window>();
-
-  constructor(rule: RateLimitRule, options: { now?: () => number; maxKeys?: number } = {}) {
-    if (!Number.isInteger(rule.max) || rule.max < 1) throw new RangeError('max must be >= 1');
-    if (!Number.isInteger(rule.windowMs) || rule.windowMs < 1) {
-      throw new RangeError('windowMs must be >= 1');
-    }
-    this.rule = { max: rule.max, windowMs: rule.windowMs };
-    this.now = options.now ?? Date.now;
-    this.maxKeys = options.maxKeys ?? 10_000;
-    if (!Number.isInteger(this.maxKeys) || this.maxKeys < 1) {
-      throw new RangeError('maxKeys must be >= 1');
-    }
-  }
-
-  /** Fixed window per key. Allowed hits count; denied hits do not. */
-  hit(key: string): { allowed: boolean; retryAfterMs: number } {
-    const now = this.now();
-    let w = this.windows.get(key);
-    if (w !== undefined && now - w.start >= this.rule.windowMs) {
-      // Expired: start a fresh window, re-inserted so it is the newest key.
-      this.windows.delete(key);
-      w = undefined;
-    }
-    if (w === undefined) {
-      this.makeRoom(now);
-      w = { start: now, count: 0 };
-      this.windows.set(key, w);
-    }
-    if (w.count >= this.rule.max) {
-      return { allowed: false, retryAfterMs: Math.max(0, w.start + this.rule.windowMs - now) };
-    }
-    w.count += 1;
-    return { allowed: true, retryAfterMs: 0 };
-  }
-
-  /** Whether a hit now would be allowed, without counting anything. */
-  peek(key: string): { allowed: boolean; retryAfterMs: number } {
-    const now = this.now();
-    const w = this.windows.get(key);
-    if (w === undefined || now - w.start >= this.rule.windowMs || w.count < this.rule.max) {
-      return { allowed: true, retryAfterMs: 0 };
-    }
-    return { allowed: false, retryAfterMs: Math.max(0, w.start + this.rule.windowMs - now) };
-  }
-
-  private makeRoom(now: number): void {
-    if (this.windows.size < this.maxKeys) return;
-    for (const [k, w] of this.windows) {
-      if (now - w.start >= this.rule.windowMs) this.windows.delete(k);
-    }
-    while (this.windows.size >= this.maxKeys) {
-      const oldest = this.windows.keys().next();
-      if (oldest.done === true) break;
-      this.windows.delete(oldest.value);
-    }
-  }
-}
-
-const CF_IP_RE = /^[0-9A-Fa-f:.]{2,45}$/;
-
-/** The 8 hextets of a valid IPv6 address (zone id dropped, dotted IPv4 tail converted). */
-function ipv6Hextets(address: string): number[] | null {
-  let a = address.split('%')[0] ?? '';
-  const lastColon = a.lastIndexOf(':');
-  const tail = a.slice(lastColon + 1);
-  if (tail.includes('.')) {
-    const octets = tail.split('.').map(Number);
-    if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
-      return null;
-    }
-    const [o0 = 0, o1 = 0, o2 = 0, o3 = 0] = octets;
-    a = `${a.slice(0, lastColon + 1)}${((o0 << 8) | o1).toString(16)}:${((o2 << 8) | o3).toString(16)}`;
-  }
-  const halves = a.split('::');
-  if (halves.length > 2) return null;
-  const split = (part: string | undefined): string[] =>
-    part === undefined || part === '' ? [] : part.split(':');
-  const head = split(halves[0]);
-  const rest = split(halves[1]);
-  const missing = 8 - head.length - rest.length;
-  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
-  const groups = [...head, ...Array<string>(halves.length === 1 ? 0 : missing).fill('0'), ...rest];
-  const hextets = groups.map((g) => (/^[0-9A-Fa-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
-  return hextets.some(Number.isNaN) ? null : hextets;
-}
+/** The one shared bucket of every request whose cf-connecting-ip is present but not usable. */
+export const INVALID_CLIENT_IP_KEY = 'invalid-client-ip';
 
 /**
- * The rate-limit bucket of a client address. One IPv6 client normally controls a whole /64 (2^64
- * addresses), so IPv6 is keyed on its /64 prefix: rotating addresses inside it gains nothing.
- * IPv4-mapped IPv6 (::ffff:a.b.c.d) is keyed as the IPv4 address; IPv4 as itself.
+ * Who a request counts as (hosting spec 3.1):
+ * - dev web mode: a visitor keyed on addressBucket(request.ip);
+ * - production, no cf-connecting-ip, loopback socket: local, keyed 'local:<addressBucket(ip)>';
+ * - production, no cf-connecting-ip, other socket: a visitor keyed on the socket address;
+ * - production, one valid cf-connecting-ip: a visitor keyed on addressBucket(header);
+ * - production, cf-connecting-ip present but invalid, empty, repeated or an array: a visitor in
+ *   the one INVALID_CLIENT_IP_KEY bucket.
  */
-export function addressBucket(address: string): string {
-  const kind = isIP(address);
-  if (kind === 4) return address;
-  if (kind !== 6) return address;
-  const h = ipv6Hextets(address);
-  if (h === null) return address;
-  if (h.slice(0, 5).every((x) => x === 0) && h[5] === 0xffff) {
-    const [, , , , , , hi = 0, lo = 0] = h;
-    return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+export function rateLimitClient(
+  request: { ip: string; headers: Record<string, string | string[] | undefined> },
+  webMode: 'dev' | 'production',
+): RateLimitClient {
+  if (webMode !== 'production') return { key: addressBucket(request.ip), class: 'visitor' };
+  const header = request.headers[CLIENT_IP_HEADER];
+  if (header === undefined) {
+    if (isLoopbackAddress(request.ip)) {
+      return { key: `local:${addressBucket(request.ip)}`, class: 'local' };
+    }
+    return { key: addressBucket(request.ip), class: 'visitor' };
   }
-  return `${h
-    .slice(0, 4)
-    .map((x) => x.toString(16))
-    .join(':')}::/64`;
+  const ip = parseClientIp(header);
+  if (ip === null) return { key: INVALID_CLIENT_IP_KEY, class: 'visitor' };
+  return { key: addressBucket(ip), class: 'visitor' };
 }
 
 /**
- * The client's rate-limit key: 'cf-connecting-ip' (if it is a valid address) when webMode is
- * 'production', else request.ip; then reduced by addressBucket (IPv6 /64, IPv4-mapped -> IPv4).
+ * The client's rate-limit key: rateLimitClient(request, webMode).key. In dev web mode
+ * addressBucket(request.ip); in production see rateLimitClient (a request without the header from
+ * a loopback socket is 'local:<address>', an unusable header is INVALID_CLIENT_IP_KEY).
  */
 export function clientKey(request: FastifyRequest, webMode: 'dev' | 'production'): string {
-  if (webMode === 'production') {
-    const cf = request.headers['cf-connecting-ip'];
-    if (typeof cf === 'string' && CF_IP_RE.test(cf) && isIP(cf) !== 0) return addressBucket(cf);
+  return rateLimitClient(request, webMode).key;
+}
+
+/**
+ * True for a visitor of the public site: production web mode and the visitor class. The hosted
+ * bounds that keep room for the simulator (VISITOR_ELECTION_LIMIT, VISITOR_APPLICATION_LIMIT, the
+ * reserved 'sim-' election ids) apply only to these; dev web mode has no classes.
+ */
+export function isPublicVisitor(
+  request: { ip: string; headers: Record<string, string | string[] | undefined> },
+  webMode: 'dev' | 'production',
+): boolean {
+  return webMode === 'production' && rateLimitClient(request, webMode).class === 'visitor';
+}
+
+export interface ClientRateLimiterOptions {
+  now?: () => number;
+  maxKeys?: number;
+  /** One more bucket that every visitor shares (times the visitor multiplier), counted only by
+   *  `hit(client, { total: true })`. */
+  visitorTotal?: RateLimitRule;
+}
+
+const VISITOR_TOTAL_KEY = 'all-visitors';
+
+/**
+ * Two fixed-window limiters, one per class: rule.max * the class's multiplier; optionally a third
+ * bucket that all visitors share. A request refused by any of them counts against none.
+ */
+export class ClientRateLimiter {
+  private readonly visitor: RateLimiter;
+  private readonly local: RateLimiter;
+  private readonly total: RateLimiter | null;
+
+  constructor(
+    rule: RateLimitRule,
+    multipliers: { visitor: number; local: number },
+    options: ClientRateLimiterOptions = {},
+  ) {
+    const base = {
+      ...(options.now !== undefined ? { now: options.now } : {}),
+      ...(options.maxKeys !== undefined ? { maxKeys: options.maxKeys } : {}),
+    };
+    this.visitor = new RateLimiter(scaledRule(rule, multipliers.visitor), base);
+    this.local = new RateLimiter(scaledRule(rule, multipliers.local), base);
+    this.total =
+      options.visitorTotal === undefined
+        ? null
+        : new RateLimiter(scaledRule(options.visitorTotal, multipliers.visitor), base);
   }
-  return addressBucket(request.ip);
+
+  hit(
+    client: RateLimitClient,
+    o: { total?: boolean } = {},
+  ): { allowed: boolean; retryAfterMs: number } {
+    if (client.class === 'local') return this.local.hit(client.key);
+    const total = o.total === true ? this.total : null;
+    if (total === null) return this.visitor.hit(client.key);
+    const own = this.visitor.peek(client.key);
+    const all = total.peek(VISITOR_TOTAL_KEY);
+    if (!own.allowed || !all.allowed) {
+      return { allowed: false, retryAfterMs: Math.max(own.retryAfterMs, all.retryAfterMs) };
+    }
+    this.visitor.hit(client.key);
+    total.hit(VISITOR_TOTAL_KEY);
+    return { allowed: true, retryAfterMs: 0 };
+  }
+}
+
+export function clientRateLimiter(
+  rule: RateLimitRule,
+  env: Pick<ServerEnv, 'rateLimitMultiplier' | 'localRateLimitMultiplier'>,
+  options: ClientRateLimiterOptions = {},
+): ClientRateLimiter {
+  return new ClientRateLimiter(
+    rule,
+    { visitor: env.rateLimitMultiplier, local: env.localRateLimitMultiplier },
+    options,
+  );
 }
 
 /** The 429 a denied hit answers with (retry-after in whole seconds, rounded up). */
@@ -161,6 +192,38 @@ export function rateLimitedError(retryAfterMs: number): HttpError {
 /** Throws HttpError(429, 'rate_limited', …, { 'retry-after': seconds }) when denied. */
 export function enforceRateLimit(limiter: RateLimiter, key: string): void {
   const { allowed, retryAfterMs } = limiter.hit(key);
+  if (allowed) return;
+  throw rateLimitedError(retryAfterMs);
+}
+
+/**
+ * Throws rateLimitedError (429 rate_limited, retry-after) when denied. The limiter's visitorTotal
+ * bucket counts only in production web mode (where the front proxy's visitors are told apart).
+ */
+export function enforceClientRateLimit(
+  limiter: ClientRateLimiter,
+  request: FastifyRequest,
+  webMode: 'dev' | 'production',
+): void {
+  const { allowed, retryAfterMs } = limiter.hit(rateLimitClient(request, webMode), {
+    total: webMode === 'production',
+  });
+  if (allowed) return;
+  throw rateLimitedError(retryAfterMs);
+}
+
+/**
+ * The same for one more subject (e.g. 'principal:<id>') in the request's class, so one account
+ * used from many addresses is limited too. Throws as enforceClientRateLimit.
+ */
+export function enforceSubjectRateLimit(
+  limiter: ClientRateLimiter,
+  request: FastifyRequest,
+  webMode: 'dev' | 'production',
+  subject: string,
+): void {
+  const client = rateLimitClient(request, webMode);
+  const { allowed, retryAfterMs } = limiter.hit({ key: subject, class: client.class });
   if (allowed) return;
   throw rateLimitedError(retryAfterMs);
 }

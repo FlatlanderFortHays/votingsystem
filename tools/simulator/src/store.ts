@@ -1,6 +1,7 @@
 // sim-data/ (DESIGN 9, 20; Phase 4a spec 4.12): the simulator's private state. It holds the
 // simulator's own passkeys (admin, registrars), every simulated voter's status token and passkey,
-// and each randomized election's popularity. The folder is 0700 and every file 0600, written
+// each randomized election's popularity, and grants.json: how many registrar and admin accounts
+// visitors were given (counts only; hosting spec 4.4). The folder is 0700 and every file 0600, written
 // atomically (a temp file created with flag wx and mode 0600 in the same folder, then renamed);
 // it is gitignored and never printed. Errors name the path and the invalid fields only, never a
 // value, because the values are secrets.
@@ -28,6 +29,10 @@ import { PERSISTED_PASSKEY_FORMAT } from '@vs/virtual-authenticator';
 export const SIM_STATE_FORMAT = 'vs-sim-state/v1';
 export const SIM_VOTERS_FORMAT = 'vs-sim-voters/v1';
 export const SIM_ELECTION_FORMAT = 'vs-sim-election/v1';
+export const SIM_GRANTS_FILE_FORMAT = 'vs-sim-grants/v1';
+export const SIM_ISSUED_CODES_FORMAT = 'vs-sim-issued-codes/v1';
+/** At most this many entries in issued-codes.json (Approve pending approves at most 1000). */
+export const SIM_ISSUED_CODES_MAX = 2000;
 export const SIM_DIR_MODE = 0o700;
 export const SIM_FILE_MODE = 0o600;
 
@@ -114,6 +119,35 @@ export const SimElectionFileSchema = z.strictObject({
     .max(256),
 });
 
+/**
+ * sim-data/grants.json (hosting spec 4.4): how many registrar and admin accounts visitors were
+ * given through become-registrar / become-admin. Counts only: never a code or a principal id.
+ */
+export const SimGrantsFileSchema = z.strictObject({
+  format: z.literal(SIM_GRANTS_FILE_FORMAT),
+  registrar: z.record(TierIdSchema, z.int().min(0).max(1_000_000)),
+  admin: z.int().min(0).max(1_000_000),
+});
+
+/**
+ * sim-data/issued-codes.json (review F7): which enrollment codes Approve pending issued for people's
+ * own applications, by application id and expiry only. The codes themselves stay in memory and are
+ * lost on a restart; this record lets the next Approve pending replace exactly those (the county
+ * still reports them active), and never a code a human registrar issued.
+ */
+export const SimIssuedCodesFileSchema = z.strictObject({
+  format: z.literal(SIM_ISSUED_CODES_FORMAT),
+  codes: z
+    .array(
+      z.strictObject({
+        countyId: TierIdSchema,
+        applicationId: UuidSchema,
+        expiresAt: IsoTimestampSchema,
+      }),
+    )
+    .max(SIM_ISSUED_CODES_MAX),
+});
+
 export type PersistedCredentialFile = z.infer<typeof PersistedCredentialSchema>;
 export type SimActorFile = z.infer<typeof SimActorSchema>;
 export type SimStateFile = z.infer<typeof SimStateFileSchema>;
@@ -121,6 +155,8 @@ export type SimVoterStatus = z.infer<typeof SimVoterStatusSchema>;
 export type SimVoter = z.infer<typeof SimVoterSchema>;
 export type SimVotersFile = z.infer<typeof SimVotersFileSchema>;
 export type SimElectionFile = z.infer<typeof SimElectionFileSchema>;
+export type SimGrantsFile = z.infer<typeof SimGrantsFileSchema>;
+export type SimIssuedCodesFile = z.infer<typeof SimIssuedCodesFileSchema>;
 
 /** A sim-data problem: 'sim_data_invalid' (unreadable or invalid file) or 'sim_data_mismatch'. */
 export class SimDataError extends Error {
@@ -231,6 +267,12 @@ export class SimStore {
   electionPath(electionId: string): string {
     return join(this.dir, 'elections', `${ElectionIdSchema.parse(electionId)}.json`);
   }
+  get grantsPath(): string {
+    return join(this.dir, 'grants.json');
+  }
+  get issuedCodesPath(): string {
+    return join(this.dir, 'issued-codes.json');
+  }
 
   /** Creates sim-data/, voters/ and elections/ (0700; an existing folder is tightened to 0700). */
   async ensureDirs(): Promise<void> {
@@ -300,6 +342,29 @@ export class SimStore {
   }
   writeElection(file: SimElectionFile): Promise<void> {
     return this.#write(this.electionPath(file.electionId), SimElectionFileSchema.parse(file));
+  }
+
+  /** Removes one election's popularity file (public-mode pruning, hosting spec 4.6). */
+  async deleteElection(electionId: string): Promise<void> {
+    const path = this.electionPath(electionId);
+    const prev = this.#queues.get(path) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(() => rm(path, { force: true }));
+    this.#queues.set(path, next);
+    await next;
+  }
+
+  readGrants(): Promise<SimGrantsFile | null> {
+    return readJsonFile(this.grantsPath, SimGrantsFileSchema);
+  }
+  writeGrants(file: SimGrantsFile): Promise<void> {
+    return this.#write(this.grantsPath, SimGrantsFileSchema.parse(file));
+  }
+
+  readIssuedCodes(): Promise<SimIssuedCodesFile | null> {
+    return readJsonFile(this.issuedCodesPath, SimIssuedCodesFileSchema);
+  }
+  writeIssuedCodes(file: SimIssuedCodesFile): Promise<void> {
+    return this.#write(this.issuedCodesPath, SimIssuedCodesFileSchema.parse(file));
   }
 
   /** Every election file, newest createdAt first. */

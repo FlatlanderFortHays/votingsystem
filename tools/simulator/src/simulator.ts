@@ -2,25 +2,36 @@
 // It stands in for many separate people (the federal election admin, each county's registrar,
 // the trustees, the simulated voters) and, after first-run setup, uses only the tiers' public
 // HTTP APIs. It never opens a database connection: the only way in is the bootstrap callback the
-// demo hands over for first-run setup, which returns one-time enrollment codes in memory.
+// demo hands over for first-run setup, which returns one-time enrollment codes in memory, and the
+// grant callback behind the become-registrar / become-admin test controls (hosting spec 4.4).
+// 'local' mode is `npm run demo`; 'public' mode is `npm run host`, the fully open panel of the
+// public site, bounded by per-client limits instead of a password (hosting spec 4).
 import type { AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import {
   listCounties,
+  SIM_GRANTS_TOTAL,
+  SIM_PUBLIC_KEPT_ELECTIONS,
   SIM_STATUS_FORMAT,
   simVoterTarget,
   type JurisdictionsConfig,
+  type SimJobKind,
   type SimJobView,
+  type SimLimits as SimLimitsView,
+  type SimMode,
   type SimStatus,
 } from '@vs/shared';
+import { AccessGranter } from './access.js';
 import { pruneManualCodes, runApprovePending } from './approve.js';
-import type { BootstrapCodes, SimContext } from './context.js';
-import { JobRunner } from './jobs.js';
+import type { AccessGrants, BootstrapCodes, SimContext } from './context.js';
+import { JobRunner, type JobFn } from './jobs.js';
+import { SimLimits, type SimLimitName } from './limits.js';
 import { consoleSimLog, type SimLog } from './log.js';
+import { releaseMyCode } from './mycode.js';
 import type { Random } from './popularity.js';
 import { runRandomize } from './randomize.js';
 import { runRegister } from './register.js';
-import { buildSimServer } from './server.js';
+import { buildSimServer, type SimRequestInfo } from './server.js';
 import { runSetup, setupReady } from './setup.js';
 import { SimDataError, SimStore } from './store.js';
 import { createTierClient } from './tiers.js';
@@ -32,6 +43,18 @@ export interface SimulatorOptions {
   trusteesDir: string; // parent of <electionId>/ trustee folders
   instanceId: string; // the demo database this sim-data belongs to
   bootstrap: BootstrapCodes | null; // null: actors must already be in sim-data
+  /**
+   * 'local' (default, `npm run demo`): today's loopback-only gate for the dev origin, and the dev
+   * origin and RP ID for the simulator's own passkeys. 'public' (`npm run host`): the production
+   * origin and RP ID, CORS for that origin only, per-client limits (hosting spec 4).
+   */
+  mode?: SimMode;
+  /** Visitors' registrar and admin grants (hosting spec 4.4). null or absent: the become-* routes
+   *  answer 503 grants_unavailable and status.access.available is false. */
+  access?: AccessGrants | null;
+  /** Public mode: every per-client limit times this (default 1; an integer 1-100), the same
+   *  factor the hosted demo gives the tiers and the front proxy (--visitor-rate-multiplier). */
+  visitorRateMultiplier?: number;
   tierBaseUrl?: (tierId: string) => string; // default http://127.0.0.1:<devPort>
   log?: SimLog; // default: one "[sim] message k=v" line on stdout/stderr
   now?: () => Date;
@@ -89,7 +112,12 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
   const cfg = options.cfg;
   const log = options.log ?? consoleSimLog;
   const now = options.now ?? ((): Date => new Date());
-  const web = { origin: cfg.web.dev.origin, rpId: cfg.web.dev.rpId };
+  const mode: SimMode = options.mode ?? 'local';
+  const access = options.access ?? null;
+  // Public mode: the production origin for the tier client's Origin header and for every passkey
+  // the simulator creates (its admin and registrars, the simulated voters).
+  const webCfg = mode === 'public' ? cfg.web.production : cfg.web.dev;
+  const web = { origin: webCfg.origin, rpId: webCfg.rpId };
   const tierPorts = new Map<string, number>();
   for (const s of cfg.states) {
     tierPorts.set(s.id, s.devPort);
@@ -113,6 +141,8 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
     trusteesDir: options.trusteesDir,
     instanceId: options.instanceId,
     bootstrap: options.bootstrap,
+    mode,
+    access,
     web,
     client: createTierClient({
       baseUrl,
@@ -136,9 +166,43 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
   };
   await loadCaches(sim);
 
+  // Public mode: per-client limits on the simulator's own clock (tests move it).
+  const limits =
+    mode === 'public'
+      ? new SimLimits(() => now().getTime(), options.visitorRateMultiplier ?? 1)
+      : null;
+  const granter = new AccessGranter({ cfg, access, store, log, limits });
+  await granter.load();
+  const limitsView: SimLimitsView | null =
+    limits !== null
+      ? {
+          ...structuredClone(limits.rules),
+          grantsTotal: SIM_GRANTS_TOTAL,
+          keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
+        }
+      : null;
+
   const jobs = new JobRunner({ now, log });
   let boundPort: number | null = null;
   let closing: Promise<void> | null = null;
+  // Aborted on close: an interactive tier call (my-code) stops waiting.
+  const lifetime = new AbortController();
+
+  /** Peek the limits, start the job (409 job_running), then count it (hosting spec 4.5). */
+  const startJob = (
+    req: SimRequestInfo,
+    kind: SimJobKind,
+    extra: readonly SimLimitName[],
+    fn: JobFn,
+  ): SimJobView => {
+    const names: SimLimitName[] = ['jobsPerClient', ...extra];
+    if (limits !== null && req.client !== null) limits.peek(req.client, names);
+    const view = jobs.start(kind, fn).view;
+    if (limits !== null && req.client !== null) limits.hit(req.client, names);
+    return view;
+  };
+  const clientTag = (req: SimRequestInfo): string =>
+    limits !== null && req.client !== null ? limits.tag(req.client) : 'local';
 
   const status = (): SimStatus => {
     pruneManualCodes(sim);
@@ -164,22 +228,42 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
         };
       }),
       job: jobs.view(),
-      manualCodes: [...sim.manualCodes.values()]
-        .sort((a, b) => a.expiresAt.localeCompare(b.expiresAt))
-        .slice(0, 1000)
-        .map((m) => ({ ...m })),
+      mode,
+      // Only the count: each code goes to its applicant's own browser (POST /sim/my-code).
+      codesWaiting: sim.manualCodes.size,
+      access: granter.summary(),
+      limits: limitsView === null ? null : structuredClone(limitsView),
     };
   };
 
   const app = buildSimServer({
+    mode,
     origin: web.origin,
     boundPort: () => boundPort,
     routes: {
-      status,
-      randomize: () => jobs.start('randomize', (control) => runRandomize(sim, control)).view,
-      register: (body) => jobs.start('register', (control) => runRegister(sim, control, body)).view,
-      approvePending: () =>
-        jobs.start('approve_pending', (control) => runApprovePending(sim, control)).view,
+      status: (req) => {
+        if (limits !== null && req.client !== null) {
+          limits.consume(req.client, ['statusPerClient']);
+        }
+        return status();
+      },
+      randomize: (req) =>
+        startJob(req, 'randomize', ['randomizePerClient', 'randomizeGlobal'], (control) =>
+          runRandomize(sim, control),
+        ),
+      register: (body, req) =>
+        startJob(req, 'register', [], (control) => runRegister(sim, control, body)),
+      approvePending: (req) =>
+        startJob(req, 'approve_pending', [], (control) => runApprovePending(sim, control)),
+      myCode: (body, req) => {
+        // Counted on every attempt, a wrong token or a bad body included.
+        if (limits !== null && req.client !== null) {
+          limits.consume(req.client, ['myCodePerClient']);
+        }
+        return releaseMyCode(sim, body, lifetime.signal, req.clientIp);
+      },
+      becomeRegistrar: (body, req) => granter.becomeRegistrar(body, req.client, clientTag(req)),
+      becomeAdmin: (body, req) => granter.becomeAdmin(body, req.client, clientTag(req)),
     },
   });
 
@@ -198,6 +282,7 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
     },
     close() {
       closing ??= (async () => {
+        lifetime.abort();
         await jobs.close();
         await store.flush();
         await app.close();

@@ -15,13 +15,7 @@ import {
 import { withTransaction, type Queryable } from './db.js';
 import type { TierContext, TierExtension } from './extension.js';
 import { parseOrBadRequest } from './http.js';
-import {
-  clientKey,
-  enforceRateLimit,
-  RateLimiter,
-  scaledRule,
-  type RateLimitRule,
-} from './rate-limit.js';
+import { clientRateLimiter, enforceClientRateLimit, type RateLimitRule } from './rate-limit.js';
 
 /** Registered voters per county id for the given counties (missing ids count as 0). */
 export type RegisteredVotersQuery = (
@@ -94,12 +88,12 @@ export function createCountsExtension(
   ctx: TierContext,
   deps: { registeredVoters: RegisteredVotersQuery | null },
 ): TierExtension {
-  const limiter = new RateLimiter(scaledRule(COUNTS_RATE_LIMIT, ctx.env.rateLimitMultiplier));
+  const limiter = clientRateLimiter(COUNTS_RATE_LIMIT, ctx.env);
   return {
     name: 'counts',
     register(app: FastifyInstance): void {
       app.get('/counts', async (request): Promise<TierCounts> => {
-        enforceRateLimit(limiter, clientKey(request, ctx.env.webMode));
+        enforceClientRateLimit(limiter, request, ctx.env.webMode);
         const query = parseOrBadRequest(CountsQuerySchema, request.query);
         return readTierCounts(ctx, deps.registeredVoters, query.election ?? null);
       });

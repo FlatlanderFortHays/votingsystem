@@ -11,6 +11,15 @@ import {
 } from '../keyfile.js';
 import { TIER_ID_RE } from '../primitives.js';
 
+export {
+  addressBucket,
+  CLIENT_IP_HEADER,
+  isLoopbackAddress,
+  parseClientIp,
+  RateLimiter,
+} from './rate-limit.js';
+export type { RateLimitRule } from './rate-limit.js';
+
 export const REPO_ROOT: string = fileURLToPath(new URL('../../../../', import.meta.url));
 export const DEFAULT_CONFIG_PATH: string = join(REPO_ROOT, 'config', 'jurisdictions.json');
 // The six-tier fixture every test loads (DESIGN 3). Never used by dev, demo, launcher, CLIs or the

@@ -4,15 +4,27 @@ import { describe, test } from 'node:test';
 import type { z } from 'zod';
 import {
   SIM_DEFAULT_PORT,
+  SIM_GRANT_FORMAT,
+  SIM_GRANTS_TOTAL,
   SIM_MAX_VOTERS_PER_COUNTY,
+  SIM_MY_CODE_FORMAT,
+  SIM_PATHS,
+  SIM_PUBLIC_KEPT_ELECTIONS,
+  SIM_PUBLIC_LIMITS,
   SIM_STATUS_FORMAT,
   SIM_VOTER_IDENTITY_OFFSET,
+  SimAccessGrantSchema,
   SimApprovePendingRequestSchema,
   SimApprovePendingResultSchema,
+  SimBecomeAdminRequestSchema,
+  SimBecomeRegistrarRequestSchema,
   SimErrorSchema,
   SimJobResultSchema,
   SimJobViewSchema,
+  SimLimitsSchema,
   SimManualCodeSchema,
+  SimMyCodeRequestSchema,
+  SimMyCodeResponseSchema,
   SimRandomizeRequestSchema,
   SimRandomizeResultSchema,
   SimRegisterRequestSchema,
@@ -43,6 +55,24 @@ describe('constants', () => {
     // Simulated voters use DMV regular indexes 70..199.
     assert.equal(SIM_VOTER_IDENTITY_OFFSET + SIM_MAX_VOTERS_PER_COUNTY - 1, 199);
   });
+  test('routes and public limits (hosting spec 4)', () => {
+    assert.deepEqual(Object.values(SIM_PATHS), [
+      '/sim/status',
+      '/sim/randomize',
+      '/sim/register',
+      '/sim/approve-pending',
+      '/sim/my-code',
+      '/sim/become-registrar',
+      '/sim/become-admin',
+    ]);
+    assert.equal(SIM_GRANTS_TOTAL, 500);
+    assert.equal(SIM_PUBLIC_KEPT_ELECTIONS, 5);
+    ok(SimLimitsSchema, {
+      ...SIM_PUBLIC_LIMITS,
+      grantsTotal: SIM_GRANTS_TOTAL,
+      keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
+    });
+  });
 });
 
 describe('simVoterTarget', () => {
@@ -71,6 +101,22 @@ describe('simVoterTarget', () => {
 });
 
 describe('requests', () => {
+  test('become-registrar takes a county id, become-admin {}', () => {
+    ok(SimBecomeRegistrarRequestSchema, { countyId: 'pine' });
+    bad(SimBecomeRegistrarRequestSchema, {});
+    bad(SimBecomeRegistrarRequestSchema, { countyId: 'Pine' });
+    bad(SimBecomeRegistrarRequestSchema, { countyId: 'pine', role: 'admin' });
+    ok(SimBecomeAdminRequestSchema, {});
+    bad(SimBecomeAdminRequestSchema, { tierId: 'federal' });
+  });
+  test('my-code: county, application id and status token', () => {
+    const req = { countyId: 'pine', applicationId: UUID, statusToken: K };
+    ok(SimMyCodeRequestSchema, req);
+    bad(SimMyCodeRequestSchema, { ...req, statusToken: 'short' });
+    bad(SimMyCodeRequestSchema, { ...req, applicationId: 'x' });
+    bad(SimMyCodeRequestSchema, { countyId: 'pine', applicationId: UUID });
+    bad(SimMyCodeRequestSchema, { ...req, extra: 1 });
+  });
   test('randomize and approve-pending take {}', () => {
     ok(SimRandomizeRequestSchema, {});
     bad(SimRandomizeRequestSchema, { electionId: 'x' });
@@ -218,19 +264,29 @@ const manualCode = {
   code: 'ABCD-EFGH-JKMN',
   expiresAt: T1,
 };
+const limits = {
+  ...SIM_PUBLIC_LIMITS,
+  grantsTotal: SIM_GRANTS_TOTAL,
+  keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
+};
 const status = {
   format: SIM_STATUS_FORMAT,
+  mode: 'local',
   ready: true,
   setup: { admin: true, registrars: [{ countyId: 'pine', ready: true }] },
   election: { electionId: 'sim-20261201-000000', includeOptional: [], createdAt: T0 },
   voters: [{ countyId: 'pine', defaultTarget: 3, simulated: 3, enrolled: 2 }],
   job: running,
-  manualCodes: [manualCode],
+  codesWaiting: 1,
+  access: { available: true, registrarGrants: 2, adminGrants: 1, remaining: 497 },
+  limits: null,
 };
 
 describe('SimStatusSchema', () => {
-  test('a full status and a fresh one', () => {
+  test('a local status, a public one and a fresh one', () => {
+    assert.equal(SIM_STATUS_FORMAT, 'vs-sim-status/v2');
     ok(SimStatusSchema, status);
+    ok(SimStatusSchema, { ...status, mode: 'public', limits });
     ok(SimStatusSchema, {
       ...status,
       ready: false,
@@ -238,19 +294,66 @@ describe('SimStatusSchema', () => {
       election: null,
       voters: [],
       job: null,
-      manualCodes: [],
+      codesWaiting: 0,
+      access: { available: false, registrarGrants: 0, adminGrants: 0, remaining: 500 },
     });
   });
   test('refusals', () => {
-    bad(SimStatusSchema, { ...status, format: 'vs-sim-status/v2' });
+    bad(SimStatusSchema, { ...status, format: 'vs-sim-status/v1' });
     bad(SimStatusSchema, { ...status, extra: 1 });
     bad(SimStatusSchema, { ...status, job: { ...running, state: 'paused' } });
     bad(SimStatusSchema, { ...status, election: { ...status.election, electionId: '-x' } });
-    bad(SimStatusSchema, { ...status, manualCodes: [{ ...manualCode, code: 'abcd' }] });
+    // Enrollment codes never travel in the status any more (hosting spec 4.3).
+    bad(SimStatusSchema, { ...status, manualCodes: [manualCode] });
+    bad(SimStatusSchema, { ...status, codesWaiting: -1 });
+    bad(SimStatusSchema, { ...status, mode: 'remote' });
+    // limits exactly in public mode
+    bad(SimStatusSchema, { ...status, limits });
+    bad(SimStatusSchema, { ...status, mode: 'public' });
+    bad(SimStatusSchema, { ...status, mode: 'public', limits: { ...limits, grantsTotal: -1 } });
+    bad(SimStatusSchema, {
+      ...status,
+      mode: 'public',
+      limits: { ...limits, jobsPerClient: { max: 0, windowS: 600 } },
+    });
   });
-  test('SimManualCodeSchema', () => {
+  test("SimManualCodeSchema (the simulator's in-memory shape)", () => {
     ok(SimManualCodeSchema, manualCode);
     bad(SimManualCodeSchema, { ...manualCode, expiresAt: 'tomorrow' });
     bad(SimManualCodeSchema, { ...manualCode, applicationId: 'x' });
+  });
+});
+
+describe('grants and my-code answers', () => {
+  const grant = {
+    format: SIM_GRANT_FORMAT,
+    role: 'registrar',
+    tierId: 'pine',
+    principalId: UUID,
+    code: 'ABCD-EFGH-JKMN',
+    expiresAt: T1,
+  };
+  test('SimAccessGrantSchema', () => {
+    ok(SimAccessGrantSchema, grant);
+    ok(SimAccessGrantSchema, { ...grant, role: 'admin', tierId: 'federal' });
+    bad(SimAccessGrantSchema, { ...grant, role: 'voter' });
+    bad(SimAccessGrantSchema, { ...grant, code: 'ABCDEFGHJKMN' });
+    bad(SimAccessGrantSchema, { ...grant, principalId: 'x' });
+    bad(SimAccessGrantSchema, { ...grant, format: 'vs-sim-grant/v2' });
+  });
+  test('SimMyCodeResponseSchema: a code only for a registered application', () => {
+    const answer = {
+      format: SIM_MY_CODE_FORMAT,
+      countyId: 'pine',
+      applicationId: UUID,
+      status: 'registered',
+      enrollmentCode: { code: 'ABCD-EFGH-JKMN', expiresAt: T1 },
+    };
+    ok(SimMyCodeResponseSchema, answer);
+    ok(SimMyCodeResponseSchema, { ...answer, enrollmentCode: null });
+    ok(SimMyCodeResponseSchema, { ...answer, status: 'submitted', enrollmentCode: null });
+    bad(SimMyCodeResponseSchema, { ...answer, status: 'pending_review' });
+    bad(SimMyCodeResponseSchema, { ...answer, enrollmentCode: { code: 'x', expiresAt: T1 } });
+    bad(SimMyCodeResponseSchema, { ...answer, statusToken: K });
   });
 });

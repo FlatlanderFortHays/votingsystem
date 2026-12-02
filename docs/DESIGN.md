@@ -1,6 +1,6 @@
 # VotingSystem: design
 
-Status, 2026-12-01: §18 Must items 1–4 and Phase 4a are built.
+Status, 2026-12-02: §18 Must items 1–4, Phase 4a and the hosting phase are built.
 - Built in Phase 1: the workspace skeleton, config and keys, bootstrap SQL, server-core, the signed
   board, the reconciler, and the ballot cryptography package.
 - Built in Phase 2: registration (§5), passkeys and sessions (§6), passkey recovery, and the
@@ -12,6 +12,12 @@ Status, 2026-12-01: §18 Must items 1–4 and Phase 4a are built.
   the four trustees (§7, §8.2), public `GET /counts` (§11.1, §14), the local demo `npm run demo`
   (§17), the simulator with Randomize election, Simulate registration and Approve pending (§20),
   and the county map, SIMULATION banner and test-controls panel on the website (§15).
+- Built in the hosting phase (2026-12-02): the public site `https://votingsystem-61a.pages.dev` is
+  the full demo. `npm run host` runs the 19 tiers, the simulator and a front proxy on one server
+  behind one tunnel hostname (§3, §17). With it came rate-limit client classes and shared visitor
+  buckets (§6), bounds on elections and applications (§14), the simulator's public mode with open
+  test controls, "Become a registrar" and "Become election admin" (§20), and each applicant's own
+  enrollment code on the Register page (§15).
 - Not built yet: voting (Phase 4b), and the count, cheating flags and scorecard (Phase 5).
 
 **Redesign, 2026-12-01 (Patrick).** The demo moves to real places and a simpler election, and the
@@ -67,15 +73,15 @@ All voter identities are generated fakes. No real personal data ever enters the 
 | Vote recording | **Every vote goes to all 3 databases at once.** The voter's browser sends the same signed ballot to the county, state and federal servers, and each one verifies it independently. The voter sees three confirmations (§10.4). |
 | Live counts | Each tier updates its count **immediately** on every vote. Per-candidate totals stay **sealed (encrypted) until polls close**, and the number of ballots cast is public and live. Confirmed by Patrick, 2026-11-30. (Unsealing after every vote would reveal each individual vote: subtract one total from the next.) |
 | Voter login | WebAuthn passkeys [R15]. A voter can have several, and synced passkeys are fine. Lost passkeys are recovered by re-verifying with the county registrar. |
-| Database | Tests and the local demo use a **local embedded Postgres** (§17), so the 19 demo databases never touch the shared host. A public deployment would use a Postgres server shared with other production services, reached over an SSH tunnel; the guardrails in §17 apply. Host-specific details are kept out of this public repo. |
-| Hosting | Website on **Cloudflare Pages** (static build of `web/`, deployed automatically from `main`). Tier servers run on the database host and are published through a **Cloudflare Tunnel**, with one public hostname per tier instance (§3). |
+| Database | Tests, the local demo and the hosted demo use a **local embedded Postgres** (§17), so the 19 demo databases never touch a shared host. The hosted demo (2026-12-02) runs its own in `host-data/` on its server, not the shared production Postgres over an SSH tunnel that was planned before. The guardrails in §17 still apply to `npm run dev` against a database host. Host-specific details are kept out of this public repo. |
+| Hosting | Website on **Cloudflare Pages** (static build of `web/`, deployed automatically from `main`). Since the hosting phase (2026-12-02) the 19 tiers, the simulator and a **front proxy** run on one server (`npm run host`), published through **one Cloudflare Tunnel hostname**, the API origin, with one path prefix per tier instead of one hostname per tier (§3, §17). The API origin reaches the Pages build only through the build-time variable `VITE_VS_API_ORIGIN` (production environment only), so it is never committed. |
 | Repo | Public on GitHub. Secrets, keys and host details are never committed. |
 | Scale | Jurisdictions come from `config/jurisdictions.json`. Since 2026-12-01 the default is 3 real states and 15 real counties around Dallas: 19 tier databases (§3). Tests keep a small fictional six-tier topology as a fixture, `config/jurisdictions.test.json`. |
 | Framing (2026-12-01) | A **digital mail-in ballot**. The scorecard compares it with mail-in voting; in-person voting is out of scope. |
 | Demo election (2026-12-01) | One contest: Team A, Team B and sometimes Team C, created by the Randomize election test button with US-style popularity (§7, §20). |
 | Trustees (2026-12-01) | Four: the federal election office, a Team A observer, a Team B observer and an independent auditor. All four are needed to decrypt (§8.2). |
 | Anonymity (2026-12-01) | Ballots are signed with a per-election **voting passkey**, not the login passkey, and the county deletes the alias→voter link when polls close (§10.1). |
-| Test controls (2026-12-01) | A local simulator acts as voters, registrars, the admin and the trustees through the **public APIs only**. Its buttons appear on the website only when it is running (§20). |
+| Test controls (2026-12-01, public since 2026-12-02) | A simulator acts as voters, registrars, the admin and the trustees through the **public APIs only**. Its buttons appear on the website whenever it answers: locally with `npm run demo`, and on the public site, where they are **open to every visitor**. Abuse is bounded by rate limits, one job at a time and caps on what can be created, never by a password (§20). |
 | Team | Solo (Patrick). |
 
 ## 3. Jurisdictions and topology
@@ -135,24 +141,43 @@ keys, and federal handling every county's ballots.
 /api/federal           -> :8600
 /api/state/<stateId>   -> :86x0
 /api/county/<countyId> -> :86xy
-/sim                   -> :8700   (the local simulator, §20; dev only)
+/sim                   -> :8700   (the simulator, §20)
 ```
 
 `localhost` counts as a secure context, so WebAuthn works without TLS, and the RP ID is `localhost`.
 
-**Public: one site, separate tier hosts.**
+**Public: one site, one API origin** (hosting phase, 2026-12-02).
 - The website is served by Cloudflare Pages at **`https://votingsystem-61a.pages.dev`**. That
   hostname is the passkey **RP ID** for every county: `votingsystem-61a.pages.dev`. `pages.dev` is a
   public suffix, so the RP ID must be the full project hostname. A custom domain would mean a new
   RP ID, and every voter would need to enroll new passkeys.
 - Pages build settings: root directory blank, build command `npm run build --workspace web`,
-  output directory `web/dist`, and `NODE_VERSION=22`.
-- Each tier instance has its own public HTTPS hostname through the Cloudflare Tunnel (`publicUrl` in
-  config). The browser calls the three tiers **directly**, so a vote is three requests to three
-  separate servers, visible in the browser's network tab.
-- Tier servers allow CORS only from the production site origin, and verify WebAuthn with that
-  origin and RP ID. Pages preview deployments are for checking the UI and don't talk to the
-  production tiers.
+  output directory `web/dist`, and `NODE_VERSION=22`. The production environment also sets
+  `VITE_VS_API_ORIGIN=https://<api-host>` (§15). The real hostname is never committed.
+- `npm run host` (§17) runs the 19 tiers, the simulator and a **front proxy** on one server. One
+  Cloudflare Tunnel hostname, the **API origin**, points at the front proxy, which maps the same
+  paths as the Vite dev server:
+
+  | Path at the API origin | Goes to |
+  |---|---|
+  | `/api/federal`, `/api/federal/...` | federal, prefix stripped |
+  | `/api/state/<stateId>`, `/api/state/<stateId>/...` | that state, prefix and id stripped |
+  | `/api/county/<countyId>`, `/api/county/<countyId>/...` | that county, prefix and id stripped |
+  | `/sim`, `/sim/...` | the simulator, path unchanged (§20) |
+  | `/healthz` | the front proxy's own health answer (§17) |
+  | anything else, or an id not in config | 404 `not_found` |
+
+  This replaced the earlier plan of one public hostname per tier. The browser still calls the
+  three tiers **directly**, so a vote is three requests to three separate tier processes, each
+  with its own database and signing key, visible in the browser's network tab. They share one
+  hostname and one machine (THREAT_MODEL R-19).
+- The tiers listen on `127.0.0.1` only, and peers call each other there (`VS_PEER_MODE=dev`).
+  `publicUrl` in config stays null.
+- The tiers, the simulator and the front proxy's own error answers allow CORS only from the
+  production site origin, and the tiers verify WebAuthn with that origin and RP ID. Pages preview
+  deployments are built without `VITE_VS_API_ORIGIN` and make no API calls. A copy of the site
+  opened at any other address (such as a per-deployment URL) makes none either and shows "Open the
+  demo at its own address" with a link to the main site.
 - Every change to the production tunnel or host services needs Patrick's explicit approval (§17).
 
 ## 4. What each tier holds
@@ -268,11 +293,38 @@ retried by the same loops.
   another registrar or admin. State tiers have neither. Each tier's database fixes the roles it
   accepts: county migration 0101 allows voters and registrars only, and federal migration 0302
   allows admins only, with admin bootstrap codes as the only enrollment codes.
-- **Rate limits** (in memory, per process): apply 5 per 10 minutes, application status 30 per
-  10 minutes, enrollment code 10 per 10 minutes, login 20 per minute. The client key is the
-  `cf-connecting-ip` header in production and the socket address in dev. IPv6 addresses are
-  grouped by /64, because one client controls a whole /64. `RATE_LIMIT_MULTIPLIER` raises every
-  limit for simulator and e2e runs.
+- **Rate limits** (in memory, per process, fixed windows): apply 5 per 10 minutes, application
+  status 30 per 10 minutes, enrollment code 10 per 10 minutes, login 20 per minute. Since
+  2026-12-02 also: election create at federal 10 per hour, and a registrar's enrollment codes and
+  recoveries together 20 per 10 minutes, counted per client and again per registrar account (both
+  add rows that are never deleted). A refused request gets 429 `rate_limited` with `retry-after`.
+  `RATE_LIMIT_MULTIPLIER` raises every limit for simulator and e2e runs.
+  - **Client classes** (2026-12-02). In dev web mode every request is keyed on its socket address.
+    In production web mode a request is one of two classes, each with its own budget:
+    - a **visitor**: any request that carries a `cf-connecting-ip` header. One valid address is
+      the key. A header that is invalid, empty, repeated or an array puts the request in one
+      shared bucket, `invalid-client-ip`, never back on the socket address. Visitor limits are
+      times `RATE_LIMIT_MULTIPLIER`;
+    - **local**: no `cf-connecting-ip` header and a loopback socket, which means the simulator and
+      the peer tiers on the same server. The key is `local:<address>`, and the limits are times
+      `LOCAL_RATE_LIMIT_MULTIPLIER` (default: the same as `RATE_LIMIT_MULTIPLIER`; `npm run host`
+      forces 1000).
+
+    The header's presence, valid or not, never grants the local budget. The front proxy (§17)
+    refuses every request without exactly one valid `cf-connecting-ip`, drops the incoming
+    copies and sets exactly one itself, so nothing that arrives through the tunnel can be local.
+    Whoever is already on the server can reach the loopback ports directly; that is inside the
+    trust boundary (THREAT_MODEL R-11, R-13). Peer endpoints have no per-client limit; the DMV
+    `no_match` budget (§5) is per signing county and keeps using `RATE_LIMIT_MULTIPLIER`.
+  - **Shared visitor buckets** (2026-12-02). IPv6 addresses are grouped by /64, but one home line
+    often holds a /56 to /48, so a visitor can rotate keys. The routes that add rows the app can
+    never delete therefore also count every visitor together in one bucket (production web mode
+    only, times `RATE_LIMIT_MULTIPLIER`): apply 60 per 10 minutes per county, election create 20
+    per hour, and registrar enrollment codes and recoveries 200 per 10 minutes per county. A
+    request refused by either bucket counts against neither. With the visitor caps on elections
+    and applications (§14, §17), this bounds address rotation: one visitor can lock others out of
+    such a route for one window, but cannot fill storage or the simulator's room (THREAT_MODEL
+    R-17).
 - Simulated voters use `tools/virtual-authenticator`: a software P-256 authenticator that produces
   real WebAuthn registration and assertion responses. The servers run the same verification code
   for simulated and real voters.
@@ -416,7 +468,9 @@ are their own list, not tier ids.)
 
 In test mode the local simulator (§20) generates and holds all four share files, as Patrick's
 stand-in for four separate people; the federal server never holds any. It calls the trustee CLI's
-own keygen code, so the files land in `trustees/sim-<electionId>/`. Before it opens an election it
+own keygen code, so the files land in `trustees/sim-<electionId>/` (in the hosted demo
+`host-data/trustees/` on the same server as the tiers, though no tier reads them; THREAT_MODEL
+R-19). Before it opens an election it
 runs the same checks as `trustee:check` (below), in code:
 - the signed manifest against the pinned federal key and the config;
 - each of its own four keys in the manifest (S21);
@@ -506,20 +560,22 @@ or baby-step giant-step. Combining refuses to run if:
 
 | Key | Who holds it | Where | Used for |
 |---|---|---|---|
-| Tier signing key (Ed25519), one per tier instance | that tier | `keys/<tier>.key` (gitignored); root-only env file on the server | board entries, confirmations, registry records, manifests (federal) |
+| Tier signing key (Ed25519), one per tier instance | that tier | `keys/<tier>.key` (gitignored). The hosted demo's server holds a copy of the PC's `keys/` in its checkout (folder 0700, files 0600, owned by the service user), copied over SSH; `npm run host` never creates or changes a key (§17) | board entries, confirmations, registry records, manifests (federal) |
 | Tier public keys | everyone | `config/jurisdictions.json` → pinned in the SPA build | verifying all of the above |
-| Trustee share `s_i` | trustee (the local simulator, in test mode) | `trustees/<electionId>/<trustee>.share.json` (gitignored), **never on a server** | key ceremony, `trustee:check`, partial decryption |
+| Trustee share `s_i` | trustee (the simulator, in test mode) | `trustees/<electionId>/<trustee>.share.json` (gitignored); in the hosted demo `host-data/trustees/` on its server, a demonstration only (THREAT_MODEL R-19). A real trustee's share is **never on a server** | key ceremony, `trustee:check`, partial decryption |
 | Voting passkey, one per voter per election | the voter's authenticator | public key in the county's roster under the alias; **never stored with the login passkeys** | signs ballots (§10.2) |
-| Simulator state: simulated voters' software passkeys (exported from the virtual authenticator, secret keys included) and status tokens, the simulator's registrar and admin passkeys, popularity settings | the local simulator | `sim-data/` (gitignored), files mode 0600, written atomically, never printed or logged | test controls (§20) |
+| Simulator state: simulated voters' software passkeys (exported from the virtual authenticator, secret keys included) and status tokens, the simulator's registrar and admin passkeys, popularity settings | the simulator | `sim-data/` (local demo) or `host-data/sim-data/` (hosted demo), gitignored, files mode 0600, written atomically, never printed or logged | test controls (§20) |
+| Simulator counters (no secrets): `grants.json` (how many registrar and admin accounts visitors were given, counts only) and `issued-codes.json` (which applications got an enrollment code from Approve pending, by id and expiry only, never the code) | the simulator | the same `sim-data/` folder | the grant cap and replacing codes lost in a restart (§20) |
 | `K_states` (HMAC, 32 bytes) | state tiers only | `keys/states_fp.key` (gitignored), or `STATES_FP_KEY`, which wins | cross-state fingerprints (§5) |
-| DB passwords | each tier | `.env` (dev against a database host), `demo-data/secrets.json` (local demo: generated, gitignored, mode 0600), root-only env file on the server | Postgres |
+| DB passwords | each tier | `.env` (dev against a database host), `demo-data/secrets.json` (local demo) or `host-data/secrets.json` (hosted demo): generated, gitignored, mode 0600 | Postgres |
 
 `npm run keys:generate` creates any missing tier keys and writes their public keys into the config.
 It also creates `keys/states_fp.key` if it is missing. A state refuses to start without
 `K_states`. The launcher passes `STATES_FP_KEY` to state tiers only (tested), and no federal or
 county code loads the key (a source test checks federal). **Limit:** in the single-host dev layout every tier is
-started with the same `keys/` directory, so a compromised federal process could read the file. A
-real deployment gives each tier its own keys directory and OS user.
+started with the same `keys/` directory, so a compromised federal process could read the file. The
+hosted demo is the same: all 19 tiers run as one OS user with one `keys/` directory. A real
+deployment gives each tier its own keys directory and OS user.
 If a public key in the config doesn't match an existing key file, it stops without writing
 anything. Key files are JSON (`vs-tier-key/v1`). A service can instead read its key from
 `TIER_SIGNING_KEY_<ID>`.
@@ -920,12 +976,12 @@ signature (T). The rest are public.
 
 | Tier | Method + path | Auth | Purpose |
 |---|---|---|---|
-| county | `POST /applications` | – (rate-limited) | apply to register; returns the application id and a status token (built) |
+| county | `POST /applications` | – (rate-limited) | apply to register; returns the application id and a status token. 429 `rate_limited` (§6: per client, and per county for all visitors together); 409 `application_limit` once the county holds `APPLICATION_LIMIT` applications, or for a visitor of the public site `VISITOR_APPLICATION_LIMIT` (the message then says "from the website"), nothing written (built) |
 | county | `GET /applications/:id/status` | status token as Bearer | application status (built) |
 | county | `GET /registrar/queue` | R | submitted and recently decided applications (built) |
 | county | `POST /registrar/applications/:id/{approve,reject}` | R | registrar decision; approve runs the DMV check and the registry submission (built) |
-| county | `POST /registrar/applications/:id/enrollment-code` | R | issue or re-issue a voter's code; 409 if not `registered` or already enrolled (built) |
-| county | `POST /registrar/applications/:id/recovery` | R | revoke all passkeys and sessions; a code only if `registered` (built) |
+| county | `POST /registrar/applications/:id/enrollment-code` | R | issue or re-issue a voter's code; 409 if not `registered` or already enrolled; 429 `rate_limited` per client (before the session check), per registrar account and for all visitors together, a budget shared with recovery (§6) (built) |
+| county | `POST /registrar/applications/:id/recovery` | R | revoke all passkeys and sessions; a code only if `registered`; 429 as for enrollment-code (built) |
 | county | `GET /voter/registration` | V | the voter's own registration status (built) |
 | county | `POST /passkeys/register/{options,verify}` | enrollment code or V | enroll a passkey (built) |
 | county | `POST /login/{options,verify}` | – (rate-limited) | discoverable passkey login → session token (built) |
@@ -939,7 +995,7 @@ signature (T). The rest are public.
 | federal | `GET /fingerprints/flags?after=&limit=` | T (state) | duplicate flags for that state, by cursor (built) |
 | federal | `POST /passkeys/register/{options,verify}`, `POST /login/{options,verify}`, `GET /session`, `POST /logout`, `GET /passkeys` | admin bootstrap code or A | election admin passkeys and sessions, the same routes as a county's (built) |
 | federal | `GET /elections`, `GET /elections/:id` | – | the 100 newest elections; one election with its trustee slots, signed manifest and signed lifecycle records. Followers, the website and `trustee:check` verify everything in it (built) |
-| federal | `POST /elections` | A | `{electionId, includeOptional}` → create (DRAFT); 409 `election_exists`, 400 `unknown_optional_option` (built) |
+| federal | `POST /elections` | A | `{electionId, includeOptional}` → create (DRAFT); 409 `election_exists`, 400 `unknown_optional_option`. 429 `rate_limited` (10 per hour per visitor plus 20 per hour for all visitors, checked before the session, §6); 409 `election_limit` once federal holds `ELECTION_LIMIT` elections, or for a visitor of the public site once `VISITOR_ELECTION_LIMIT` elections exist whose ids don't start with `sim-`; 400 `reserved_election_id` for a visitor using a `sim-` id (reserved for the simulator). Nothing is written on a refusal (built) |
 | federal | `POST /elections/:id/start-ceremony` | A | DRAFT → KEY_CEREMONY (built) |
 | federal | `POST /elections/:id/trustees` | A | upload one trustee public key with its proof; 400 `invalid_trustee_key` or `unknown_trustee`, 409 `trustee_exists`, `duplicate_key` or `manifest_finalized` (built) |
 | federal | `POST /elections/:id/finalize` | A | `{opensAt, closesAt}` → the signed manifest; 409 `trustees_missing` or `manifest_exists`, 400 `bad_window` (built) |
@@ -959,7 +1015,22 @@ signature (T). The rest are public.
 | all | `GET /roster?election=&county=` | – | the county's roster: aliases and voting keys, no names |
 | all | `POST /elections/:id/shares` | trustee proof | decryption shares |
 
-The local simulator's own `/sim` routes are not tier routes; they are listed in §20.
+**Limits for the hosted demo** (2026-12-02). Four optional variables bound what the open public
+demo can store. Unset means no limit; `npm run host` sets them (§17):
+
+| Variable | Tier | Value in `npm run host` | Effect |
+|---|---|---|---|
+| `ELECTION_LIMIT` | federal | 90 | `POST /elections` answers 409 `election_limit` once `election_state` holds this many rows. 90 stays below the 100 elections federal lists, so every election stays in the list followers read |
+| `VISITOR_ELECTION_LIMIT` | federal | 20 | production web mode, visitors only: the same 409 once this many elections not made by the simulator exist, and `sim-` ids are refused (400 `reserved_election_id`). At most `ELECTION_LIMIT` |
+| `APPLICATION_LIMIT` | county | 2000 | `POST /applications` answers 409 `application_limit` once the county holds this many applications. Concurrent applies may overshoot by at most the pool size |
+| `VISITOR_APPLICATION_LIMIT` | county | 1800 | production web mode, visitors only: the same 409 at this count, so the rest stays free for the simulated voters (at most 130 per county). At most `APPLICATION_LIMIT` |
+
+The checks run inside the create transaction, after the existing checks (`election_exists`,
+`wrong_county`), so a refusal writes nothing. A tier refuses to start if a visitor limit is above
+its total.
+
+The simulator's own `/sim` routes are not tier routes; they are listed in §20, including the
+hosting phase's `POST /sim/my-code`, `POST /sim/become-registrar` and `POST /sim/become-admin`.
 
 ## 15. Website (Vite + React SPA)
 
@@ -970,7 +1041,7 @@ are real places, so the site must never look like official election infrastructu
 | Page | Who | Notes |
 |---|---|---|
 | `/` | anyone | home page: the **county map**, plus links (built in Phase 4a). Until voting exists it colours each county by registered voters (the state's registry count, the county's own as a fallback) |
-| `/register` | voter | apply with a generated sample identity, see status (built). Counties are grouped by state. The website's sample identities use DMV indexes 0–69, and simulated voters use 70–199, so a manual applicant never collides with a simulated one |
+| `/register` | voter | apply with a generated sample identity, see status (built). Counties are grouped by state. The website's sample identities use DMV indexes 0–69, and simulated voters use 70–199, so a manual applicant never collides with a simulated one. Since 2026-12-02: on the public site a notice above the form says that anyone can become a registrar there and read applications, so use a sample identity and never enter real personal details. Once a status check shows `registered`, the page asks the simulator for the applicant's own enrollment code (`POST /sim/my-code`, with the status token it already holds) and shows it once with a copy button, its expiry and a link to `/enroll`, noting that in a real election the code would arrive by mail at the registered address. Without a code it says to press Approve pending registrations. The code is never stored. An `already_registered` result adds a hint that everyone shares the same sample identities, so pick another one |
 | `/enroll` | voter, registrar, election admin | enrollment code → passkey; "Federal election office" for an admin (built) |
 | `/login` | voter, registrar | passkey sign-in, session status, extra passkeys (built) |
 | `/election` | public | the election at every tier: state, manifest hash, last record, Match / Catching up / Mismatch. The browser verifies federal's manifest and records against the pinned key and re-checks each tier's record itself. Built for all 19 tiers: the map coloured by each county's sync status, plus a list grouped by state |
@@ -982,7 +1053,7 @@ are real places, so the site must never look like official election infrastructu
 | `/dashboard` | public | folded into the map: clicking a county shows its ballot counts **at all 3 tiers side by side**, registered voters, sealed-total match ✓/✗, alerts and cheating flags (§11.4) |
 | `/results` | public | folded into the map after the count: county winners as colours, county / state / federal results side by side |
 | `/secured` | public | **How it's secured** (Phase 5): one plain-language section per part of the system, each tagged with its course concept (confidentiality, integrity, availability, authentication, access control, privacy, separation of duties, auditing) and linked to the test button that demonstrates it |
-| test controls | Patrick, locally | a panel shown only in dev mode when the local simulator answers (§20): Randomize election, Simulate registration and Approve pending registrations (built in Phase 4a); Simulate voting, Close voting, Count votes and Simulate cheating come later. Buttons are enabled whenever no job is running. "Not ready" shows as a warning, because every job runs its setup steps first, so pressing a button is how setup is retried. The production build never calls `/sim` |
+| test controls | anyone | a panel on the home page, shown whenever the simulator answers (§20): locally with `npm run demo`, and on the public site when the build has an API origin (since 2026-12-02). Randomize election, Simulate registration and Approve pending registrations (built in Phase 4a); Simulate voting, Close voting, Count votes and Simulate cheating come later. Buttons are enabled whenever no job is running. "Not ready" shows as a warning, because every job runs its setup steps first, so pressing a button is how setup is retried. Since 2026-12-02 also **Become a registrar** (pick a county) and **Become election admin**: the one-time code is shown once with a copy button, its expiry and the next steps (`/enroll`, then `/registrar` or `/admin`); the enroll link opens a new tab and the panel says to copy the code first. The code is never put in a URL, storage or a log. The panel shows how many such accounts were given and how many remain, and that every action of one is recorded under its id. On the public site the panel says its buttons are shared by everyone using the demo and lists "Limits on this shared demo". A waiting code is shown only as a count ("each applicant sees their own code on the Register page"). On a 429 the panel keeps the last status with a "Refresh paused" note |
 | `/outbox` | dev | simulated email: vote notices, enrollment letters (Should) |
 
 **The map** shows the three states' outlines, the 15 counties in colour and their neighbours in
@@ -1005,9 +1076,26 @@ How it is built (Phase 4a):
 
 `web/public/_headers` sets the Cloudflare Pages response headers: a Content-Security-Policy with
 `frame-ancestors 'none'`, `script-src 'self'`, `object-src 'none'`, `base-uri 'none'` and
-`connect-src 'self' https:`, plus `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy:
-no-referrer`. The site is never meant to be framed, and the CSP limits what an injected script
-could reach.
+`connect-src`, plus `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy: no-referrer`. The site
+is never meant to be framed, and the CSP limits what an injected script could reach.
+
+**The API origin at build time** (hosting phase, 2026-12-02):
+- The build reads `VITE_VS_API_ORIGIN` through Vite's `loadEnv`, so `web/.env*` files count too and
+  the shell (the Pages build) wins. The value must be exactly an https origin: no path, query,
+  credentials or trailing slash. Anything else fails the build with a message naming the variable.
+  The dev server ignores it and keeps its proxy table (§3).
+- With it, the site sends every tier request to `<api origin>/api/...` and the test controls to
+  `<api origin>/sim/...`. Without it, the site behaves as before: tiers "not deployed" (the
+  message points to `npm run demo`), and no API or `/sim` request at all.
+- `connect-src 'self' https:` in `web/public/_headers` is a build-time placeholder that must
+  appear exactly once. After the bundle is written, the plugin `vs-csp-connect-src` rewrites it in
+  `dist/_headers` to `'self'` plus the API origin, or to `'self'` alone without one. The bundle and
+  the CSP use the same validated value, so they can't disagree.
+- A copy of the site opened at any address other than the production origin (a Pages
+  per-deployment URL, for example) ignores the API origin, makes no API calls and shows "Open the
+  demo at its own address" with a link.
+- The home page's map, `/election` and the test controls poll only while the page is visible
+  (`document.visibilityState`), in every mode; returning to the tab polls at once.
 
 ## 16. Repo layout (npm workspaces)
 
@@ -1045,18 +1133,23 @@ tools/test-harness/              npm test: embedded throwaway Postgres + every w
 tools/trustee/                   trustee:keygen and trustee:check (built); decryption shares later
                                  (keys stay off-server)
 tools/verifier/                  independent verifier (packages/crypto only)
-tools/simulator/                 local test-controls service (127.0.0.1:8700), run inside the demo:
-                                 randomize, simulated registration, approve pending (built); voting,
-                                 close, count, cheating, scorecard later (§20). Imports no database code
+tools/simulator/                 test-controls service (127.0.0.1:8700), run inside the demo, local or
+                                 public mode: randomize, simulated registration, approve pending,
+                                 my-code, become-registrar/admin (built); voting, close, count,
+                                 cheating, scorecard later (§20). Imports no database code
 tools/map/                       npm run map:generate: Census county shapes → web's generated SVG (built)
 tools/schema/                    npm run schema:generate: migrations → db/schema/*.sql and docs/SCHEMA.md,
                                  read back from the PostgreSQL catalog (§13.3)
-tools/demo/                      npm run demo: local embedded Postgres + all tiers + simulator + Vite
-                                 (built, §17)
+tools/demo/                      npm run demo: local embedded Postgres + all tiers + simulator + Vite;
+                                 npm run host (--hosted): the same without Vite, plus the front proxy
+                                 (proxy.ts), the storage guard and the hosted env (built, §17)
 tools/virtual-authenticator/     software WebAuthn authenticator (built); can export and restore its
                                  credentials, so the simulator keeps voters' passkeys in sim-data/
 demo-data/, sim-data/, trustees/ local state of the demo, the simulator and the trustees (gitignored)
-docs/                            this file, THREAT_MODEL.md, REFERENCES.md, SCHEMA.md (generated)
+host-data/                       the hosted demo's state: pg/, secrets.json, sim-data/, trustees/
+                                 (gitignored, §17)
+docs/                            this file, THREAT_MODEL.md, REFERENCES.md, SCHEMA.md (generated);
+                                 the operator's runbook OPS.local.md is gitignored
 ```
 
 The server plumbing (pool, transactions, advisory-locked migration runner, zod env loading, test
@@ -1089,7 +1182,8 @@ How the demo works (built in Phase 4a, `tools/demo`):
   intervals that the shell may override.
 - **What it starts.** In order: PostgreSQL, the 19 tiers through the launcher, the simulator on
   `127.0.0.1:8700` (`SIM_PORT`), and the Vite dev server on `localhost:5173`. `--no-web` and
-  `--no-sim` skip the last two.
+  `--no-sim` skip the last two. The simulator runs in local mode (§20); since 2026-12-02 its
+  my-code and become-registrar/admin routes work locally too.
 - **Measured** (19 tiers, 2026-12-01): about 2.5 GB for the Node processes, and 0.7–1.5 GB for
   PostgreSQL.
 - **Stopping.** Ctrl+C (SIGINT), SIGTERM, SIGBREAK and SIGHUP (a closed terminal) all run the
@@ -1105,7 +1199,129 @@ How the demo works (built in Phase 4a, `tools/demo`):
   folder can also break it. Don't keep `demo-data/`, `sim-data/`, `trustees/` or `keys/` in a
   folder that a file-sync client uploads.
 
-The rest of this section applies to the shared host, which only a public deployment would use.
+**Hosted demo (`npm run host`).** Built 2026-12-02 (the hosting phase). `npm run host` runs
+`node --import tsx tools/demo/src/main.ts --hosted` (the same as `npm run demo -- --hosted`). It
+runs the whole demo on one Linux server for the public site, using the same `tools/demo` code as the
+local demo. The public site then works fully: every page and every test control, as voter,
+registrar and election admin.
+
+- **What it starts**, in order:
+  1. it refuses to run as root (embedded PostgreSQL refuses root too);
+  2. it checks the ports: tiers 8600–8635, PostgreSQL 8690, simulator 8700 and the front proxy
+     8790 (`--proxy-port` or `HOST_PROXY_PORT`; the flag wins). These are the local demo's ports,
+     so the two can't run on one machine at the same time, and the port check says so;
+  3. it checks the keys and never creates or changes one: every tier key must exist and match the
+     public key pinned in config, and `keys/states_fp.key` must exist. Otherwise it stops and says
+     to copy `keys/` from the machine whose public keys are pinned. A key file that other users
+     can read gets a warning to `chmod 600` it (and `chmod 700` on `keys/`);
+  4. PostgreSQL in `host-data/pg`, then the 19 tiers, then the simulator in public mode (§20),
+     then the front proxy. No Vite: Cloudflare Pages serves the website;
+  5. a summary (no secrets, no hostname but `127.0.0.1` and the site's origin) and one ready line,
+     `[demo] ready (hosted): front proxy on http://127.0.0.1:<port>, <n> tiers, simulator in public mode`.
+
+  Everything listens on `127.0.0.1`. Nothing needs an inbound port: the tunnel connects outbound
+  and points at the front proxy.
+- **State.** Everything but `keys/` lives in the gitignored `host-data/` (folder 0700): `pg/`,
+  `secrets.json`, `demo.json`, `sim-data/` and `trustees/`. It is separate from `demo-data/`
+  because passkeys are bound to an RP ID: dev data (`localhost`) can never sign in on the public
+  site (`votingsystem-61a.pages.dev`), and the reverse. `--pg-port`, `--config` and
+  `--stop-on-stdin-end` work as in the local demo; `--no-web` and `--no-sim` are refused.
+- **Tier environment.** The same stripping as the local demo, then forced: `VS_WEB_MODE=production`
+  (the site's origin and RP ID, CORS for it), `VS_PEER_MODE=dev` (peers on loopback),
+  `LOCAL_RATE_LIMIT_MULTIPLIER=1000`, `RATE_LIMIT_MULTIPLIER=<visitor multiplier>`,
+  `ELECTION_LIMIT=90`, `VISITOR_ELECTION_LIMIT=20`, `APPLICATION_LIMIT=2000` and
+  `VISITOR_APPLICATION_LIMIT=1800` (§6, §14). Defaults the shell may override: `LOG_LEVEL=warn`,
+  `REGISTRATION_SYNC_INTERVAL_MS=1000`, `ELECTION_SYNC_INTERVAL_MS=5000`.
+- **Visitor multiplier.** `--visitor-rate-multiplier <n>` (integer 1–100, default 1) scales every
+  per-visitor limit at the tiers, the front proxy's per-client budget and the simulator's
+  per-client limits; the simulator's global limits stay as they are. It is for a class behind one
+  NAT address.
+- **What the bounds mean.** Visitors can hold at most 20 elections, filled in about 1 hour at 20
+  per hour, and that never touches Randomize election's room. Randomize alone needs about 70 runs
+  (about 5.8 hours at 12 per hour) to reach 90. Visitors fill at most 1800 applications per
+  county at 60 per 10 minutes, about 5 hours per county (counties in parallel), while Simulate
+  registration keeps working. Registrar and admin grants run out after 500 (about 8.3 hours at 60
+  per hour). After that the panel says so, and the operator resets the demo.
+- **The front proxy** (`tools/demo/src/proxy.ts`, port 8790) is the only door from the tunnel to
+  the demo. It routes the paths in §3 and refuses everything else. Its checks, in order:
+  1. method and target: GET, POST and OPTIONS only (405 `method_not_allowed`; `/healthz` is GET
+     only); GET and OPTIONS carry no body (400 `bad_request`); the target is origin-form, at most
+     2048 bytes, with no `#`, `\`, space or control character, and its path has no `%2e`, `%2f`
+     or `%5c`, no `//`, `/./` or `/../`, and doesn't end in `/.` or `/..` (400 `bad_request`);
+  2. route (404 `not_found` for any other path or an id not in config);
+  3. any `Expect` header: 417 `expectation_failed`, without reading the body;
+  4. exactly one valid `cf-connecting-ip` (Cloudflare's edge always sets it), else 400
+     `client_ip_required`. `/healthz` needs none; without one it uses one budget key shared by all
+     such checks;
+  5. the per-client budget: 1200 requests per minute (times the visitor multiplier), `/healthz`
+     included, else 429 `rate_limited` with `retry-after`;
+  6. a POST: refused with 503 `storage_full` while storage is low (below); a `content-length`
+     over the limit is 413 `payload_too_large` before anything is read; at most 64 bodies are read
+     at once (503 `busy`) and 4 per client (429). The body is read completely **before** the
+     request takes an upstream slot, and must arrive within 10 s (408 `request_timeout`, socket
+     destroyed). Limits: 256 KiB for a tier (Fastify's `bodyLimit`), 16 KiB for `/sim`; a body
+     that grows past it is cut off with 413;
+  7. in flight: at most 256 requests (503 `busy`) and 32 per client (429), then forward.
+
+  Request smuggling is closed by Node's strict parser (`insecureHTTPParser` off,
+  `requireHostHeader`, no joined duplicate headers), buffered bodies re-sent upstream with an exact
+  `content-length` (`transfer-encoding` is never forwarded), and no upgrades or CONNECT (the socket
+  is destroyed). Only `accept`, `authorization`, `content-type`, `origin`, `user-agent`,
+  `access-control-request-method` and `access-control-request-headers` are forwarded. Everything
+  else is dropped, including `cookie`, `forwarded`, `x-forwarded-*`, every `cf-*` and every
+  `x-vs-*` (tier signatures never pass the public door). The proxy then sets
+  `host: 127.0.0.1:<upstream port>` and exactly one `cf-connecting-ip`, and never adds
+  `x-forwarded-for`. From the answer it drops hop-by-hop headers and `set-cookie`, and adds
+  `cache-control: no-store` and `nosniff` if missing. Its own answers are JSON
+  `{ error, message? }` with the CORS headers for the site's origin only. Other limits: request
+  headers 16 KiB (431), headers within 20 s, the whole request within 30 s (Node checks every
+  second), keep-alive 75 s (above cloudflared's 60 s), upstream answer within 30 s (502
+  `upstream_unavailable`, 504 `upstream_timeout`), 512 connections, and 64 sockets per upstream.
+  A malformed request gets a bare 400, 408 or 431 and its socket is destroyed.
+- **`GET /healthz`** answers a cached `vs-host-health/v1`:
+  `{ status: starting | ok | degraded, tiers: { healthy, total }, simulator: ok | down | off, storage: ok | low | off, checkedAt }`,
+  200 when `ok` and 503 otherwise. A background loop refreshes it every 15 s (each tier's
+  `/health` and the simulator, 2 s timeout). A request never triggers a check, so it can't be used
+  to make the server work. It holds no host details, ports, versions or secrets.
+- **Proxy log.** Lines start with `[proxy] `. A refusal or upstream failure is
+  `[proxy] <status> <code> <METHOD> <path> client=<tag>` (plus `upstream=<tier|sim>` for 502 and
+  504), at most 30 lines per minute, then `[proxy] <n> more refusals not logged`. Every 10 minutes
+  with traffic: `[proxy] last 10 min: <n> requests, <r> refused, <e> upstream errors, <c> clients`.
+  Successful requests are not logged one by one. The client appears only as `<tag>`, the first 8
+  hex characters of HMAC-SHA256 over its key with a random key per start. Never logged: bodies,
+  query strings, header values, client addresses, codes and tokens. Paths are cut to 120
+  characters with anything outside `[A-Za-z0-9/_.:-]` replaced by `?`.
+- **Storage guard.** Every route of the open demo is rate-limited, but some tables are append-only
+  by design (sessions, `application_events`, `enrollment_codes`, the boards), so a patient visitor
+  could still make `host-data/` grow. Every 60 s the demo measures `host-data/` and the free space
+  on its file system. Above 6 GiB of data, or under 1 GiB free, the proxy answers every POST with
+  503 `storage_full` and `/healthz` says `degraded` with `storage: low`, until the operator resets
+  the demo; reading still works. The log says `[demo] storage low ...` and later
+  `[demo] storage ok again ...`. About 1.5 GB is normal.
+- **Stopping.** SIGTERM, SIGINT, SIGBREAK and SIGHUP run the ordered shutdown: the front proxy
+  (stops accepting, waits up to 10 s for requests in flight), the simulator, the tiers, then
+  PostgreSQL, bounded at 70 s. A tier that exits on its own stops everything with exit 1. So does
+  PostgreSQL exiting on its own, because the tiers would otherwise answer 500 for ever; only its
+  FATAL- and PANIC-level lines (and a few about the server itself, such as a full disk) reach the
+  log as `[postgres] ...`, never lines that can quote query values. After a crash or reboot the
+  next start reuses `host-data/` and PostgreSQL recovers from its WAL.
+- **Under systemd.** Run node directly (`ExecStart=<node> --import tsx tools/demo/src/main.ts --hosted`),
+  not npm, so SIGTERM reaches the ordered shutdown. Use `KillMode=mixed` (SIGTERM to the main
+  process only; the rest is killed only after it exits or the timeout), `TimeoutStopSec=120` and
+  `Restart=on-failure`, which restarts the whole tree after an exit 1. Run it as a dedicated
+  non-root **system** user that owns the checkout: systemd-logind's `RemoveIPC` removes a regular
+  user's shared memory when they log out, which would break PostgreSQL. Never use
+  `--stop-on-stdin-end` there (stdin is empty). The checkout needs a full `npm ci` (`tsx` is a dev
+  dependency).
+- **Reset.** `npm run host -- --reset` lists what would be deleted, and `--reset --yes` deletes
+  `host-data/` (every election, voter, account and grant; `keys/` is untouched). It refuses while
+  `host-data/pg/postmaster.pid` exists, so stop the service first. Passkeys visitors made before
+  a reset stop working.
+- **Runbook.** The operator's step-by-step setup (keys, service unit, tunnel, Pages variable,
+  checks, updates) is in `docs/OPS.local.md`, which is gitignored: it names the server.
+
+The rest of this section applies to the shared host, which neither demo uses. It covers
+`npm run dev` against a database host, and the public deployment planned before the hosting phase.
 
 The database host also runs **other live production services**, and its Postgres only listens on
 localhost. Host-specific details stay in a gitignored local file, never in this public repo.
@@ -1191,7 +1407,9 @@ Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at th
 - Independent verifier CLI.
 - The remaining attack scenarios.
 - Public deployment: website on Cloudflare Pages, tier servers behind the Cloudflare Tunnel (§3, §17).
-  The walkthrough can be recorded on localhost if this isn't ready.
+  **Done (hosting phase, 2026-12-02, before Phase 4b):** `npm run host` runs the 19 tiers, the
+  simulator and a front proxy on one server behind one tunnel hostname, and the public site is the
+  full demo with open test controls (§3, §17, §20).
 
 **Could**
 - In-person override.
@@ -1204,8 +1422,8 @@ Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at th
 ## 19. Testing
 
 `npm test` runs every workspace's tests with `node --test`, plus `web/test` and `tools/e2e`. After
-Phase 4a there are 1270 tests; 3 are skipped on Windows (POSIX file-mode checks for key, share
-and sim-data files). Every test runs against the six-tier fixture (§3); only a few config tests
+the hosting phase (2026-12-02) there are 1447 tests (1270 after Phase 4a); 3 are skipped on
+Windows (POSIX file-mode checks for key, share and sim-data files). Every test runs against the six-tier fixture (§3); only a few config tests
 load the 19-tier default on purpose.
 
 - **Crypto:**
@@ -1288,6 +1506,36 @@ load the 19-tier default on purpose.
     environment, reset and stop logic, and a PostgreSQL that was already stopped;
   - the full 19-tier demo was run by hand on 2026-12-01: ready in about 15 s on a fresh database,
     Randomize opened at all 19 tiers under one manifest hash, and 139 simulated voters enrolled.
+- **Hosted demo (hosting phase, 2026-12-02):**
+  - the front proxy (`tools/demo/test/proxy.test.ts`): routing, 404 and traversal refusals, the
+    header allowlist, one `cf-connecting-ip`, chunked bodies re-framed, 413 and 417, raw-socket
+    smuggling attempts, 502 and 504, the per-client budget and in-flight caps, a stalled body that
+    holds no upstream slot and ends at the body deadline, a malformed request whose connection is
+    closed, the capped refusal log with no query, header value, body or address in it, `/healthz`,
+    and the storage guard;
+  - hosted mode (`tools/demo/test/hosted.test.ts`): `host-data/`, the root refusal, keys verified
+    and never created, the key-permission warning, the summary, the ports, the storage
+    measurement and the PostgreSQL log filter;
+  - the hosted end to end test (`tools/demo/test/hosted.e2e.test.ts`) runs the six-tier fixture,
+    the simulator in public mode and the real front proxy: `/healthz`, CORS preflights for the
+    production origin only, setup, Randomize and Simulate registration while one visitor is
+    throttled, a visitor who registers, gets their own code with their status token and enrolls,
+    Become a registrar and Become election admin with real passkeys, proxy refusals, and no code,
+    token or client address in any log;
+  - grants against real tier databases (`tools/demo/test/access-grants.test.ts`);
+  - rate-limit client classes and shared visitor buckets (`packages/server-core/test/rate-limit.test.ts`,
+    `packages/shared/test/node-rate-limit.test.ts`), the hosted county limits
+    (`services/county/test/hosted-limits.test.ts`: application limit, rotating /64s, registrar
+    codes per client and per account) and the federal election limits
+    (`services/federal/test/election-limit.test.ts`: the total, 10 and 20 per hour, visitors'
+    share);
+  - the public simulator (`tools/simulator/test/public-gate.test.ts`, `my-code.test.ts`,
+    `access.test.ts`): the gate and CORS, every limit, the visitor multiplier, my-code releasing a
+    code only to the right status token, the exact grant cap and a `grants.json` that fails closed,
+    and replacing codes lost in a restart;
+  - the website (`web/test/api-origin.test.ts`, `vite-env.test.ts`, `polling.test.ts`): the API
+    origin rules, the CSP rewrite, `web/.env*` files and the shell, and polling only while
+    visible; and `packages/shared/test/host-schemas.test.ts` for the health and error schemas.
 - **End to end (voting, Phase 4b and 5):** tests run the simulator against the six-tier fixture
   in-process; the 19-tier map is exercised by the manual demo.
   - Simulate voting works through the public APIs only;
@@ -1299,17 +1547,21 @@ load the 19-tier default on purpose.
     on any regression.
 - **Manual:**
   - `npm run demo`, then the full button sequence on the 19-tier map;
+  - `npm run host` on the server, then the same sequence on the public site (runbook checks in
+    `docs/OPS.local.md`);
   - real passkeys on a phone and a laptop, including QR cross-device sign-in;
   - the 3-line screen with one tier stopped (Retrying… until it's restarted).
 
 ## 20. Simulator and test controls
 
-Added 2026-12-01. The simulator is a **local service** (`tools/simulator`, `127.0.0.1:8700`) that
+Added 2026-12-01. The simulator is a **service** (`tools/simulator`, `127.0.0.1:8700`) that
 stands in for many separate people: thousands of voters, each county's registrar, the federal
 election admin and the four trustees. It is what the test-controls panel on the website talks to.
 
 Built in Phase 4a: setup, Randomize election, Simulate registration and Approve pending
-registrations. It runs inside the `npm run demo` process (there is no separate command).
+registrations. It runs inside the `npm run demo` process (there is no separate command). Built in
+the hosting phase (2026-12-02): a public mode that runs inside `npm run host` behind the front
+proxy (§17), `POST /sim/my-code`, and the Become a registrar and Become election admin controls.
 
 **It has no back door.** After first-run setup it only uses the same public HTTP APIs real users
 use, so every simulated registration and ballot passes the full checks, and the cheating checks are
@@ -1317,33 +1569,120 @@ tested for real. The simulator imports no database code at all, and a source tes
 First-run setup uses the same one-time bootstrap codes a real office would (`admin:bootstrap`,
 §6) to enroll the simulator's own software passkeys as the federal admin and as a registrar in
 each county. The demo process creates those codes and hands them over through an in-memory
-callback: they are never printed or written to disk.
+callback: they are never printed or written to disk. The Become a registrar and Become election
+admin controls use a second callback of the same kind (below).
 
-**Its state** (§9) lives in the gitignored `sim-data/`, folder 0700, files 0600, written
-atomically, never printed:
+**Its state** (§9) lives in the gitignored `sim-data/` (`host-data/sim-data/` in the hosted demo),
+folder 0700, files 0600, written atomically, never printed:
 - `state.json`: the simulator's own passkeys and setup;
 - `voters/<county>.json`: each simulated voter's status, status token and passkey;
-- `elections/<id>.json`: each randomized election's popularity.
+- `elections/<id>.json`: each randomized election's popularity;
+- `grants.json` (2026-12-02): how many registrar and admin accounts visitors were given, per
+  county and for federal (`vs-sim-grants/v1`, counts only). Missing means zero. A file that can't
+  be read fails closed: no more grants until a reset;
+- `issued-codes.json` (2026-12-02): which applications Approve pending gave an enrollment code,
+  by application id and expiry only, never the code (`vs-sim-issued-codes/v1`, at most 2000
+  entries).
 
 Log lines carry only ids, counts and error codes.
 
-**It is local only.** The `/sim` API checks every request, in order:
-1. the server listens on `127.0.0.1` and answers only `Host: 127.0.0.1:<port>` or
-   `localhost:<port>`, which blocks DNS rebinding;
+**Two modes** (2026-12-02). `npm run demo` runs it in **local** mode and `npm run host` in
+**public** mode. In both it listens on `127.0.0.1` only. Every request passes a gate before any
+body is read.
+
+Local mode (unchanged from Phase 4a; the Vite dev server proxies `/sim` to it, §3):
+1. it answers only `Host: 127.0.0.1:<port>` or `localhost:<port>`, which blocks DNS rebinding;
 2. an `Origin` header, if present, must be the dev web origin;
 3. only GET and POST are allowed (405 otherwise, OPTIONS included: there is no CORS);
 4. a POST must carry that Origin and an `application/json` body of at most 16 KiB.
 
-Every answer is `no-store` JSON with no `access-control-*` header. The Vite dev server proxies
-`/sim` to it (§3). The website shows the panel only in dev mode and only when `/sim/status`
-answers, so the public Pages site never calls it.
+Answers never carry an `access-control-*` header, and there are no per-client limits.
+
+Public mode (reached only through the front proxy, which rewrites `Host` to
+`127.0.0.1:<port>` and sets exactly one `cf-connecting-ip`):
+1. the same Host rule (403 `forbidden_host`);
+2. an `Origin` header, if present, must be the production web origin (403 `forbidden_origin`);
+3. OPTIONS is a CORS preflight: the production origin, `access-control-request-method` GET or
+   POST, and request headers, if any, only `content-type`. Granted: 204 with
+   `access-control-allow-origin`, `access-control-allow-methods: GET, POST`,
+   `access-control-allow-headers: content-type`, `access-control-max-age: 600` and
+   `vary: Origin`. Otherwise 403 `cors_forbidden`. Other methods: 405 `method_not_allowed`;
+4. exactly one valid `cf-connecting-ip`, else 400 `client_ip_required`. Its /64 (IPv6) or address
+   is the client key for the limits below;
+5. a POST as in local step 4.
+
+Every public answer first loses any `access-control-*` header. Then, only if the request's Origin
+is the production origin, it gets `access-control-allow-origin`, `vary: Origin` and
+`access-control-expose-headers: retry-after`, so the site can read a 429's wait. In public mode
+the simulator also uses the production web identity: the `Origin` it sends to the tiers and the
+RP ID of every passkey it creates. Its requests to the tiers carry no `cf-connecting-ip`, so the
+tiers count it as local (§6); the one exception is my-code (below).
+
+In both modes every answer is `no-store`, `nosniff` JSON (except a 204 preflight). Errors are
+`{ error, message? }`, and a 429 carries `retry-after`. The website shows the panel whenever
+`/sim/status` answers (§15).
 
 | Route | Does |
 |---|---|
-| `GET /sim/status` | ready flag, setup progress, simulated voters per county, the running or last job, and unexpired enrollment codes for Patrick's own applications |
+| `GET /sim/status` | `vs-sim-status/v2`: mode, ready flag, setup progress, simulated voters per county, the running or last job, `codesWaiting` (how many unexpired enrollment codes are held for people's own applications; never the codes), `access` (whether grants work, registrar and admin grants so far, how many remain) and `limits` (the limits in force in public mode; null in local mode) |
 | `POST /sim/randomize` | starts a Randomize job (202) |
 | `POST /sim/register` | `{}`, `{scale}` or `{perCounty}`: starts a Simulate registration job (202) |
 | `POST /sim/approve-pending` | starts an Approve pending job (202) |
+| `POST /sim/my-code` | `{countyId, applicationId, statusToken}`: the applicant's own enrollment code, if one is held (200, below) |
+| `POST /sim/become-registrar` | `{countyId}`: a new registrar account of that county with a one-time code (201, below) |
+| `POST /sim/become-admin` | `{}`: a new federal election admin account with a one-time code (201, below) |
+
+**Enrollment codes for people's own applications.** Approve pending holds the codes it issues for
+applications it didn't create in memory only, until they expire. Since 2026-12-02 they no longer
+appear in the status (format v2) or on the panel, in either mode. The applicant's own Register page
+asks `POST /sim/my-code` with the status token it already holds. The simulator asks the county
+`GET /applications/<id>/status` with that token as Bearer: one try, 5 s timeout. In public mode it
+sends the visitor's `cf-connecting-ip` along, so the county counts the visitor's own status
+budget. Then:
+- county 401 or 404, or an answer for another application or county: 404 `not_found` (an unknown
+  id and a wrong token look the same, as at the county);
+- county 429 in public mode: 429 `rate_limited` with the county's `retry-after`;
+- unreachable, another error or an invalid answer: 503 `tier_unavailable`;
+- otherwise 200 `vs-sim-my-code/v1` with the county's status, and the code with its expiry only
+  if one is held for that application and county, it hasn't expired and the county says
+  `registered`. The code stays held until it expires, so the applicant may reload the page.
+
+The status token passes through and is never stored, logged or echoed. The log records only
+`enrollment code released` with the county. `issued-codes.json` lets the next Approve pending
+after a restart replace exactly the codes it lost (the county still reports them active), never
+a code a human registrar issued.
+
+**Become a registrar, become election admin** (both modes). Anyone using the demo can act as a
+county registrar or the federal election admin. Each request makes a **new** account at that tier
+with a one-time bootstrap code, through the demo process's callback (the same mechanism as
+`admin:bootstrap`, §6). The answer is 201 `vs-sim-grant/v1`:
+`{role, tierId, principalId, code, expiresAt}`. The code exists only in that answer: never in the
+status, a job view, a log line or a file. Every later action of the account is recorded under its
+principal id by the tiers (`application_events`, `election_admin_actions`, the `credential_enroll`
+board entry), and the simulator logs `access granted` with the role, the tier, the principal id
+and an 8-hex client tag (HMAC-SHA256 with a per-process key; `local` in local mode). Grants run one
+at a time, so the cap is exact: at most 500 registrar and admin grants per data folder (409
+`grant_limit`). Unknown county: 400 `unknown_county`. No callback: 503 `grants_unavailable`. A
+failed grant: 500 `internal` without the error's text (it may hold a database URL), and it is not
+counted.
+
+**Limits in public mode** (fixed windows; per client means per client key):
+
+| What | Limit | Counted |
+|---|---|---|
+| `GET /sim/status`, per client | 1200 per 10 minutes | every request |
+| job starts (Randomize, Simulate registration, Approve pending), per client | 10 per 10 minutes | only when a job starts |
+| Randomize, per client | 4 per hour | only when it starts |
+| Randomize, all clients | 12 per hour | only when it starts |
+| grants (both kinds), per client | 5 per hour | only when granted |
+| grants, all clients | 60 per hour | only when granted |
+| grants ever, per data folder (both modes) | 500 | when granted |
+| `POST /sim/my-code`, per client | 30 per 10 minutes | every attempt, a wrong token or bad body included |
+
+A refused request gets 429 `rate_limited` with `retry-after`. `--visitor-rate-multiplier` (§17)
+scales every per-client limit and none of the global ones, and `status.limits` shows the limits
+in force. One job at a time is unchanged (409 `job_running`), and Simulate registration needs no
+new cap: at most 130 simulated voters per county, ever.
 
 **Jobs.** One job runs at a time, and a second request answers 409 `job_running`. Every job runs
 the setup steps it still needs first, so pressing any button also retries a failed setup.
@@ -1360,16 +1699,23 @@ the setup steps it still needs first, so pressing any button also retries a fail
 
 | Button | What the simulator does |
 |---|---|
-| Randomize election | Picks the teams (Team C with probability 1/3) and a national popularity close to a real US race: Team A and Team B each drawn from 44–52%, Team C from 1–6% when it runs, normalised to 100. Each county then gets a random lean of −15 to +15 points: Team A gains half and Team B loses half, then the county's shares are normalised again. Runs create (id `sim-YYYYMMDD-HHMMSS`), key ceremony (all four trustee keys through the trustee CLI's keygen), finalize, the trustees' checks and the follower cross-check (§8.2), then open, and waits for all 18 followers. The popularity numbers stay in `sim-data/`; no tier ever sees them, and `/sim` doesn't show them either |
+| Randomize election | Picks the teams (Team C with probability 1/3) and a national popularity close to a real US race: Team A and Team B each drawn from 44–52%, Team C from 1–6% when it runs, normalised to 100. Each county then gets a random lean of −15 to +15 points: Team A gains half and Team B loses half, then the county's shares are normalised again. Runs create (id `sim-YYYYMMDD-HHMMSS`), key ceremony (all four trustee keys through the trustee CLI's keygen), finalize, the trustees' checks and the follower cross-check (§8.2), then open, and waits for all 18 followers. The popularity numbers stay in `sim-data/`; no tier ever sees them, and `/sim` doesn't show them either. In public mode (2026-12-02) a 13th step, "Closing the previous simulator elections", closes every earlier simulator election that federal still reports OPEN, then deletes the trustee folders (only `sim-` ids inside the trustees folder) and popularity files of those beyond the newest 5 that are no longer OPEN. A failure there is logged and skipped, never fails the job. A 409 `election_limit` from federal fails the job with `election_limit` ("the operator can reset the demo") |
 | Simulate registration | Registers fake voters in every county through `/applications`, approves them as that county's registrar, and enrolls their software passkeys. The target per county is `clamp(round(population / 20 000), 20, 130)`, times an optional `scale` (0–10), or exactly `perCounty`; the six-tier fixture has no populations and defaults to 3. Pressing it again tops up to the target and resumes unfinished voters. Simulated voters live in real towns of their county with fictional streets |
-| Approve pending registrations | Approves anything else waiting, such as Patrick's own application from `/register`, and shows the enrollment code for any voter it didn't create, so Patrick can enroll a real passkey on `/enroll`. It never touches an application that carries a simulated voter's identity. It sees only what the registrar queue shows (100 submitted, 50 recent per county), and the codes are held in memory only |
+| Approve pending registrations | Approves anything else waiting in every county, such as applications people submitted on `/register`, and issues an enrollment code for any voter it didn't create. Since 2026-12-02 each code appears only on its applicant's own Register page (`POST /sim/my-code`, above), where they copy it to enroll a real passkey on `/enroll`. It never touches an application that carries a simulated voter's identity. It sees only what the registrar queue shows (100 submitted, 50 recent per county), and the codes are held in memory only |
 | Simulate voting | Each simulated voter signs in, gets an alias, creates a voting passkey and casts one ballot to all three tiers, checking all three confirmations, exactly as the website does. Turnout per county is random (55–85%); each voter's choice is drawn from the county's popularity, so Team A usually wins but not always |
 | Close voting | Closes the election through the admin API (§7) |
 | Count votes (Phase 5) | Acts as the four trustees: downloads the agreed totals, posts decryption shares with proofs (§12) |
 | Simulate cheating (Phase 5) | Plays a dishonest insider by writing straight into one tier's database, the attack the checks exist for: for example, stuffing ballots at a county, or changing a stored ballot at a state (§11.4, THREAT_MODEL S01, S03, S23) |
 
-Patrick can also register and vote himself at any point while the election is open, alongside the
-simulated voters.
+Patrick, or anyone on the public site, can also register and vote at any point while the election
+is open, alongside the simulated voters.
+
+**Error codes** of `/sim` added on 2026-12-02 (all `{ error, message? }`): `client_ip_required`
+400, `unknown_county` 400, `cors_forbidden` 403, `not_found` 404 (my-code), `grant_limit` 409,
+`rate_limited` 429, `grants_unavailable` 503 and `tier_unavailable` 503. Jobs can now also fail
+with `election_limit`.
 
 In test mode one machine holds every trustee share and every simulated voter's keys. That is a
-demonstration of the mechanisms, not a real separation of power (THREAT_MODEL R-11).
+demonstration of the mechanisms, not a real separation of power (THREAT_MODEL R-11). The hosted
+demo is the same on its server, and there anyone can also hold a registrar or admin role
+(THREAT_MODEL R-17 to R-19).

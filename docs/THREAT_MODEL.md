@@ -5,7 +5,9 @@ S20–S22 (the election lifecycle and key ceremony) by Phase 3 tests. The other 
 voting and the simulator. Updated for the 2026-12-01 redesign (DESIGN status line): four named
 trustees, the per-election voting passkey, the alias link deleted at close, and the cheating flags
 (S23–S25, R-15, R-16). Phase 4a (2026-12-01) added the local simulator, whose Randomize election
-runs the S21 and S22 checks before it opens anything. This document defines what "more secure than mail-in
+runs the S21 and S22 checks before it opens anything. The hosting phase (2026-12-02) put the full
+demo on the public site with open test controls, which added adversary A9, scenarios S26–S31 and
+residual risks R-17 to R-20. This document defines what "more secure than mail-in
 voting" means for this project, and how the simulator checks it. Design details are in [DESIGN.md](DESIGN.md),
 and sources ([R#]) are in [REFERENCES.md](REFERENCES.md).
 
@@ -26,7 +28,8 @@ took part, as a poll book does today.
 - that it matches in-person voting (out of scope; in-person use is future work);
 - that it resists denial of service better than mail-in (§6, R-4);
 - that it resists coercion better than mail-in (§6, R-2);
-- that the demo shows any real separation of power. In test mode one machine holds every key (§6, R-11).
+- that the demo shows any real separation of power. In test mode one machine holds every key (§6, R-11);
+- that the open public demo keeps what visitors enter private: anyone can become a registrar there (§6, R-18).
 
 ## 2. Security goals
 
@@ -54,6 +57,7 @@ took part, as a poll book does today.
 | A6 | Credential thief | Use a stolen passkey, for example through a taken-over synced account. |
 | A7 | Rogue trustee | Pick a malicious key share, publish a false decryption share. |
 | A8 | DoS attacker | Flood or take down a tier. |
+| A9 | Anonymous visitor of the open public demo (2026-12-02) | Use every page and every test control of the hosted demo with no password: start simulator jobs, become a registrar of any county (and so read its applications) or the federal election admin, send any HTTP request to the API origin, and rotate addresses within its IPv6 /56 or /48. Can't reach the loopback ports behind the front proxy. |
 
 **Trust assumptions:**
 - At least **two of the three tiers** holding a county's ballots are honest at any time. With one
@@ -114,6 +118,12 @@ regresses. **Must** scenarios are needed for the walkthrough (DESIGN §18).
 | S23 | Must (Phase 5) | A county reports more ballots than it has registered voters (ballot stuffing) | **Detected** | ballot count vs the state's registered count, at all three tiers; extra ballots also fail S01 | the county is flagged on the map, "more votes than registered" (DESIGN §11.4) |
 | S24 | Must (Phase 4b) | After polls close, an insider with full access to a county database tries to find which ballot is whose | **Blocked** | the alias link is deleted when the county applies CLOSED; ballots are signed with a per-election voting passkey that never appears in the login tables (DESIGN §10.1) | a scan after close finds no table at any tier linking a voter to an alias or voting key |
 | S25 | Should | The government offices (federal and the states) team up to decrypt one voter's ballot | **Blocked** | federal holds one of four trustee shares; the others belong to both teams' observers and the auditor, and decryption is n-of-n | combining with fewer than all four shares is refused (crypto tests) |
+| S26 | Should | A9 reads another applicant's enrollment code from the public simulator | **Blocked** | no codes in `GET /sim/status` (only a count); `POST /sim/my-code` releases a code only after the county itself confirms that application's status token, and is limited to 30 attempts per 10 minutes per client plus the county's own status budget (DESIGN §20) | a wrong token or another application's id gets 404, the status holds no code, and no code, token or client address appears in any log. Tested: simulator my-code tests, hosted e2e |
+| S27 | Should | A9 spoofs or omits `cf-connecting-ip` to get the simulator's and peers' local rate-limit budget | **Blocked** | the front proxy refuses a request without exactly one valid header and sets exactly one itself; at the tiers any header at all means visitor, and an invalid one shares the `invalid-client-ip` bucket (DESIGN §6, §17) | no request through the proxy is ever counted as local. Tested: rate-limit tests, proxy tests, public-gate tests |
+| S28 | Should | A9 smuggles a request or injects headers through the front proxy (for example a forged `x-vs-*` tier signature, a second `cf-connecting-ip`, or a conflicting `content-length` and `transfer-encoding`) | **Blocked** | Node's strict parser, bodies buffered and re-sent with an exact `content-length`, an allowlist of seven request headers (every `x-vs-*`, `cf-*` and forwarding header dropped), no upgrades or CONNECT, traversal and encoded separators refused (DESIGN §17) | raw-socket smuggling attempts are refused before any upstream sees them. Tested: proxy tests, hosted e2e |
+| S29 | Should | A9 floods Randomize, grants, applications or elections, rotating addresses within a /56 or /48 | **Limited** | per-client limits plus buckets shared by all visitors (DESIGN §6), the simulator's global limits (§20), and visitor caps: at most 20 visitor elections (`sim-` ids reserved) and 1800 visitor applications per county (§14) | Randomize and Simulate registration keep their reserved room: 70 elections and 200 applications per county. A visitor can block other visitors for one window (R-17). Tested: county hosted-limits, federal election-limit and public-gate tests |
+| S30 | Should | A9 fills the server's disk through the open registrar role, logins or other append-only rows | **Limited** | per-client and per-account limits (registrar codes and recoveries: 20 per 10 minutes per client and per registrar account, 200 per county for all visitors; logins 20 per minute per client), plus the storage guard: above 6 GiB of `host-data/` or under 1 GiB free, every POST gets 503 `storage_full` (DESIGN §17) | storage stays bounded; the guard can be tripped on purpose, and then writes are refused until a reset (R-20). Tested: proxy and hosted unit tests (not yet in a real hosted run) |
+| S31 | Should | A9 sends slow bodies (slowloris) to hold the front proxy's upstream slots | **Limited** | a POST body is read before it takes an upstream slot, at most 64 at once and 4 per client, within 10 s (408, socket destroyed); headers within 20 s, the whole request within 30 s (DESIGN §17) | a stalled body holds no upstream slot and ends at the deadline. Tested: proxy tests |
 
 Phase 5 shows S01–S03, S14 and S23 as red county flags on the map, triggered by the Simulate
 cheating buttons (DESIGN §20).
@@ -131,7 +141,11 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
   weak point voter rolls have today. Approvals, rejections, enrollment codes and recoveries record
   the acting registrar's id (in the application's `decided_by` and the append-only
   `application_events`), so a dishonest registrar leaves an attributable trail. The state doesn't yet keep the county's signed request,
-  so that trail lives at the county only.
+  so that trail lives at the county only. On the open public demo (2026-12-02) anyone can become a
+  registrar, so anyone can issue codes and take over registrations there (for example, run a
+  recovery and enroll their own passkey for another applicant). Every such action is recorded
+  under that registrar's principal id, so it is attributable to an account, though not to a
+  person (R-17, R-18).
 - **R-2 Coercion.** Re-voting beats a one-time coercer, but not one who controls the credential until
   polls close. Real coercion resistance needs JCJ-style fake credentials [R8]. Rated equal to mail-in.
 - **R-3 Compromised web origin.** The site serves the code that encrypts *and* draws the 3-line
@@ -162,14 +176,16 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
   every database password (`demo-data/secrets.json`). Apart from creating the databases, it uses
   that access only to create the bootstrap codes the simulator's setup needs (the same codes
   `admin:bootstrap` prints), and it hands those over in memory without printing them. The demo shows the *mechanisms*, not a real separation of power.
+  The hosted demo (`npm run host`) is the same on its server, where the process also creates
+  visitors' registrar and admin codes on request (R-19).
 - **R-12 A compromised state can flag other states' voters.** Every state holds `K_states`, and the
   fake identities are public. So whoever holds `K_states` and one state's signing key can compute
   the fingerprints of another state's voters and send them, pushing those voters to
   `pending_review`. Federal can't tell these from real fingerprints. Detection needs per-state
   volume monitoring, or published per-state counts compared with registry sizes (deferred with
   S14/S17). Real ERIC-style matching has the same weakness.
-- **R-13 `K_states` on a single host.** In the dev layout every tier is started with the same
-  `keys/` directory, so a compromised federal process could read `keys/states_fp.key` and reverse
+- **R-13 `K_states` on a single host.** In the dev layout and the hosted demo every tier is
+  started with the same `keys/` directory and OS user, so a compromised federal process could read `keys/states_fp.key` and reverse
   fingerprints by trying every identity. "Federal never holds `K_states`" holds at code level: no
   federal or county code loads it, and the launcher passes it to state tiers only. A real deployment
   needs a separate keys directory and OS user per tier.
@@ -187,9 +203,35 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
 - **R-15 Deleted links can survive in copies.** Deleting the alias link (S24) removes the rows, but
   copies can outlive them in database backups, write-ahead logs or dumps taken before close. A real
   deployment would keep the link out of backups or purge them after close. The demo runs on a
-  local PostgreSQL in the gitignored `demo-data/`, and the host's `vote_*` databases are excluded
-  from its backups (DESIGN §17). A file-sync client that copies `demo-data/` would also be such a
-  copy, which is one more reason to keep it out of synced folders.
+  local PostgreSQL in the gitignored `demo-data/` (the hosted demo in `host-data/`, which the
+  operator keeps out of backups), and the host's `vote_*` databases are excluded from its backups
+  (DESIGN §17). A file-sync client that copies `demo-data/` or `host-data/` would also be such a
+  copy, which is one more reason to keep them out of synced folders.
 - **R-16 Real place names.** The counties are real, so a public demo page saying "Dallas County
   Vote – Confirmed" could be mistaken for official election infrastructure. Every page carries a
   "SIMULATION – not a real election" banner, and every voter identity is a generated fake.
+- **R-17 Anyone can disrupt the shared demo world** (2026-12-02). The test controls on the public
+  site are open by design (DESIGN §20), so any visitor can close elections, start Randomize
+  election, approve pending applications, or act as any registrar or the election admin. Rate
+  limits, one job at a time and the caps bound how much, not whether. The buckets shared by all
+  visitors (DESIGN §6) let one attacker briefly lock every other visitor out of applying,
+  creating elections or issuing registrar codes, for one window (10 minutes or 1 hour); that is
+  the accepted trade-off against unbounded storage use. Grants run out after 500 (at most 60 per
+  hour, so about 8.3 hours of patient abuse), visitor elections after 20, visitor applications
+  after 1800 per county. A reset (`npm run host -- --reset --yes`) restores everything.
+- **R-18 Applications on the public demo are readable by anyone.** Anyone can become a registrar
+  of any county and read the applications in its registrar queue with the full identity: name,
+  date of birth, address, licence number and SSN digits. So **real personal data must never be entered** on the public site. The site
+  says so above the register form and offers generated sample identities, which every visitor
+  shares.
+- **R-19 One host holds everything.** The hosted demo's server holds every tier key, `K_states`,
+  every database password, all four trustee shares of every simulated election and every
+  simulated voter's passkey, under one OS user. Whoever compromises that server or user controls
+  the whole demo. This is the same as R-11 and R-13; three separate tier processes and databases
+  on one machine show the mechanisms, not a separation of power.
+- **R-20 Denial of service on one server and one tunnel.** All 19 tiers, the simulator and the
+  front proxy run on one server behind one tunnel hostname, so an outage or flood of either stops
+  the whole demo, not one tier (R-4). The front proxy's per-client budget, in-flight caps and body
+  deadlines (DESIGN §17) limit what one client can hold, not a distributed flood. The storage
+  guard can also be tripped on purpose by filling append-only rows (S30); after that, every write
+  is refused until a reset.

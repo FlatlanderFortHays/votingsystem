@@ -3,11 +3,15 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { planInstances } from '@vs/launcher';
-import { envSuffix, listTiers } from '@vs/shared';
+import { envSuffix, listTiers, SIM_MAX_VOTERS_PER_COUNTY } from '@vs/shared';
 import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
+import { parseServerEnv } from '@vs/server-core';
 import {
   DEFAULT_TIER_ENV,
   FORCED_TIER_ENV,
+  HOSTED_DEFAULT_TIER_ENV,
+  HOSTED_FORCED_TIER_ENV,
+  hostedTierEnv,
   localDatabaseUrls,
   mergedTierEnv,
   strippedEnv,
@@ -119,5 +123,88 @@ describe('demo tier environment', () => {
     );
     assert.equal(Object.keys(urls).length, 2 * listTiers(cfg).length);
     assert.throws(() => localDatabaseUrls(cfg, new Map(), 1), /no password/);
+  });
+});
+
+describe('hosted tier environment (hosting spec 2.4)', () => {
+  it('has exactly the specified forced values and defaults', () => {
+    assert.deepEqual(HOSTED_FORCED_TIER_ENV, {
+      VS_WEB_MODE: 'production',
+      VS_PEER_MODE: 'dev',
+      LOCAL_RATE_LIMIT_MULTIPLIER: '1000',
+      ELECTION_LIMIT: '90',
+      APPLICATION_LIMIT: '2000',
+      VISITOR_ELECTION_LIMIT: '20',
+      VISITOR_APPLICATION_LIMIT: '1800',
+    });
+    // Visitors never fill what the simulator needs (review F1): its voters per county, and most
+    // of the elections for Randomize.
+    const n = (k: string): number => Number(HOSTED_FORCED_TIER_ENV[k]);
+    assert.ok(n('APPLICATION_LIMIT') - n('VISITOR_APPLICATION_LIMIT') >= SIM_MAX_VOTERS_PER_COUNTY);
+    assert.ok(n('ELECTION_LIMIT') - n('VISITOR_ELECTION_LIMIT') >= 50);
+    assert.deepEqual(HOSTED_DEFAULT_TIER_ENV, {
+      LOG_LEVEL: 'warn',
+      REGISTRATION_SYNC_INTERVAL_MS: '1000',
+      ELECTION_SYNC_INTERVAL_MS: '5000',
+    });
+  });
+
+  it('defaults < shell (stripped) < forced < RATE_LIMIT_MULTIPLIER from the flag < DB URLs', () => {
+    const urls = localDatabaseUrls(cfg, passwordMap(generateDemoSecrets(cfg)), 8690);
+    const hostile = {
+      ...shell,
+      VS_WEB_MODE: 'dev',
+      VS_PEER_MODE: 'public',
+      LOCAL_RATE_LIMIT_MULTIPLIER: '1',
+      ELECTION_LIMIT: '100000',
+      APPLICATION_LIMIT: '10000000',
+      RATE_LIMIT_MULTIPLIER: '100000',
+      ELECTION_SYNC_INTERVAL_MS: '7000',
+    };
+    const env = hostedTierEnv(hostile, urls, { visitorRateMultiplier: 3 });
+    for (const [k, v] of Object.entries(HOSTED_FORCED_TIER_ENV)) assert.equal(env[k], v, k);
+    assert.equal(env.RATE_LIMIT_MULTIPLIER, '3', 'the flag, never the shell');
+    assert.equal(hostedTierEnv({}, urls, { visitorRateMultiplier: 1 }).RATE_LIMIT_MULTIPLIER, '1');
+    assert.equal(env.LOG_LEVEL, 'debug', 'the shell may override a default');
+    assert.equal(env.ELECTION_SYNC_INTERVAL_MS, '7000');
+    const quiet = hostedTierEnv({}, urls, { visitorRateMultiplier: 1 });
+    assert.equal(quiet.LOG_LEVEL, 'warn');
+    assert.equal(quiet.ELECTION_SYNC_INTERVAL_MS, '5000');
+    for (const k of [
+      'VS_CONFIG_PATH',
+      'VS_KEYS_DIR',
+      'STATES_FP_KEY',
+      'DATABASE_URL',
+      'REMOTE_TEST_X',
+      'TEST_DATABASE_URL_COUNTY',
+      'TIER_SIGNING_KEY_FEDERAL',
+    ]) {
+      assert.equal(k in env, false, k);
+    }
+    assert.equal(env.DATABASE_URL_PINE, urls.DATABASE_URL_PINE);
+    assert.equal(JSON.stringify(env).includes('remotedb'), false);
+  });
+
+  it('every tier instance parses in production mode with the hosted bounds', () => {
+    const urls = localDatabaseUrls(cfg, passwordMap(generateDemoSecrets(cfg)), 8690);
+    const { instances, missing } = planInstances(
+      cfg,
+      hostedTierEnv(shell, urls, { visitorRateMultiplier: 1 }),
+      { configPath: TEST_CONFIG_PATH, keysDir: '/repo/keys' },
+    );
+    assert.deepEqual(missing, []);
+    for (const inst of instances) {
+      assert.equal(inst.env.HOST, '127.0.0.1');
+      const parsed = parseServerEnv(inst.env);
+      assert.equal(parsed.webMode, 'production', inst.tierId);
+      assert.equal(parsed.peerMode, 'dev', inst.tierId);
+      assert.equal(parsed.rateLimitMultiplier, 1);
+      assert.equal(parsed.localRateLimitMultiplier, 1000);
+      assert.equal(parsed.electionLimit, 90);
+      assert.equal(parsed.applicationLimit, 2000);
+      assert.equal(parsed.visitorElectionLimit, 20);
+      assert.equal(parsed.visitorApplicationLimit, 1800);
+      assert.equal(JSON.stringify(inst.env).includes('shell-pw'), false);
+    }
   });
 });

@@ -15,7 +15,9 @@ import {
   registeredCounts,
   type MapColouring,
 } from '../lib/map.js';
+import { fixedDelay } from '../lib/polling.js';
 import { Link } from '../router.js';
+import { usePolling } from '../use-polling.js';
 
 const MAP_POLL_MS = 5000;
 
@@ -101,7 +103,7 @@ export function HomePage() {
   );
 }
 
-/** The map for the newest election, refreshed every 5 s and after each simulator job. */
+/** The map for the newest election, refreshed every 5 s (while visible) and after each job. */
 function HomeMap({ refreshKey }: { refreshKey: number }) {
   const { cfg, api } = useApp();
   const [election, setElection] = useState<ElectionSummary | null | undefined>(undefined);
@@ -132,14 +134,21 @@ function HomeMap({ refreshKey }: { refreshKey: number }) {
     );
   }, [api, cfg]);
 
-  useEffect(() => {
-    void refresh();
-    const t = window.setInterval(() => void refresh(), MAP_POLL_MS);
-    return () => {
-      generation.current++;
-      window.clearInterval(t);
-    };
-  }, [refresh, refreshKey]);
+  // Every 5 s while the page is visible (hosting spec 5.5), and at once after each simulator job.
+  usePolling(
+    async () => {
+      await refresh();
+      return { ok: true, running: false };
+    },
+    fixedDelay(MAP_POLL_MS),
+    refreshKey,
+  );
+  useEffect(
+    () => () => {
+      generation.current++; // an answer arriving after unmount is dropped
+    },
+    [],
+  );
 
   const tierCount = cfg.states.reduce((n, s) => n + 1 + s.counties.length, 0);
   return (

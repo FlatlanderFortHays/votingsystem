@@ -10,6 +10,10 @@ import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
 import { createSimulator, type Simulator, type SimulatorOptions } from '../src/index.js';
 
 export const WEB_ORIGIN = 'http://localhost:5173';
+/** The fixture's production web origin (the public mode's only allowed Origin). */
+export const PROD_ORIGIN = 'https://votingsystem-61a.pages.dev';
+/** A synthetic client address (documentation prefix 2001:db8::/32), one /64 per n. */
+export const clientIp = (n: number): string => `2001:db8:${n.toString(16)}::1`;
 
 export function fixtureConfig(): JurisdictionsConfig {
   return loadJurisdictionsConfig(TEST_CONFIG_PATH);
@@ -90,6 +94,8 @@ export interface SimRequest {
   origin?: string | null; // default: WEB_ORIGIN for POST, none for GET
   contentType?: string | null; // default application/json for POST
   body?: unknown; // object -> JSON; string -> raw
+  clientIp?: string | null; // cf-connecting-ip (the front proxy's); default none
+  headers?: Record<string, string>; // extra headers
 }
 
 export function simRequest(t: TestSim, r: SimRequest): Promise<LightMyRequestResponse> {
@@ -102,6 +108,8 @@ export function simRequest(t: TestSim, r: SimRequest): Promise<LightMyRequestRes
   const contentType =
     r.contentType === undefined ? (method === 'POST' ? 'application/json' : null) : r.contentType;
   if (contentType !== null) headers['content-type'] = contentType;
+  if (r.clientIp !== undefined && r.clientIp !== null) headers['cf-connecting-ip'] = r.clientIp;
+  Object.assign(headers, r.headers ?? {});
   const payload =
     r.body === undefined
       ? method === 'POST'
@@ -116,6 +124,30 @@ export function simRequest(t: TestSim, r: SimRequest): Promise<LightMyRequestRes
     headers,
     ...(payload !== undefined ? { payload } : {}),
   });
+}
+
+/** A request as the front proxy forwards it from the public site: production Origin (on every
+ *  request, as a cross-origin fetch sends it) and a cf-connecting-ip. */
+export function publicRequest(
+  t: TestSim,
+  r: SimRequest & { client?: number },
+): Promise<LightMyRequestResponse> {
+  return simRequest(t, {
+    origin: PROD_ORIGIN,
+    clientIp: clientIp(r.client ?? 1),
+    ...r,
+  });
+}
+
+/** A mutable clock for `now` (the public limits and code expiry follow it). */
+export function testClock(start: Date): { now: () => Date; advance(ms: number): void } {
+  let t = start.getTime();
+  return {
+    now: () => new Date(t),
+    advance: (ms) => {
+      t += ms;
+    },
+  };
 }
 
 /** Asserts no access-control-* header in an answer. */

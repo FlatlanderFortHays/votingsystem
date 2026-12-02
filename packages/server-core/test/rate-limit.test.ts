@@ -2,22 +2,38 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import Fastify, { type FastifyRequest } from 'fastify';
 import {
+  ClientRateLimiter,
   clientKey,
+  clientRateLimiter,
+  enforceClientRateLimit,
   enforceRateLimit,
+  enforceSubjectRateLimit,
   HttpError,
+  INVALID_CLIENT_IP_KEY,
   installErrorHandlers,
+  isPublicVisitor,
+  parseServerEnv,
   RATE_LIMITS,
   RateLimiter,
+  rateLimitClient,
   scaledRule,
+  VISITOR_TOTAL_LIMITS,
 } from '../src/index.js';
 
 describe('RATE_LIMITS / scaledRule', () => {
-  it('match spec 1.5', () => {
+  it('match spec 1.5 and hosting spec 3.3 (electionCreate)', () => {
     assert.deepEqual(RATE_LIMITS, {
       apply: { max: 5, windowMs: 600_000 },
       applicationStatus: { max: 30, windowMs: 600_000 },
       enrollmentCode: { max: 10, windowMs: 600_000 },
       login: { max: 20, windowMs: 60_000 },
+      electionCreate: { max: 10, windowMs: 3_600_000 },
+      registrarCode: { max: 20, windowMs: 600_000 },
+    });
+    assert.deepEqual(VISITOR_TOTAL_LIMITS, {
+      apply: { max: 60, windowMs: 600_000 },
+      electionCreate: { max: 20, windowMs: 3_600_000 },
+      registrarCode: { max: 200, windowMs: 600_000 },
     });
   });
 
@@ -139,7 +155,7 @@ describe('clientKey', () => {
   const req = (ip: string, headers: Record<string, string>): FastifyRequest =>
     ({ ip, headers }) as unknown as FastifyRequest;
 
-  it('uses cf-connecting-ip only in production mode and only if it looks like an address', () => {
+  it('uses cf-connecting-ip only in production mode; an unusable header is one shared bucket', () => {
     assert.equal(
       clientKey(req('127.0.0.1', { 'cf-connecting-ip': '2001:db8::1' }), 'dev'),
       '127.0.0.1',
@@ -148,19 +164,21 @@ describe('clientKey', () => {
       clientKey(req('127.0.0.1', { 'cf-connecting-ip': '2001:db8::1' }), 'production'),
       '2001:db8:0:0::/64',
     );
+    // Hosting spec 3.3: deliberate change. A repeated (joined) header is the invalid bucket, not
+    // the socket address; no header from a loopback socket is the local class.
     assert.equal(
       clientKey(req('127.0.0.1', { 'cf-connecting-ip': 'evil, 127.0.0.1' }), 'production'),
-      '127.0.0.1',
+      INVALID_CLIENT_IP_KEY,
     );
-    assert.equal(clientKey(req('127.0.0.1', {}), 'production'), '127.0.0.1');
+    assert.equal(clientKey(req('127.0.0.1', {}), 'production'), 'local:127.0.0.1');
     assert.equal(
       clientKey(req('127.0.0.1', { 'cf-connecting-ip': 'x'.repeat(46) }), 'production'),
-      '127.0.0.1',
+      INVALID_CLIENT_IP_KEY,
     );
     // Matches the character class but is not an address.
     assert.equal(
       clientKey(req('127.0.0.1', { 'cf-connecting-ip': ':::' }), 'production'),
-      '127.0.0.1',
+      INVALID_CLIENT_IP_KEY,
     );
   });
 
@@ -190,5 +208,240 @@ describe('clientKey', () => {
       }
     }
     assert.equal(allowed, RATE_LIMITS.login.max);
+  });
+});
+
+// Another loopback address, built from parts (repo-hygiene allows only 127.0.0.1 literally).
+const LOOPBACK_5 = ['127', '0', '0', '5'].join('.');
+
+describe('rateLimitClient (hosting spec 3.1)', () => {
+  type Headers = Record<string, string | string[] | undefined>;
+  const r = (ip: string, headers: Headers = {}) => ({ ip, headers });
+
+  it('dev web mode: always a visitor keyed on the socket address, header ignored', () => {
+    assert.deepEqual(rateLimitClient(r('127.0.0.1'), 'dev'), {
+      key: '127.0.0.1',
+      class: 'visitor',
+    });
+    assert.deepEqual(
+      rateLimitClient(r('127.0.0.1', { 'cf-connecting-ip': '2001:db8::1' }), 'dev'),
+      {
+        key: '127.0.0.1',
+        class: 'visitor',
+      },
+    );
+    assert.deepEqual(rateLimitClient(r('2001:db8:5:6::7'), 'dev'), {
+      key: '2001:db8:5:6::/64',
+      class: 'visitor',
+    });
+  });
+
+  it('production, no header, loopback socket: local (IPv4, ::1, IPv4-mapped)', () => {
+    assert.deepEqual(rateLimitClient(r('127.0.0.1'), 'production'), {
+      key: 'local:127.0.0.1',
+      class: 'local',
+    });
+    assert.deepEqual(rateLimitClient(r(LOOPBACK_5), 'production'), {
+      key: `local:${LOOPBACK_5}`,
+      class: 'local',
+    });
+    assert.deepEqual(rateLimitClient(r('::1'), 'production'), {
+      key: 'local:0:0:0:0::/64',
+      class: 'local',
+    });
+    assert.deepEqual(rateLimitClient(r('::ffff:127.0.0.1'), 'production'), {
+      key: 'local:127.0.0.1',
+      class: 'local',
+    });
+  });
+
+  it('production, no header, non-loopback socket: a visitor keyed on the socket', () => {
+    assert.deepEqual(rateLimitClient(r('2001:db8:1:2::3'), 'production'), {
+      key: '2001:db8:1:2::/64',
+      class: 'visitor',
+    });
+  });
+
+  it('production, one valid header: a visitor keyed on the header, even from loopback', () => {
+    for (const socket of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
+      assert.deepEqual(
+        rateLimitClient(r(socket, { 'cf-connecting-ip': '2001:db8:9:8::1' }), 'production'),
+        { key: '2001:db8:9:8::/64', class: 'visitor' },
+      );
+    }
+    // A header naming a loopback address is still a visitor, never local.
+    assert.deepEqual(
+      rateLimitClient(r('127.0.0.1', { 'cf-connecting-ip': '127.0.0.1' }), 'production'),
+      { key: '127.0.0.1', class: 'visitor' },
+    );
+    assert.deepEqual(rateLimitClient(r('127.0.0.1', { 'cf-connecting-ip': '::1' }), 'production'), {
+      key: '0:0:0:0::/64',
+      class: 'visitor',
+    });
+  });
+
+  it('production, header present but unusable: the one invalid bucket, as a visitor', () => {
+    const bad: Headers[] = [
+      { 'cf-connecting-ip': '' },
+      { 'cf-connecting-ip': 'not-an-ip' },
+      { 'cf-connecting-ip': '2001:db8::1, 2001:db8::2' }, // repeated, joined by Node
+      { 'cf-connecting-ip': ['2001:db8::1', '2001:db8::2'] },
+      { 'cf-connecting-ip': [] },
+      { 'cf-connecting-ip': ':::' },
+    ];
+    for (const headers of bad) {
+      for (const socket of ['127.0.0.1', '::1', '2001:db8:1:2::3']) {
+        assert.deepEqual(
+          rateLimitClient(r(socket, headers), 'production'),
+          { key: INVALID_CLIENT_IP_KEY, class: 'visitor' },
+          JSON.stringify({ socket, headers }),
+        );
+      }
+    }
+  });
+});
+
+describe('ClientRateLimiter', () => {
+  it('keeps the two classes apart: local is not throttled while a visitor is', () => {
+    const rl = new ClientRateLimiter(
+      { max: 2, windowMs: 60_000 },
+      { visitor: 1, local: 1000 },
+      { now: () => 0 },
+    );
+    const visitor = { key: '2001:db8:1:2::/64', class: 'visitor' as const };
+    const local = { key: 'local:127.0.0.1', class: 'local' as const };
+    assert.equal(rl.hit(visitor).allowed, true);
+    assert.equal(rl.hit(visitor).allowed, true);
+    assert.deepEqual(rl.hit(visitor), { allowed: false, retryAfterMs: 60_000 });
+    for (let i = 0; i < 2000; i++) assert.equal(rl.hit(local).allowed, true, `local hit ${i}`);
+    assert.equal(rl.hit(local).allowed, false, 'local has max * local multiplier');
+    // The same key string in the other class is another window.
+    assert.equal(rl.hit({ key: local.key, class: 'visitor' }).allowed, true);
+    assert.equal(rl.hit({ key: visitor.key, class: 'local' }).allowed, true);
+  });
+
+  it('clientRateLimiter takes the multipliers from the env', () => {
+    const env = parseServerEnv({
+      TIER_ID: 'pine',
+      DATABASE_URL: 'postgres://u@127.0.0.1:5432/x',
+      RATE_LIMIT_MULTIPLIER: '1',
+      LOCAL_RATE_LIMIT_MULTIPLIER: '3',
+    });
+    const rl = clientRateLimiter({ max: 1, windowMs: 1000 }, env, { now: () => 0 });
+    const v = { key: 'k', class: 'visitor' as const };
+    const l = { key: 'k', class: 'local' as const };
+    assert.equal(rl.hit(v).allowed, true);
+    assert.equal(rl.hit(v).allowed, false);
+    for (let i = 0; i < 3; i++) assert.equal(rl.hit(l).allowed, true);
+    assert.equal(rl.hit(l).allowed, false);
+  });
+
+  it('enforceClientRateLimit: 429 with retry-after for a visitor; local keeps passing', async () => {
+    const app = Fastify({ logger: false });
+    installErrorHandlers(app);
+    const rl = new ClientRateLimiter({ max: 1, windowMs: 60_000 }, { visitor: 1, local: 100 });
+    app.get('/x', async (request) => {
+      enforceClientRateLimit(rl, request, 'production');
+      return { ok: true };
+    });
+    try {
+      const visitor = { 'cf-connecting-ip': '2001:db8:7:7::1' };
+      assert.equal((await app.inject({ url: '/x', headers: visitor })).statusCode, 200);
+      const denied = await app.inject({ url: '/x', headers: visitor });
+      assert.equal(denied.statusCode, 429);
+      assert.deepEqual(denied.json(), { error: 'rate_limited', message: 'too many requests' });
+      assert.equal(denied.headers['retry-after'], '60');
+      // inject's default socket address is 127.0.0.1: the local class.
+      for (let i = 0; i < 5; i++) {
+        assert.equal((await app.inject({ url: '/x' })).statusCode, 200);
+      }
+      // An invalid header never reaches the local budget; every invalid header shares one bucket.
+      assert.equal(
+        (await app.inject({ url: '/x', headers: { 'cf-connecting-ip': 'nope' } })).statusCode,
+        200,
+      );
+      assert.equal(
+        (await app.inject({ url: '/x', headers: { 'cf-connecting-ip': 'still-nope' } })).statusCode,
+        429,
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('visitorTotal: every visitor shares one more bucket; rotating keys gains nothing', () => {
+    let t = 0;
+    const rl = new ClientRateLimiter(
+      { max: 5, windowMs: 60_000 },
+      { visitor: 2, local: 1000 },
+      { now: () => t, visitorTotal: { max: 3, windowMs: 60_000 } },
+    );
+    const v = (n: number) => ({ key: `2001:db8:0:${n}::/64`, class: 'visitor' as const });
+    // 3 x 2 (the visitor multiplier) = 6 for all visitors together, whatever their keys.
+    for (let i = 0; i < 6; i++) assert.equal(rl.hit(v(i), { total: true }).allowed, true);
+    const denied = rl.hit(v(99), { total: true });
+    assert.deepEqual(denied, { allowed: false, retryAfterMs: 60_000 });
+    // Without { total: true } (dev web mode) only the per-client bucket counts.
+    assert.equal(rl.hit(v(99)).allowed, true);
+    // A refusal by the shared bucket did not count against the client's own one.
+    for (let i = 0; i < 10; i++) assert.equal(rl.hit(v(98)).allowed, true, `own ${i}`);
+    assert.equal(rl.hit(v(98)).allowed, false, 'v(98) has exactly 5 x 2 of its own');
+    // The local class never touches the shared bucket.
+    for (let i = 0; i < 50; i++) {
+      assert.equal(
+        rl.hit({ key: 'local:127.0.0.1', class: 'local' }, { total: true }).allowed,
+        true,
+      );
+    }
+    t += 60_000;
+    assert.equal(rl.hit(v(100), { total: true }).allowed, true, 'a new window');
+  });
+
+  it('enforceClientRateLimit counts visitorTotal only in production; subjects too', async () => {
+    const app = Fastify({ logger: false });
+    installErrorHandlers(app);
+    let mode: 'dev' | 'production' = 'production';
+    const rl = new ClientRateLimiter(
+      { max: 10, windowMs: 60_000 },
+      { visitor: 1, local: 100 },
+      { visitorTotal: { max: 2, windowMs: 60_000 } },
+    );
+    const perAccount = new ClientRateLimiter(
+      { max: 1, windowMs: 60_000 },
+      { visitor: 1, local: 5 },
+    );
+    app.get('/x', async (request) => {
+      enforceClientRateLimit(rl, request, mode);
+      return { visitor: isPublicVisitor(request, mode) };
+    });
+    app.get('/acct', async (request) => {
+      enforceSubjectRateLimit(perAccount, request, mode, 'principal:p1');
+      return { ok: true };
+    });
+    try {
+      const from = (n: number) => ({ 'cf-connecting-ip': `2001:db8:0:${n}::1` });
+      const first = await app.inject({ url: '/x', headers: from(1) });
+      assert.deepEqual(first.json(), { visitor: true });
+      assert.equal((await app.inject({ url: '/x', headers: from(2) })).statusCode, 200);
+      const third = await app.inject({ url: '/x', headers: from(3) });
+      assert.equal(third.statusCode, 429, 'a third /64 is refused: all visitors share 2');
+      // The simulator (no header, loopback) is not a visitor and is not limited by the total.
+      const local = await app.inject({ url: '/x' });
+      assert.equal(local.statusCode, 200);
+      assert.deepEqual(local.json(), { visitor: false });
+      // Dev web mode: no shared bucket and nobody is a public visitor.
+      mode = 'dev';
+      const dev = await app.inject({ url: '/x', headers: from(4) });
+      assert.equal(dev.statusCode, 200);
+      assert.deepEqual(dev.json(), { visitor: false });
+      mode = 'production';
+      // One account used from two addresses is still one subject.
+      assert.equal((await app.inject({ url: '/acct', headers: from(5) })).statusCode, 200);
+      assert.equal((await app.inject({ url: '/acct', headers: from(6) })).statusCode, 429);
+      // ... in the request's class: the local class has its own (larger) budget.
+      assert.equal((await app.inject({ url: '/acct' })).statusCode, 200);
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -1,35 +1,44 @@
-// The test-controls panel (DESIGN 15, 20): drives the local simulator that `npm run demo` starts.
-// Shown only in dev mode and only while GET /sim/status answers; on any failure it hides itself
-// and retries every 10 s. Polls every second while a job runs, else every 5 s. The buttons come
-// from SIM_ACTIONS (4b/5 add voting, closing, counting and cheating there). Enrollment codes the
-// simulator issued for applicants it did not create (yours) are shown here and never logged.
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { listCounties, type SimJobView, type SimStatus } from '@vs/shared';
+// The test-controls panel (DESIGN 15, 20; hosting spec 5.3): drives the simulator. Locally it is
+// the one `npm run demo` starts (through the Vite /sim proxy); on the public site, built with
+// VITE_VS_API_ORIGIN, the hosted demo's shared public simulator at <apiOrigin>/sim. Shown only
+// while GET /sim/status answers; on a failure it hides itself and retries every 10 s (a 429 keeps
+// the last status on screen with a "refresh paused" note instead). Polls every
+// second while a job runs, else every 5 s, and only while the page is visible. The job buttons come
+// from SIM_ACTIONS (4b/5 add voting, closing, counting and cheating there). "Become a registrar"
+// and "Become election admin" show a one-time bootstrap code once: it lives only in this
+// component's state (never in a URL, storage or a log) and is gone when the panel unmounts.
+import { useCallback, useId, useMemo, useRef, useState } from 'react';
+import { listCounties, type SimAccessGrant, type SimJobView, type SimStatus } from '@vs/shared';
 import { useApp } from '../app-context.js';
-import { CopyButton, formatRemaining, formatTime, useNow } from '../components.js';
+import { CopyButton, CountySelect, formatRemaining, formatTime, useNow } from '../components.js';
 import { describeError } from '../lib/messages.js';
 import {
   actionsEnabled,
-  activeManualCodes,
+  afterStatusFailure,
   createSimClient,
+  grantNextSteps,
   jobProgressText,
   jobRunning,
+  limitsDescription,
   parseScale,
-  shortApplicationId,
   SIM_ACTIONS,
   SIM_JOB_LABELS,
   simPollDelay,
   type SimAction,
   type SimClient,
 } from '../lib/sim.js';
+import { countyName } from '../lib/tiers.js';
 import { Link } from '../router.js';
+import { usePolling } from '../use-polling.js';
 
 export function TestControls({ onJobFinished }: { onJobFinished?: () => void }) {
-  const { mode } = useApp();
-  const client = useMemo(() => createSimClient({ mode }), [mode]);
+  const { target } = useApp();
+  const client = useMemo(() => createSimClient({ target }), [target]);
   if (!client.available) return null;
   return <TestControlsPanel client={client} onJobFinished={onJobFinished} />;
 }
+
+type GrantRequest = { role: 'registrar'; countyId: string } | { role: 'admin' };
 
 function TestControlsPanel({
   client,
@@ -39,8 +48,15 @@ function TestControlsPanel({
   onJobFinished?: (() => void) | undefined;
 }) {
   const [status, setStatus] = useState<SimStatus | null>(null);
+  // Seconds of a 429 pause while the last status stays shown (null: refreshing normally).
+  const [paused, setPaused] = useState<number | null>(null);
+  const shown = useRef<SimStatus | null>(null); // the status on screen, for a failed poll
   const [error, setError] = useState<string | null>(null);
-  const timer = useRef<number | null>(null);
+  // The newest grant, shown once. Held here (not in PanelBody) so a status poll that fails for a
+  // moment does not wipe it; it still disappears when the panel unmounts.
+  const [grant, setGrant] = useState<SimAccessGrant | null>(null);
+  const [grantBusy, setGrantBusy] = useState(false);
+  const [grantError, setGrantError] = useState<string | null>(null);
   const lastJob = useRef<string | null>(null); // "<jobId>:<state>" of the last status seen
   const finished = useRef(onJobFinished);
   finished.current = onJobFinished;
@@ -53,38 +69,35 @@ function TestControlsPanel({
       lastJob.current = key;
       if (wasRunning && job !== null && job.state !== 'running') finished.current?.();
     }
+    shown.current = next;
     setStatus(next);
   }, []);
 
-  // Only the newest poll may apply its answer and schedule the next one (a button press starts a
-  // poll while another may be in flight; unmounting bumps the generation so nothing reschedules).
-  const generation = useRef(0);
-  const poll = useCallback(async () => {
-    const mine = ++generation.current;
-    if (timer.current !== null) window.clearTimeout(timer.current);
-    timer.current = null;
-    let next: { ok: boolean; running: boolean };
-    try {
-      const s = await client.status();
-      if (mine !== generation.current) return;
-      apply(s);
-      next = { ok: true, running: jobRunning(s) };
-    } catch {
-      if (mine !== generation.current) return;
-      setStatus(null); // hidden until the simulator answers again
-      next = { ok: false, running: false };
-    }
-    timer.current = window.setTimeout(() => void poll(), simPollDelay(next));
-  }, [client, apply]);
-
-  useEffect(() => {
-    void poll();
-    return () => {
-      generation.current++;
-      if (timer.current !== null) window.clearTimeout(timer.current);
-      timer.current = null;
-    };
-  }, [poll]);
+  // Only the newest poll may apply its answer (a button press polls while another may be in
+  // flight); polls run only while the page is visible (hosting spec 5.5).
+  const pollNow = usePolling(
+    async (isCurrent) => {
+      try {
+        const s = await client.status();
+        if (isCurrent()) {
+          apply(s);
+          setPaused(null);
+        }
+        return { ok: true, running: jobRunning(s) };
+      } catch (err) {
+        if (isCurrent()) {
+          // A 429 keeps the last status; anything else hides the panel until it answers again.
+          const next = afterStatusFailure(shown.current, err);
+          shown.current = next.status;
+          setStatus(next.status);
+          setPaused(next.pausedSeconds);
+        }
+        return { ok: false, running: false };
+      }
+    },
+    (ok, running) => simPollDelay({ ok, running }),
+    client,
+  );
 
   const start = async (action: SimAction, scaleText: string): Promise<boolean> => {
     setError(null);
@@ -101,7 +114,7 @@ function TestControlsPanel({
       const job = await client.start(action, request);
       setStatus((s) => (s === null ? s : { ...s, job }));
       lastJob.current = `${job.jobId}:${job.state}`;
-      void poll(); // and keep polling fast while it runs
+      pollNow(); // and keep polling fast while it runs
       return true;
     } catch (err) {
       setError(describeError(err));
@@ -109,18 +122,63 @@ function TestControlsPanel({
     }
   };
 
+  const requestGrant = async (req: GrantRequest): Promise<void> => {
+    if (grantBusy) return;
+    setGrantBusy(true);
+    setGrantError(null);
+    setGrant(null); // a new request replaces the code shown before
+    try {
+      const g =
+        req.role === 'registrar'
+          ? await client.becomeRegistrar(req.countyId)
+          : await client.becomeAdmin();
+      setGrant(g);
+      pollNow(); // refresh the grant counts
+    } catch (err) {
+      setGrantError(describeError(err));
+    } finally {
+      setGrantBusy(false);
+    }
+  };
+
   if (status === null) return null;
-  return <PanelBody status={status} error={error} onStart={start} />;
+  return (
+    <PanelBody
+      status={status}
+      paused={paused}
+      error={error}
+      onStart={start}
+      access={{
+        grant,
+        busy: grantBusy,
+        error: grantError,
+        onRequest: requestGrant,
+        onDismiss: () => setGrant(null),
+      }}
+    />
+  );
+}
+
+interface AccessProps {
+  grant: SimAccessGrant | null;
+  busy: boolean;
+  error: string | null;
+  onRequest: (req: GrantRequest) => Promise<void>;
+  onDismiss: () => void;
 }
 
 function PanelBody({
   status,
+  paused,
   error,
   onStart,
+  access,
 }: {
   status: SimStatus;
+  paused: number | null;
   error: string | null;
   onStart: (action: SimAction, scaleText: string) => Promise<boolean>;
+  access: AccessProps;
 }) {
   const { cfg } = useApp();
   const id = useId();
@@ -129,6 +187,7 @@ function PanelBody({
   const enabled = actionsEnabled(status) && busy === null;
   const registrarsReady = status.setup.registrars.filter((r) => r.ready).length;
   const countyNames = new Map(listCounties(cfg).map((c) => [c.id, c.name]));
+  const isPublic = status.mode === 'public';
 
   const run = async (action: SimAction) => {
     setBusy(action);
@@ -142,10 +201,36 @@ function PanelBody({
   return (
     <section className="panel test-controls" aria-labelledby={`${id}-title`}>
       <h2 id={`${id}-title`}>Test controls</h2>
-      <p className="hint">
-        These buttons drive the local simulator started by <code>npm run demo</code>. They only
-        exist on your computer: the public site has no simulator.
-      </p>
+      {paused !== null && (
+        <p className="hint" role="status">
+          Refresh paused: too many requests from your address (other tabs, or others on the same
+          network). Retrying in about {paused} seconds; what you see may be out of date.
+        </p>
+      )}
+      {isPublic ? (
+        <>
+          <p className="hint">
+            These buttons drive the demo's simulator on the server. They are{' '}
+            <strong>shared by everyone using this demo</strong>: what you start here, every other
+            visitor sees, and what they start, you see. Anyone may press them; rate limits, not a
+            password, keep it usable.
+          </p>
+          {status.limits !== null && (
+            <details className="sim-limits">
+              <summary>Limits on this shared demo</summary>
+              <ul>
+                {limitsDescription(status.limits).map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </>
+      ) : (
+        <p className="hint">
+          These buttons drive the local simulator started by <code>npm run demo</code>.
+        </p>
+      )}
 
       <p>
         <strong>Simulator setup: </strong>
@@ -228,6 +313,15 @@ function PanelBody({
         </p>
       )}
 
+      {status.codesWaiting > 0 && (
+        <p className="hint">
+          {status.codesWaiting === 1
+            ? '1 enrollment code is waiting'
+            : `${status.codesWaiting} enrollment codes are waiting`}
+          ; each applicant sees their own code on the Register page of the browser tab that applied.
+        </p>
+      )}
+
       {status.voters.length > 0 && (
         <details className="sim-voters">
           <summary>Simulated voters per county</summary>
@@ -256,8 +350,126 @@ function PanelBody({
         </details>
       )}
 
-      <ManualCodes status={status} countyNames={countyNames} />
+      {status.access.available && <AccessControls status={status} access={access} />}
     </section>
+  );
+}
+
+/** Become a registrar (pick a county) or the election admin: a one-time code, shown once. */
+function AccessControls({ status, access }: { status: SimStatus; access: AccessProps }) {
+  const { cfg } = useApp();
+  const id = useId();
+  const firstCounty = listCounties(cfg)[0]?.id ?? '';
+  const [countyId, setCountyId] = useState(firstCounty);
+  const { registrarGrants, adminGrants, remaining } = status.access;
+  const none = remaining === 0;
+
+  return (
+    <section className="sim-access" aria-labelledby={`${id}-title`}>
+      <h3 id={`${id}-title`}>Try the staff roles</h3>
+      <p className="hint">
+        Each button creates a new staff account and gives you its one-time code, so you can create
+        your own passkey for it and use the registrar or admin pages yourself. Every action such an
+        account takes is recorded under its account id.
+      </p>
+      <div className="sim-action-row">
+        <CountySelect
+          value={countyId}
+          onChange={setCountyId}
+          label="County"
+          disabled={access.busy}
+        />
+        <button
+          type="button"
+          disabled={access.busy || none || countyId === ''}
+          aria-busy={access.busy}
+          onClick={() => void access.onRequest({ role: 'registrar', countyId })}
+        >
+          Become a registrar
+        </button>
+      </div>
+      <div className="sim-action-row">
+        <button
+          type="button"
+          disabled={access.busy || none}
+          aria-busy={access.busy}
+          onClick={() => void access.onRequest({ role: 'admin' })}
+        >
+          Become election admin
+        </button>
+      </div>
+      <p className="hint">
+        Handed out so far: {registrarGrants} registrar{registrarGrants === 1 ? '' : 's'},{' '}
+        {adminGrants} admin{adminGrants === 1 ? '' : 's'}; {remaining} more until the demo is reset.
+      </p>
+      <div aria-live="polite">
+        {access.error !== null && (
+          <div className="alert alert-error" role="alert">
+            <p>{access.error}</p>
+          </div>
+        )}
+        {access.grant !== null && <GrantView grant={access.grant} onDismiss={access.onDismiss} />}
+      </div>
+    </section>
+  );
+}
+
+function GrantView({ grant, onDismiss }: { grant: SimAccessGrant; onDismiss: () => void }) {
+  const { cfg } = useApp();
+  const now = useNow(1000);
+  const left = Date.parse(grant.expiresAt) - now;
+  const steps = grantNextSteps(grant);
+  const who =
+    grant.role === 'registrar'
+      ? `a registrar of ${countyName(cfg, grant.tierId)}`
+      : 'the federal election admin';
+  return (
+    <div className="alert alert-success" role="status">
+      <p className="alert-title">You are now {who}</p>
+      <p>
+        Your one-time code (shown only here, only now):{' '}
+        <code className="mono sim-code-value">{grant.code}</code> <CopyButton text={grant.code} />{' '}
+        <span className="hint countdown">
+          {left > 0 ? `expires in ${formatRemaining(left)}` : 'expired'}
+        </span>
+      </p>
+      <p className="hint">
+        Account id <span className="mono">{grant.principalId}</span>: everything this account does
+        is recorded under it.
+      </p>
+      <p>
+        <strong>Copy the code first:</strong> it is shown only here and cannot be fetched again.
+      </p>
+      <ol>
+        <li>
+          {/* A new tab (review F5): this panel, and the code, stay open here. */}
+          <a {...steps.enrollLink}>Create a passkey</a> with this code
+          {grant.role === 'registrar'
+            ? ` (county: ${countyName(cfg, grant.tierId)})`
+            : ' (federal)'}{' '}
+          (opens in a new tab).
+        </li>
+        <li>
+          Then open the{' '}
+          <Link to={steps.consolePath}>
+            {grant.role === 'registrar' ? 'Registrar' : 'Admin'} page
+          </Link>{' '}
+          and sign in with that passkey.
+        </li>
+      </ol>
+      {grant.role === 'admin' && (
+        <p className="hint">
+          Running a key ceremony yourself on the Admin page needs trustee key files (made with the
+          trustee tool of a local checkout). Randomize election runs a whole ceremony, trustee keys
+          included, for you.
+        </p>
+      )}
+      <p>
+        <button type="button" className="button-secondary" onClick={onDismiss}>
+          Hide the code
+        </button>
+      </p>
+    </div>
   );
 }
 
@@ -298,42 +510,5 @@ function JobView({ job }: { job: SimJobView }) {
         </p>
       )}
     </div>
-  );
-}
-
-function ManualCodes({
-  status,
-  countyNames,
-}: {
-  status: SimStatus;
-  countyNames: ReadonlyMap<string, string>;
-}) {
-  const now = useNow(1000);
-  const codes = activeManualCodes(status.manualCodes, now);
-  if (codes.length === 0) return null;
-  return (
-    <>
-      <h3>Enrollment codes for your applications</h3>
-      <p className="hint">
-        Use a code on the <Link to="/enroll">Create passkey</Link> page within its time limit.
-      </p>
-      <ul className="plain-list">
-        {codes.map((c) => (
-          <li key={c.applicationId} className="sim-code">
-            <span>
-              {countyNames.get(c.countyId) ?? c.countyId} · application{' '}
-              <span className="mono" title={c.applicationId}>
-                {shortApplicationId(c.applicationId)}
-              </span>
-            </span>
-            <code className="mono sim-code-value">{c.code}</code>
-            <CopyButton text={c.code} />
-            <span className="hint countdown">
-              expires in {formatRemaining(Date.parse(c.expiresAt) - now)}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </>
   );
 }

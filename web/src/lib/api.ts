@@ -43,7 +43,7 @@ import {
   type TrusteePublicKeyWire,
   type VoterRegistrationView,
 } from '@vs/shared';
-import { tierBaseUrl, type ApiMode } from './tiers.js';
+import { tierBaseUrl, type ApiTarget } from './tiers.js';
 
 /** A failed API call. status 0 = the server could not be reached. */
 export class ApiError extends Error {
@@ -148,19 +148,24 @@ export async function sendJson<T>(
 
 export interface ApiClientOptions {
   cfg: JurisdictionsConfig;
-  mode: ApiMode;
+  target: ApiTarget;
   fetch?: FetchLike;
 }
 
 export type RegisterOptionsAuth = { enrollmentCode: string } | { token: string };
 
-/** One typed function per tier route. Base URLs come from tierBaseUrl (dev proxy or publicUrl). */
+/** One typed function per tier route. Base URLs come from tierBaseUrl (dev proxy, API origin or publicUrl). */
 export function createApiClient(options: ApiClientOptions) {
   const fetchFn: FetchLike = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
   const county = <T>(countyId: string, path: string, opts: CallOptions, schema: Schema<T>) =>
     // tierBaseUrl may throw TierNotDeployedError; inside the async chain it becomes a rejection.
     Promise.resolve().then(() =>
-      sendJson(fetchFn, `${tierBaseUrl(options.cfg, countyId, options.mode)}${path}`, opts, schema),
+      sendJson(
+        fetchFn,
+        `${tierBaseUrl(options.cfg, countyId, options.target)}${path}`,
+        opts,
+        schema,
+      ),
     );
   const id = (segment: string) => encodeURIComponent(segment);
   const FEDERAL = options.cfg.federal.id;
