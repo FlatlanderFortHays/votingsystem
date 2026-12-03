@@ -1,7 +1,9 @@
 // sim-data/ (DESIGN 9, 20; Phase 4a spec 4.12): the simulator's private state. It holds the
 // simulator's own passkeys (admin, registrars), every simulated voter's status token and passkey,
 // each randomized election's popularity, and grants.json: how many registrar and admin accounts
-// visitors were given (counts only; hosting spec 4.4). The folder is 0700 and every file 0600, written
+// visitors were given (counts only; hosting spec 4.4), and votes/<electionId>/<countyId>.json:
+// Simulate voting's turnout, selection, each voter's separate voting passkey (a secret) and
+// ground-truth tally counts (Phase 4b spec 6.2). The folder is 0700 and every file 0600, written
 // atomically (a temp file created with flag wx and mode 0600 in the same folder, then renamed);
 // it is gitignored and never printed. Errors name the path and the invalid fields only, never a
 // value, because the values are secrets.
@@ -10,13 +12,17 @@ import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/
 import { basename, dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
+  B64u32Schema,
+  CountSchema,
   ElectionIdSchema,
   IsoTimestampSchema,
   MAX_OPTION_REFS,
   OptionIdSchema,
   OptionRefSchema,
   ContestIdSchema,
+  SeqSchema,
   SIM_MAX_VOTERS_PER_COUNTY,
+  SIM_VOTE,
   SIM_VOTER_IDENTITY_OFFSET,
   StatusTokenSchema,
   TierIdSchema,
@@ -31,6 +37,7 @@ export const SIM_VOTERS_FORMAT = 'vs-sim-voters/v1';
 export const SIM_ELECTION_FORMAT = 'vs-sim-election/v1';
 export const SIM_GRANTS_FILE_FORMAT = 'vs-sim-grants/v1';
 export const SIM_ISSUED_CODES_FORMAT = 'vs-sim-issued-codes/v1';
+export const SIM_VOTES_FORMAT = 'vs-sim-votes/v1';
 /** At most this many entries in issued-codes.json (as many as code requests are remembered). */
 export const SIM_ISSUED_CODES_MAX = 2000;
 export const SIM_DIR_MODE = 0o700;
@@ -149,7 +156,72 @@ export const SimIssuedCodesFileSchema = z.strictObject({
     .max(SIM_ISSUED_CODES_MAX),
 });
 
+/**
+ * sim-data/votes/<electionId>/<countyId>.json (Phase 4b spec 6.2): Simulate voting's state for one
+ * election and county. `turnoutPct` is drawn once, on the first run, and kept; `voters` are the
+ * selected simulated voters (by k) and how far each got. `votingKey` is the voter's separate
+ * voting passkey WITH its secret key: SECRET, never printed or logged. `seq`/`tc` are the voter's
+ * confirmed ballot. `tally` is the ground truth of what the simulator cast (counts only, for
+ * Phase 5): the choices themselves are never stored. The file links a simulated voter (k) to an
+ * alias-bound voting key and a tracking code, which is why it stays in the private sim-data folder
+ * (THREAT_MODEL R-11).
+ */
+export const SimVoteStateSchema = z.enum(['selected', 'key_created', 'voted', 'failed']);
+export const SimVoteEntrySchema = z
+  .strictObject({
+    k: z
+      .int()
+      .min(0)
+      .max(SIM_MAX_VOTERS_PER_COUNTY - 1),
+    state: SimVoteStateSchema,
+    votingKey: PersistedCredentialSchema.nullable(), // SECRET
+    seq: SeqSchema.nullable(),
+    tc: B64u32Schema.nullable(),
+    failure: z
+      .string()
+      .regex(/^[a-z0-9_]{1,64}$/)
+      .nullable(),
+    updatedAt: IsoTimestampSchema,
+  })
+  .refine((v) => (v.seq === null) === (v.tc === null), {
+    path: ['tc'],
+    message: 'seq and tc are stored together',
+  })
+  .refine((v) => v.state !== 'voted' || v.seq !== null, {
+    path: ['seq'],
+    message: 'a voted voter has its seq and tc',
+  })
+  .refine((v) => v.state !== 'key_created' || v.votingKey !== null, {
+    path: ['votingKey'],
+    message: 'key_created needs the voting key',
+  })
+  .refine((v) => (v.state === 'failed') === (v.failure !== null), {
+    path: ['failure'],
+    message: 'a failure code is stored exactly for a failed voter',
+  });
+
+export const SimVotesFileSchema = z
+  .strictObject({
+    format: z.literal(SIM_VOTES_FORMAT),
+    electionId: ElectionIdSchema,
+    countyId: TierIdSchema,
+    turnoutPct: z.number().min(SIM_VOTE.turnoutMinPct).max(SIM_VOTE.turnoutMaxPct),
+    voters: z.array(SimVoteEntrySchema).max(SIM_MAX_VOTERS_PER_COUNTY),
+    tally: z.record(ContestIdSchema, z.record(OptionIdSchema, CountSchema)),
+    // Ballots found already cast at all three tiers whose choice this simulator no longer knows
+    // (an earlier run was interrupted or crashed after the cast, before it saved the choice).
+    // Ground truth: per contest, sum(tally) + untallied = the voters marked 'voted'.
+    untallied: CountSchema.default(0),
+  })
+  .refine((f) => new Set(f.voters.map((v) => v.k)).size === f.voters.length, {
+    path: ['voters'],
+    message: 'duplicate voter number',
+  });
+
 export type PersistedCredentialFile = z.infer<typeof PersistedCredentialSchema>;
+export type SimVoteState = z.infer<typeof SimVoteStateSchema>;
+export type SimVoteEntry = z.infer<typeof SimVoteEntrySchema>;
+export type SimVotesFile = z.infer<typeof SimVotesFileSchema>;
 export type SimActorFile = z.infer<typeof SimActorSchema>;
 export type SimStateFile = z.infer<typeof SimStateFileSchema>;
 export type SimVoterStatus = z.infer<typeof SimVoterStatusSchema>;
@@ -274,6 +346,13 @@ export class SimStore {
   get issuedCodesPath(): string {
     return join(this.dir, 'issued-codes.json');
   }
+  /** sim-data/votes/<electionId>/ (0700): Simulate voting's files of one election. */
+  votesDir(electionId: string): string {
+    return join(this.dir, 'votes', ElectionIdSchema.parse(electionId));
+  }
+  votesPath(electionId: string, countyId: string): string {
+    return join(this.votesDir(electionId), `${TierIdSchema.parse(countyId)}.json`);
+  }
 
   /** Creates sim-data/, voters/ and elections/ (0700; an existing folder is tightened to 0700). */
   async ensureDirs(): Promise<void> {
@@ -282,9 +361,14 @@ export class SimStore {
     await ensurePrivateDir(join(this.dir, 'elections'));
   }
 
-  #write(path: string, value: unknown): Promise<void> {
+  #write(path: string, value: unknown, before?: () => Promise<void>): Promise<void> {
     const prev = this.#queues.get(path) ?? Promise.resolve();
-    const next = prev.catch(() => undefined).then(() => writeJsonAtomic(path, value));
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        await before?.();
+        await writeJsonAtomic(path, value);
+      });
     this.#queues.set(path, next);
     return next;
   }
@@ -345,13 +429,50 @@ export class SimStore {
     return this.#write(this.electionPath(file.electionId), SimElectionFileSchema.parse(file));
   }
 
-  /** Removes one election's popularity file (public-mode pruning, hosting spec 4.6). */
+  /**
+   * Removes one election's popularity file and its votes folder, voting keys included
+   * (public-mode pruning, hosting spec 4.6; Phase 4b spec 6.2). Waits for queued writes there.
+   */
   async deleteElection(electionId: string): Promise<void> {
     const path = this.electionPath(electionId);
     const prev = this.#queues.get(path) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(() => rm(path, { force: true }));
     this.#queues.set(path, next);
     await next;
+    const votes = this.votesDir(electionId);
+    const pending = [...this.#queues.entries()]
+      .filter(([p]) => dirname(p) === votes)
+      .map(([, q]) => q.catch(() => undefined));
+    await Promise.all(pending);
+    await rm(votes, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+
+  /** One election and county's votes file; null when it does not exist. */
+  async readVotes(electionId: string, countyId: string): Promise<SimVotesFile | null> {
+    const path = this.votesPath(electionId, countyId);
+    const file = await readJsonFile(path, SimVotesFileSchema);
+    if (file !== null && (file.electionId !== electionId || file.countyId !== countyId)) {
+      throw new SimDataError(
+        'sim_data_invalid',
+        `sim-data file ${path} is invalid (fields: electionId, countyId)`,
+      );
+    }
+    return file;
+  }
+
+  /** Writes a snapshot of a votes file (voters sorted by k) in its private 0700 folder. */
+  async writeVotes(file: SimVotesFile): Promise<void> {
+    const snapshot = SimVotesFileSchema.parse({
+      ...file,
+      voters: [...file.voters].sort((a, b) => a.k - b.k),
+    });
+    const path = this.votesPath(snapshot.electionId, snapshot.countyId);
+    const folder = this.votesDir(snapshot.electionId);
+    // Queued at once (in call order); the folders are made inside the queued write.
+    return this.#write(path, snapshot, async () => {
+      await ensurePrivateDir(join(this.dir, 'votes'));
+      await ensurePrivateDir(folder);
+    });
   }
 
   readGrants(): Promise<SimGrantsFile | null> {

@@ -1,5 +1,7 @@
 // The reconciler loop (DESIGN 11.2): every tier compares itself with the other two tiers that hold
 // each county in its scope, and records a persisting difference as an alert on its own board.
+// Each run also re-checks a slice of its own ballot rows against their tracking codes (S03).
+import { bytesToB64u } from '@vs/crypto/ledger';
 import {
   BallotRefWireSchema,
   getTier,
@@ -19,6 +21,7 @@ import type { z } from 'zod';
 import { alertDedupKey, recordAlert, type AlertDraft } from '../alerts.js';
 import type { BoardStore } from '../board.js';
 import type { Pool } from '../db.js';
+import { recordStoredBallotInvalid, sweepStoredBallots } from '../voting/stored.js';
 import { diffBallotRefs } from './diff.js';
 import {
   computeReconcileSnapshot,
@@ -47,6 +50,10 @@ export interface ReconcilerOptions {
   maxItemAlerts?: number;
   // Largest peer response body read. Default 16 MiB.
   maxResponseBytes?: number;
+  // Own ballot rows re-verified per run (their stored request must still hash to their tc,
+  // THREAT_MODEL S03); the sweep continues where the last run stopped and wraps around. Default
+  // 200; 0 turns the sweep off.
+  ownRowsPerRun?: number;
   log?: (level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>) => void;
 }
 
@@ -94,6 +101,8 @@ const KIND_PRIORITY: Record<AlertDraft['kind'], number> = {
   peer_unreachable: 4,
   diff_overflow: 4,
   equivocation: 4,
+  confirmation_mismatch: 4,
+  stored_ballot_invalid: 4,
 };
 
 function pairKey(electionId: string, countyId: string, peer: string): string {
@@ -165,6 +174,8 @@ export class Reconciler {
   private readonly unreachableMs: number;
   private readonly maxItemAlerts: number;
   private readonly maxResponseBytes: number;
+  private readonly ownRowsPerRun: number;
+  private ownSweepCursor = 0;
   private readonly log: NonNullable<ReconcilerOptions['log']>;
 
   private readonly pairs = new Map<string, PairStatus>();
@@ -188,6 +199,7 @@ export class Reconciler {
     this.unreachableMs = options.unreachableMs ?? 300_000;
     this.maxItemAlerts = options.maxItemAlerts ?? 100;
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+    this.ownRowsPerRun = options.ownRowsPerRun ?? 200;
     this.log = options.log ?? (() => undefined);
     getTier(this.cfg, this.tierId); // fail fast on an unknown tier
   }
@@ -252,6 +264,11 @@ export class Reconciler {
   }
 
   private async run(report: ReconcileRunReport): Promise<void> {
+    try {
+      await this.sweepOwnRows(report);
+    } catch (error) {
+      report.errors.push(`own ballot sweep failed: ${errorMessage(error)}`);
+    }
     let elections: string[];
     try {
       elections = await listKnownElections(this.pool);
@@ -278,6 +295,40 @@ export class Reconciler {
             );
           }
         }
+      }
+    }
+  }
+
+  // The tc lists and snapshots compare columns; this re-checks the rows themselves, a bounded
+  // slice per run, and records each row whose stored request no longer hashes to its tc.
+  private async sweepOwnRows(report: ReconcileRunReport): Promise<void> {
+    if (this.ownRowsPerRun <= 0) return;
+    const { bad, next } = await sweepStoredBallots(
+      this.pool,
+      this.ownSweepCursor,
+      this.ownRowsPerRun,
+    );
+    this.ownSweepCursor = next;
+    for (const row of bad) {
+      const now = this.now();
+      const { created } = await recordStoredBallotInvalid(
+        this.pool,
+        this.board,
+        this.tierId,
+        now,
+        row,
+      );
+      if (created) {
+        report.alertsCreated.push({
+          kind: 'stored_ballot_invalid',
+          electionId: row.election_id,
+          countyId: row.county_id,
+          observer: this.tierId,
+          detectedAt: now.toISOString(),
+          alias: row.alias,
+          seq: row.seq,
+          tc: bytesToB64u(Uint8Array.from(row.tc)),
+        });
       }
     }
   }
@@ -317,13 +368,16 @@ export class Reconciler {
       matchesPair,
     );
     if (!theirs.ok) return this.peerFailed(report, key, t, base, theirs.detail);
-    if (snapshotsMatch(ours, theirs.value)) {
+    const matched = (): void => {
       this.peerReached(t);
       // The mismatch episode is over: a problem that comes back later is recorded again.
       t.pending.clear();
       t.recorded.clear();
       t.itemAlerts = 0;
       this.setPair(key, base, 'match', null);
+    };
+    if (snapshotsMatch(ours, theirs.value)) {
+      matched();
       return;
     }
 
@@ -356,22 +410,42 @@ export class Reconciler {
       ...base,
     }));
     if (items.length === 0) {
+      // The ballot lists agree although the first snapshots did not. Under continuous voting the
+      // snapshots and the later lists can straddle a ballot in flight, which would keep a
+      // pair-level item pending run after run; so both snapshots are taken once more (ours, then
+      // the peer's) and only a difference that persists in them is an item (spec 4.11).
+      const oursAgain = await computeReconcileSnapshot(
+        this.pool,
+        this.tierId,
+        electionId,
+        countyId,
+      );
+      const theirsAgain = await this.fetchJson(
+        `${this.peerBaseUrl(peer)}/reconcile?${query}`,
+        ReconcileSnapshotSchema,
+        matchesPair,
+      );
+      if (!theirsAgain.ok) return this.peerFailed(report, key, t, base, theirsAgain.detail);
+      if (snapshotsMatch(oursAgain, theirsAgain.value)) {
+        matched();
+        return;
+      }
       items =
-        ours.totalsHash !== theirs.value.totalsHash
+        oursAgain.totalsHash !== theirsAgain.value.totalsHash
           ? [
               {
                 kind: 'totals_mismatch',
                 ...base,
-                totalsHashHere: ours.totalsHash,
-                totalsHashPeer: theirs.value.totalsHash,
+                totalsHashHere: oursAgain.totalsHash,
+                totalsHashPeer: theirsAgain.value.totalsHash,
               },
             ]
           : [
               {
                 kind: 'snapshot_mismatch',
                 ...base,
-                digestHere: snapshotDigest(ours),
-                digestPeer: snapshotDigest(theirs.value),
+                digestHere: snapshotDigest(oursAgain),
+                digestPeer: snapshotDigest(theirsAgain.value),
               },
             ];
     }

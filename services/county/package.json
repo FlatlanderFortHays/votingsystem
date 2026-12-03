@@ -28,6 +28,7 @@
     "@vs/identities": "*",
     "@vs/state": "*",
     "@vs/test-harness": "*",
+    "@vs/virtual-authenticator": "*",
     "pg": "8.23.1"
   }
 }

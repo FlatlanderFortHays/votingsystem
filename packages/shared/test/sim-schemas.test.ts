@@ -12,6 +12,8 @@ import {
   SIM_PUBLIC_KEPT_ELECTIONS,
   SIM_PUBLIC_LIMITS,
   SIM_STATUS_FORMAT,
+  SIM_STATUS_V3_FORMAT,
+  SIM_VOTE,
   SIM_VOTER_IDENTITY_OFFSET,
   SIM_AUTO_APPROVE,
   SimAccessGrantSchema,
@@ -19,11 +21,17 @@ import {
   SimAutoApproveSchema,
   SimBecomeAdminRequestSchema,
   SimBecomeRegistrarRequestSchema,
+  SimCloseRequestSchema,
+  SimCloseResultSchema,
   SimErrorSchema,
   SimJobKindSchema,
   SimJobResultSchema,
+  SimJobKindV3Schema,
+  SimJobResultV3Schema,
   SimJobViewSchema,
+  SimJobViewV3Schema,
   SimLimitsSchema,
+  SimLimitsV3Schema,
   SimManualCodeSchema,
   SimMyCodeRequestSchema,
   SimMyCodeResponseSchema,
@@ -33,6 +41,10 @@ import {
   SimRegisterResultSchema,
   SimSetupResultSchema,
   SimStatusSchema,
+  SimStatusV3Schema,
+  SimVoteRequestSchema,
+  SimVoteResultSchema,
+  SimVotingSummarySchema,
   simVoterTarget,
 } from '../src/index.js';
 
@@ -65,6 +77,9 @@ describe('constants', () => {
       '/sim/my-code',
       '/sim/become-registrar',
       '/sim/become-admin',
+      '/sim/status/v4',
+      '/sim/vote',
+      '/sim/close',
     ]);
     assert.equal(SIM_GRANTS_TOTAL, 500);
     assert.equal(SIM_PUBLIC_KEPT_ELECTIONS, 5);
@@ -73,6 +88,19 @@ describe('constants', () => {
       grantsTotal: SIM_GRANTS_TOTAL,
       keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
     });
+  });
+  test('Simulate voting and Close voting constants (Phase 4b)', () => {
+    assert.deepEqual(SIM_VOTE, {
+      concurrency: 8,
+      turnoutMinPct: 55,
+      turnoutMaxPct: 85,
+      keyReadyPollMs: 1_000,
+      keyReadyTimeoutMs: 30_000,
+    });
+    assert.deepEqual(SIM_PUBLIC_LIMITS.votePerClient, { max: 4, windowS: 3600 });
+    assert.deepEqual(SIM_PUBLIC_LIMITS.voteGlobal, { max: 12, windowS: 3600 });
+    assert.deepEqual(SIM_PUBLIC_LIMITS.closePerClient, { max: 4, windowS: 3600 });
+    assert.deepEqual(SIM_PUBLIC_LIMITS.closeGlobal, { max: 12, windowS: 3600 });
   });
 });
 
@@ -118,6 +146,12 @@ describe('requests', () => {
     bad(SimMyCodeRequestSchema, { countyId: 'pine', applicationId: UUID });
     bad(SimMyCodeRequestSchema, { ...req, extra: 1 });
   });
+  test('vote and close take {}', () => {
+    ok(SimVoteRequestSchema, {});
+    ok(SimCloseRequestSchema, {});
+    bad(SimVoteRequestSchema, { electionId: 'x' });
+    bad(SimCloseRequestSchema, { confirm: true });
+  });
   test('randomize takes {}', () => {
     ok(SimRandomizeRequestSchema, {});
     bad(SimRandomizeRequestSchema, { electionId: 'x' });
@@ -151,6 +185,18 @@ const registerResult = {
   kind: 'register',
   counties: [{ countyId: 'pine', target: 3, enrolled: 2, waiting: 1, failed: 0 }],
 };
+const voteResult = {
+  kind: 'vote',
+  electionId: 'sim-20261201-000000',
+  counties: [{ countyId: 'pine', enrolled: 3, turnoutPct: 66.6, target: 2, voted: 2, failed: 0 }],
+  castThisRun: 2,
+  skipped: 0,
+};
+const closeResult = {
+  kind: 'close',
+  electionId: 'sim-20261201-000000',
+  followers: { closed: 5, total: 5 },
+};
 // The Approve pending job is gone (site restructure): its result no longer parses.
 const approveResult = {
   kind: 'approve_pending',
@@ -160,16 +206,28 @@ const approveResult = {
 
 describe('job results', () => {
   test('each kind', () => {
-    for (const r of [setupResult, randomizeResult, registerResult]) {
+    for (const r of [setupResult, randomizeResult, registerResult, voteResult, closeResult]) {
       ok(SimJobResultSchema, r);
     }
+    ok(SimVoteResultSchema, voteResult);
+    ok(SimCloseResultSchema, closeResult);
     ok(SimSetupResultSchema, setupResult);
     ok(SimRandomizeResultSchema, randomizeResult);
     ok(SimRegisterResultSchema, registerResult);
   });
-  test('the job kinds: setup, randomize, register (approve_pending removed)', () => {
-    assert.deepEqual(SimJobKindSchema.options, ['setup', 'randomize', 'register']);
+  test('the job kinds: setup, randomize, register, vote, close (approve_pending removed)', () => {
+    assert.deepEqual(SimJobKindSchema.options, ['setup', 'randomize', 'register', 'vote', 'close']);
     bad(SimJobResultSchema, approveResult);
+  });
+  test('vote and close results: counts only, strict', () => {
+    const county = voteResult.counties[0]!;
+    bad(SimVoteResultSchema, { ...voteResult, counties: [{ ...county, turnoutPct: 101 }] });
+    bad(SimVoteResultSchema, { ...voteResult, counties: [{ ...county, voted: -1 }] });
+    bad(SimVoteResultSchema, { ...voteResult, counties: [{ ...county, aliases: [] }] });
+    bad(SimVoteResultSchema, { ...voteResult, tally: {} });
+    bad(SimVoteResultSchema, { ...voteResult, castThisRun: 1.5 });
+    bad(SimCloseResultSchema, { ...closeResult, followers: { closed: 1 } });
+    bad(SimCloseResultSchema, { ...closeResult, electionId: '-x' });
   });
   test('refusals', () => {
     bad(SimJobResultSchema, { ...setupResult, kind: 'vote' });
@@ -231,7 +289,7 @@ describe('SimJobViewSchema', () => {
   test('done <= total; step length; strict', () => {
     bad(SimJobViewSchema, { ...running, done: 4 });
     bad(SimJobViewSchema, { ...running, step: 'x'.repeat(201) });
-    bad(SimJobViewSchema, { ...running, kind: 'vote' });
+    bad(SimJobViewSchema, { ...running, kind: 'cheat' });
     bad(SimJobViewSchema, { ...running, kind: 'approve_pending' });
     bad(SimJobViewSchema, { ...running, extra: 1 });
   });
@@ -286,11 +344,17 @@ const status = {
   autoApprove,
   access: { available: true, registrarGrants: 2, adminGrants: 1, remaining: 497 },
   limits: null,
+  voting: {
+    electionId: 'sim-20261201-000000',
+    counties: [{ countyId: 'pine', target: 2, voted: 1 }],
+  },
 };
 
 describe('SimStatusSchema', () => {
   test('a local status, a public one and a fresh one', () => {
-    assert.equal(SIM_STATUS_FORMAT, 'vs-sim-status/v3');
+    assert.equal(SIM_STATUS_FORMAT, 'vs-sim-status/v4');
+    ok(SimStatusSchema, { ...status, voting: null });
+    ok(SimVotingSummarySchema, status.voting);
     ok(SimStatusSchema, status);
     ok(SimStatusSchema, { ...status, mode: 'public', limits });
     ok(SimStatusSchema, {
@@ -303,11 +367,28 @@ describe('SimStatusSchema', () => {
       codesWaiting: 0,
       autoApprove: autoApproveOff,
       access: { available: false, registrarGrants: 0, adminGrants: 0, remaining: 500 },
+      voting: null,
     });
+    const voteJob = { ...running, kind: 'vote', step: 'Voting in Pine County (1 of 2)' };
+    ok(SimStatusSchema, { ...status, job: voteJob });
   });
   test('refusals', () => {
     bad(SimStatusSchema, { ...status, format: 'vs-sim-status/v1' });
     bad(SimStatusSchema, { ...status, format: 'vs-sim-status/v2' });
+    bad(SimStatusSchema, { ...status, format: SIM_STATUS_V3_FORMAT });
+    const withoutVoting: Record<string, unknown> = { ...status };
+    delete withoutVoting.voting;
+    bad(SimStatusSchema, withoutVoting);
+    bad(SimStatusSchema, {
+      ...status,
+      voting: {
+        electionId: 'x',
+        counties: [{ countyId: 'pine', target: 1, voted: 1, alias: 'a' }],
+      },
+    });
+    const v3LimitsOnly: Record<string, unknown> = { ...limits };
+    delete v3LimitsOnly.votePerClient;
+    bad(SimStatusSchema, { ...status, mode: 'public', limits: v3LimitsOnly });
     const withoutAutoApprove: Record<string, unknown> = { ...status };
     delete withoutAutoApprove.autoApprove;
     bad(SimStatusSchema, withoutAutoApprove);
@@ -376,6 +457,46 @@ describe('SimStatusSchema', () => {
     ok(SimManualCodeSchema, manualCode);
     bad(SimManualCodeSchema, { ...manualCode, expiresAt: 'tomorrow' });
     bad(SimManualCodeSchema, { ...manualCode, applicationId: 'x' });
+  });
+});
+
+// The frozen v3 document GET /sim/status keeps serving to sites built before Phase 4b.
+describe('SimStatusV3Schema (frozen 0bef3fd shape)', () => {
+  const v3Limits = {
+    statusPerClient: SIM_PUBLIC_LIMITS.statusPerClient,
+    jobsPerClient: SIM_PUBLIC_LIMITS.jobsPerClient,
+    randomizePerClient: SIM_PUBLIC_LIMITS.randomizePerClient,
+    randomizeGlobal: SIM_PUBLIC_LIMITS.randomizeGlobal,
+    grantsPerClient: SIM_PUBLIC_LIMITS.grantsPerClient,
+    grantsGlobal: SIM_PUBLIC_LIMITS.grantsGlobal,
+    myCodePerClient: SIM_PUBLIC_LIMITS.myCodePerClient,
+    grantsTotal: SIM_GRANTS_TOTAL,
+    keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
+  };
+  const v3: Record<string, unknown> = { ...status, format: SIM_STATUS_V3_FORMAT };
+  delete v3.voting;
+
+  test('the old document parses; the job kinds and limit keys are the old ones', () => {
+    assert.equal(SIM_STATUS_V3_FORMAT, 'vs-sim-status/v3');
+    ok(SimStatusV3Schema, v3);
+    ok(SimStatusV3Schema, { ...v3, mode: 'public', limits: v3Limits });
+    ok(SimStatusV3Schema, { ...v3, job: null });
+    assert.deepEqual(SimJobKindV3Schema.options, ['setup', 'randomize', 'register']);
+    ok(SimLimitsV3Schema, v3Limits);
+    ok(SimJobViewV3Schema, running);
+    ok(SimJobResultV3Schema, registerResult);
+  });
+  test('nothing of v4 fits in it', () => {
+    bad(SimStatusV3Schema, { ...v3, format: SIM_STATUS_FORMAT });
+    bad(SimStatusV3Schema, { ...v3, voting: null });
+    bad(SimStatusV3Schema, { ...v3, job: { ...running, kind: 'vote' } });
+    bad(SimStatusV3Schema, { ...v3, job: { ...running, kind: 'close' } });
+    bad(SimStatusV3Schema, { ...v3, mode: 'public', limits });
+    bad(SimLimitsV3Schema, limits);
+    bad(SimJobResultV3Schema, voteResult);
+    bad(SimJobResultV3Schema, closeResult);
+    // and the v4 schema refuses the v3 document
+    bad(SimStatusSchema, v3);
   });
 });
 

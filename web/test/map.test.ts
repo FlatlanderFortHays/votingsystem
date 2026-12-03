@@ -1,6 +1,7 @@
 // web/src/lib/map.ts (DESIGN 15): county rows and their shapes, grouping by state, the registered
 // voters colouring (state registry first, county count as fallback), value buckets, labels, and
-// the /election status colouring. Runs on the six-tier fixture (no shapes: table only) and on
+// the /election status colouring; the turnout colouring (Phase 4b: buckets, fallbacks, above 100%,
+// no data; per-team numbers never appear). Runs on the six-tier fixture (no shapes: table only) and on
 // hand-made shapes.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
@@ -17,7 +18,13 @@ import {
   registeredValue,
   stateShortName,
   statusColouring,
+  turnoutColouring,
+  turnoutCounts,
+  turnoutKey,
+  turnoutText,
+  turnoutValue,
   valueBuckets,
+  type TurnoutCounts,
 } from '../src/lib/map.js';
 import { cfg } from './helpers.js';
 
@@ -204,5 +211,179 @@ describe('statusColouring (/election)', () => {
     assert.deepEqual(statusColouring(null, labels, order).legend, [
       { key: 'none', label: 'No data' },
     ]);
+  });
+});
+
+/** A /counts?election= answer: [registered, ballots] per county. */
+function electionCounts(
+  tier: string,
+  kind: TierCounts['kind'],
+  values: Record<string, [number | null, number]>,
+): TierCounts {
+  return {
+    format: COUNTS_FORMAT,
+    tier,
+    kind,
+    electionId: 'e1',
+    asOf: AT,
+    counties: Object.entries(values).map(([countyId, [registeredVoters, ballotCount]]) => ({
+      countyId,
+      registeredVoters,
+      ballotCount,
+      submissionCount: ballotCount,
+    })),
+  };
+}
+
+describe('turnout (Phase 4b)', () => {
+  const t = (
+    ballots: [number | null, number | null, number | null],
+    registered: number | null,
+  ): TurnoutCounts => ({
+    countyId: 'pine',
+    ballots: { county: ballots[0], state: ballots[1], federal: ballots[2] },
+    registered,
+  });
+
+  it('reads ballots from all three tiers and registered from the state, else the county', () => {
+    const answers = new Map<string, TierCounts>([
+      ['aurora', electionCounts('aurora', 'state', { pine: [10, 4], cedar: [5, 1] })],
+      ['pine', electionCounts('pine', 'county', { pine: [9, 5] })],
+      ['harbor', electionCounts('harbor', 'county', { harbor: [8, 2] })],
+      [
+        'federal',
+        electionCounts('federal', 'federal', {
+          pine: [null, 3],
+          cedar: [null, 1],
+          harbor: [null, 2],
+        }),
+      ],
+    ]);
+    const rows = turnoutCounts(cfg, answers);
+    assert.deepEqual(
+      rows.map((r) => r.countyId),
+      listCountyIds(cfg),
+    );
+    const by = new Map(rows.map((r) => [r.countyId, r]));
+    assert.deepEqual(by.get('pine'), {
+      countyId: 'pine',
+      ballots: { county: 5, state: 4, federal: 3 },
+      registered: 10,
+    });
+    // cedar's county did not answer: the state's ballots are used.
+    assert.deepEqual(by.get('cedar'), {
+      countyId: 'cedar',
+      ballots: { county: null, state: 1, federal: 1 },
+      registered: 5,
+    });
+    // harbor's state did not answer: the county's own registered count.
+    assert.deepEqual(by.get('harbor'), {
+      countyId: 'harbor',
+      ballots: { county: 2, state: null, federal: 2 },
+      registered: 8,
+    });
+    assert.equal(turnoutValue(by.get('pine')!), 0.5);
+    assert.equal(turnoutValue(by.get('cedar')!), 0.2);
+  });
+
+  it('ignores an answer that names another tier', () => {
+    const answers = new Map<string, TierCounts>([
+      ['aurora', electionCounts('borealis', 'state', { pine: [10, 4] })],
+    ]);
+    const pine = turnoutCounts(cfg, answers).find((r) => r.countyId === 'pine')!;
+    assert.deepEqual(pine.ballots, { county: null, state: null, federal: null });
+    assert.equal(pine.registered, null);
+  });
+
+  it('falls back county -> state -> federal for the ballots, null without data', () => {
+    assert.equal(turnoutValue(t([5, 4, 3], 10)), 0.5);
+    assert.equal(turnoutValue(t([null, 4, 3], 10)), 0.4);
+    assert.equal(turnoutValue(t([null, null, 3], 10)), 0.3);
+    assert.equal(turnoutValue(t([null, null, null], 10)), null);
+    assert.equal(turnoutValue(t([5, 4, 3], null)), null);
+    assert.equal(turnoutValue(t([0, 0, 0], 0)), null); // nobody registered
+  });
+
+  it('buckets 0, (0, 20], (20, 40], (40, 60], (60, 80] and above 80%', () => {
+    const cases: [number | null, string][] = [
+      [null, 'none'],
+      [0, 'n0'],
+      [0.001, 'n1'],
+      [0.2, 'n1'],
+      [0.2001, 'n2'],
+      [0.4, 'n2'],
+      [0.6, 'n3'],
+      [0.8, 'n4'],
+      [0.81, 'n5'],
+      [1, 'n5'],
+      [1.5, 'n5'],
+    ];
+    for (const [v, key] of cases) assert.equal(turnoutKey(v), key, String(v));
+  });
+
+  it('says the exact percent, and more ballots than registered voters above 100%', () => {
+    assert.equal(
+      turnoutText(t([55, 55, 55], 130)),
+      '42% turnout (55 ballots, 130 registered voters)',
+    );
+    assert.equal(turnoutText(t([0, 0, 0], 3)), '0% turnout (0 ballots, 3 registered voters)');
+    assert.equal(
+      turnoutText(t([1, 1, 1], 1000)),
+      'under 1% turnout (1 ballot, 1,000 registered voters)',
+    );
+    assert.equal(
+      turnoutText(t([4, 4, 4], 3)),
+      'more ballots than registered voters (133%: 4 ballots, 3 registered voters)',
+    );
+    assert.equal(turnoutText(t([2, 2, 2], null)), '2 ballots, no registered count');
+    assert.equal(turnoutText(t([null, null, null], 3)), 'no data');
+  });
+
+  it('builds the colouring: legend, cells, columns, and never a per-team number', () => {
+    const rows: TurnoutCounts[] = listCountyIds(cfg).map((countyId, i) => ({
+      countyId,
+      ballots: { county: i, state: i, federal: i },
+      registered: i === 0 ? null : 10,
+    }));
+    const c = turnoutColouring(rows);
+    assert.equal(c.title, 'Turnout');
+    assert.deepEqual(
+      c.legend.map((l) => l.label),
+      ['0%', '1–20%', '21–40%', '41–60%', '61–80%', '81% and more', 'No data'],
+    );
+    assert.deepEqual(
+      c.legend.map((l) => l.key),
+      ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'none'],
+    );
+    const ids = listCountyIds(cfg);
+    assert.equal(c.cell(ids[0]!).key, 'none');
+    assert.equal(c.cell(ids[1]!).key, 'n1'); // 1 of 10
+    assert.equal(c.cell('nowhere').key, 'none');
+    assert.deepEqual(
+      c.columns.map((col) => col.header),
+      [
+        'County ballots',
+        'State ballots',
+        'Federal ballots',
+        'Registered (state registry)',
+        'Turnout',
+      ],
+    );
+    assert.deepEqual(
+      c.columns.map((col) => col.value(ids[1]!)),
+      ['1', '1', '1', '10', '10%'],
+    );
+    assert.deepEqual(
+      c.columns.map((col) => col.value(ids[0]!)),
+      ['0', '0', '0', '–', '–'],
+    );
+    const text = JSON.stringify([c.legend, ids.map((id) => c.cell(id))]);
+    assert.ok(!/team/i.test(text));
+    // Before anything answered: no data everywhere.
+    assert.equal(turnoutColouring(null).cell(ids[0]!).key, 'none');
+    assert.equal(turnoutColouring(null).title, 'Turnout');
+    // Without a null row there is no "No data" legend entry.
+    const full = turnoutColouring(rows.filter((r) => r.registered !== null));
+    assert.equal(full.legend.length, 6);
   });
 });

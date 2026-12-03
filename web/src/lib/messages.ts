@@ -1,7 +1,9 @@
 // Human-readable text for errors, application statuses and reasons. Pure (no DOM, no Vite).
 import type { ApplicationReason, ApplicationStatus } from '@vs/shared';
+import { ManifestRefusedError, TierCallError } from '@vs/voting-client';
 import { ApiError } from './api.js';
 import { NOT_DEPLOYED_MESSAGE, TierNotDeployedError } from './tiers.js';
+import { votingErrorText } from './voting.js';
 
 const API_MESSAGES: Record<string, string> = {
   network_error: 'The server could not be reached. Check that the tier servers are running.',
@@ -142,6 +144,9 @@ export function passkeyErrorMessage(err: unknown): string | null {
 /** One sentence for any error a page can show. Server text is only shown for unknown codes. */
 export function describeError(err: unknown): string {
   if (err instanceof TierNotDeployedError) return NOT_DEPLOYED_MESSAGE;
+  if (err instanceof TierCallError || err instanceof ManifestRefusedError) {
+    return votingErrorText(err);
+  }
   if (err instanceof ApiError) {
     if (err.status === 429 || err.code === 'rate_limited') {
       return err.retryAfterSeconds !== null

@@ -7,7 +7,10 @@
 // client, is not), a visitor's own registration (approved by the automatic simulated registrar,
 // no button pressed) with a passkey bound to the production RP ID, the
 // applicant's own code through POST /sim/my-code, Become a registrar / election admin, the proxy's
-// refusals and that no secret reaches any log. Only ever runs on the throwaway `npm test` cluster.
+// refusals and that no secret reaches any log. Phase 4b: that visitor signs in, gets an alias,
+// makes a voting passkey and casts one ballot to the three tiers through the proxy with
+// @vs/voting-client (the website's logic); no alias, tc or voting key reaches a log. Only ever
+// runs on the throwaway `npm test` cluster.
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
@@ -33,16 +36,29 @@ import {
   SimJobViewSchema,
   SimMyCodeResponseSchema,
   SimStatusSchema,
+  SimStatusV3Schema,
+  TierCountsSchema,
   TierElectionStatusSchema,
   VoterRegistrationViewSchema,
   type SimJobView,
   type SimRandomizeResult,
   type SimRegisterResult,
   type SimStatus,
+  type RegistrationResponseJson,
 } from '@vs/shared';
 import { createSimulator, type Simulator } from '@vs/simulator';
 import { underHarness } from '@vs/test-harness/env';
 import { VirtualAuthenticator } from '@vs/virtual-authenticator';
+import {
+  pinnedTierKey,
+  runVote,
+  SIMULATOR_RETRY,
+  tiersForCounty,
+  TIER_ROLES,
+  verifyConfirmation,
+  type Choices,
+  type VotingClientEnv,
+} from '@vs/voting-client';
 import { startFrontProxy, type FrontProxyHandle } from '../src/proxy.js';
 
 const PROD_ORIGIN = 'https://votingsystem-61a.pages.dev';
@@ -68,6 +84,10 @@ let tmp: string;
 const proxyLogs: string[] = [];
 const simLogs: string[] = [];
 const secrets: string[] = []; // every code and token this file saw; none may reach a log
+let electionId = ''; // the Randomize election
+// The registered visitor (V.voter): login passkey and session, kept for the ballot test.
+let voterVa: VirtualAuthenticator | null = null;
+let voterToken = '';
 
 // Everything written to stdout/stderr while this file runs (passed through unchanged).
 const captured: string[] = [];
@@ -175,7 +195,7 @@ const errorOf = (a: { body: unknown }): string | undefined =>
   (a.body as { error?: string } | null)?.error;
 
 async function simStatus(visitor: number = V.admin): Promise<{ text: string; status: SimStatus }> {
-  const res = await fetch(`${proxy.url}${SIM_PATHS.status}`, {
+  const res = await fetch(`${proxy.url}${SIM_PATHS.statusV4}`, {
     headers: { origin: PROD_ORIGIN, 'cf-connecting-ip': visitorIp(visitor) },
   });
   assert.equal(res.status, 200);
@@ -404,6 +424,7 @@ describe(
         const randomize = await runJob(SIM_PATHS.randomize, {});
         const r = randomize.result as SimRandomizeResult;
         assert.equal(r.kind, 'randomize');
+        electionId = r.electionId;
         assert.equal(randomize.total, 13); // public mode: the closing/pruning step
         const followers = listTiers(c.cfg).filter((t) => t.kind !== 'federal');
         assert.deepEqual(r.followers, { open: followers.length, total: followers.length });
@@ -521,6 +542,8 @@ describe(
         const va = new VirtualAuthenticator({ origin: PROD_ORIGIN, rpId: prodRpId });
         assert.equal(await enroll('/api/county/pine', va, code, V.voter), 'voter');
         const token = await login('/api/county/pine', va, V.voter);
+        voterVa = va;
+        voterToken = token;
         const reg = await call('GET', '/api/county/pine/voter/registration', {
           visitor: V.voter,
           token,
@@ -535,6 +558,127 @@ describe(
           body: {},
         });
         assert.equal(LoginOptionsResponseSchema.parse(opts.body).options.rpId, prodRpId);
+      },
+    );
+
+    it(
+      'Phase 4b: the visitor votes through the proxy; three confirmations verify under the pinned keys',
+      { timeout: 120_000 },
+      async () => {
+        assert.ok(voterVa, 'the registration test ran');
+        assert.ok(electionId);
+        // The browser's preflight for the signed-in ballot calls.
+        const preflight = await call('OPTIONS', '/api/county/pine/me/voting-key/options', {
+          visitor: V.voter,
+          headers: {
+            'access-control-request-method': 'POST',
+            'access-control-request-headers': 'authorization, content-type',
+          },
+        });
+        assert.equal(preflight.status, 204);
+        assert.equal(preflight.headers.get('access-control-allow-origin'), PROD_ORIGIN);
+
+        // Exactly the website's production wiring: <api origin>/api/<kind>/<id>, the production
+        // Origin, and the visitor's address as Cloudflare's edge would set it.
+        const kindOf = (id: string): string =>
+          listTiers(c.cfg).find((t) => t.id === id)?.kind ?? 'unknown';
+        const env: VotingClientEnv = {
+          cfg: c.cfg,
+          tierUrl: (id) =>
+            kindOf(id) === 'federal'
+              ? `${proxy.url}/api/federal`
+              : `${proxy.url}/api/${kindOf(id)}/${id}`,
+          fetch: (url, init) => fetch(url, init),
+          headers: { origin: PROD_ORIGIN, 'cf-connecting-ip': visitorIp(V.voter) },
+        };
+        const voteVa = new VirtualAuthenticator({ origin: PROD_ORIGIN, rpId: prodRpId });
+        let chosen: Choices | null = null;
+        const result = await runVote(env, {
+          countyId: 'pine',
+          electionId,
+          token: voterToken,
+          create: async (options) =>
+            voteVa.createCredential(
+              options as unknown as CreationOptions,
+            ) as unknown as RegistrationResponseJson,
+          sign: async ({ challenge, rpId, allowCredentialIds }) => {
+            const r = voteVa.signChallenge(challenge, {
+              rpId,
+              credentialId: allowCredentialIds[0],
+            });
+            return {
+              credentialId: r.id,
+              authenticatorData: r.response.authenticatorData,
+              clientDataJSON: r.response.clientDataJSON,
+              signature: r.response.signature,
+            };
+          },
+          rpId: prodRpId,
+          heldKey: () => null,
+          choose: (ctx) => {
+            const out: Record<string, string> = {};
+            for (const contest of ctx.contests)
+              out[contest.contestId] = contest.options[0]!.optionId;
+            chosen = out;
+            return out;
+          },
+          schedule: SIMULATOR_RETRY,
+          keyReadyPollMs: 500,
+          keyReadyTimeoutMs: 30_000,
+        });
+        assert.equal(result.kind, 'cast');
+        assert.ok(chosen);
+        const { outcome, tc, seq } = result;
+        assert.equal(seq, 1);
+        assert.equal(outcome.allConfirmed, true, JSON.stringify(outcome.lines));
+        const tiers = tiersForCounty(c.cfg, 'pine');
+        const [credential] = voteVa.exportCredentials();
+        assert.ok(credential);
+        const alias = outcome.lines.county.signed?.confirmation.alias ?? '';
+        assert.ok(alias.length === 22);
+        secrets.push(alias, tc, credential.credentialId, credential.publicKeyCose);
+        for (const role of TIER_ROLES) {
+          const line = outcome.lines[role];
+          assert.equal(line.state, 'confirmed', role);
+          const check = verifyConfirmation(
+            c.cfg,
+            { tierId: tiers[role], electionId, countyId: 'pine', alias, seq: 1, tc },
+            line.signed,
+          );
+          assert.ok(check.ok, `${role}: ${JSON.stringify(check)}`);
+          assert.ok(pinnedTierKey(c.cfg, tiers[role]));
+        }
+        // The voting passkey names the election; it is a separate passkey from the sign-in one.
+        assert.notEqual(credential.credentialId, voterVa.exportCredentials()[0]?.credentialId);
+        for (const tierId of [tiers.county, tiers.state, tiers.federal]) {
+          const counts = await c.request(tierId, 'GET', `/counts?election=${electionId}`);
+          const pine = TierCountsSchema.parse(counts.body).counties.find(
+            (x) => x.countyId === 'pine',
+          );
+          assert.equal(pine?.ballotCount, 1, tierId);
+        }
+
+        // A visitor cannot reach the tier-signed roster route: the proxy drops every x-vs-*
+        // header, so even a forged signature arrives unsigned.
+        const forged = await call('POST', '/api/state/aurora/roster', {
+          visitor: V.stranger,
+          body: { entry: {} },
+          headers: {
+            'x-vs-tier': 'pine',
+            'x-vs-audience': 'aurora',
+            'x-vs-timestamp': String(Date.now()),
+            'x-vs-nonce': 'forged-nonce-0001',
+            'x-vs-signature': 'forged',
+          },
+        });
+        assert.equal(forged.status, 401, JSON.stringify(forged.body));
+
+        // The deployed site's simulator status (v3) still parses.
+        const v3 = await fetch(`${proxy.url}${SIM_PATHS.status}`, {
+          headers: { origin: PROD_ORIGIN, 'cf-connecting-ip': visitorIp(V.stranger) },
+        });
+        assert.equal(v3.status, 200);
+        SimStatusV3Schema.parse(await v3.json());
       },
     );
 

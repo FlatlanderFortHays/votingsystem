@@ -19,6 +19,7 @@
     "@vs/shared": "*",
     "@vs/trustee": "*",
     "@vs/virtual-authenticator": "*",
+    "@vs/voting-client": "*",
     "fastify": "5.12.8",
     "zod": "4.6.7"
   },

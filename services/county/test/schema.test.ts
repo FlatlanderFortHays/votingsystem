@@ -205,6 +205,48 @@ describe('county schema (0100)', { skip: underHarness() ? false : 'run through n
     );
   });
 
+  it('0102: roster_pushes acknowledges each receiver once; alias_links needs an OPEN election', async () => {
+    // A board entry and an election for the foreign keys (the trigger checks no body).
+    await app.query(
+      "INSERT INTO election_state (election_id, state) VALUES ('schema-vote', 'DRAFT')",
+    );
+    await owner.query(
+      `INSERT INTO board_entries (seq, prev_hash, entry_type, body, entry_hash, sig)
+       VALUES (1, $1, 'roster_entry', '{}', $2, $3)`,
+      [Buffer.alloc(32), randomBytes(32), Buffer.alloc(64)],
+    );
+    await app.query(
+      "INSERT INTO roster_pushes (county_board_seq, election_id, created_at) VALUES (1, 'schema-vote', $1)",
+      [T0],
+    );
+    await app.query('UPDATE roster_pushes SET state_acked_at = $1 WHERE county_board_seq = 1', [
+      T1,
+    ]);
+    await expectCode(
+      app.query('UPDATE roster_pushes SET state_acked_at = $1 WHERE county_board_seq = 1', [T0]),
+      'VS001',
+    );
+    await expectCode(app.query('UPDATE roster_pushes SET created_at = $1', [T1]), '42501');
+    await expectCode(owner.query('UPDATE roster_pushes SET created_at = $1', [T1]), 'VS001');
+    await app.query('UPDATE roster_pushes SET federal_acked_at = $1 WHERE county_board_seq = 1', [
+      T1,
+    ]);
+    await expectCode(app.query('DELETE FROM roster_pushes'), '42501');
+    await expectCode(owner.query('DELETE FROM roster_pushes'), 'VS001');
+    await expectCode(owner.query('TRUNCATE roster_pushes'), 'VS001');
+    // No alias is issued unless the election is OPEN here (VS005), for the owner role too.
+    const voter = await principal('voter');
+    for (const q of [app, owner]) {
+      await expectCode(
+        q.query(
+          "INSERT INTO alias_links (election_id, alias, principal_id) VALUES ('schema-vote', $1, $2)",
+          ['AAAAAAAAAAAAAAAAAAAAAA', voter],
+        ),
+        'VS005',
+      );
+    }
+  });
+
   it('one principal per application', async () => {
     const voter = await principal('voter');
     const row = (n: string) => ({

@@ -21,8 +21,8 @@ shares, database passwords) are never in this repository.
 - **Least privilege.** The app role gets only the privileges listed under each table. Where it may
   `UPDATE`, it is usually limited to named columns (the "App role may change" column). It cannot
   create, alter or drop anything, or switch off a trigger.
-- **Append-only history.** Triggers refuse every `UPDATE`, `DELETE` and `TRUNCATE` on 10 tables (SQLSTATE `VS001`):
-  `board_entries`, `ballots`, `election_records`, `election_manifests`, `application_events`, `registry_events`, `fingerprint_flags`, `election_trustee_keys`, `election_admin_actions`, `election_ballot_options`.
+- **Append-only history.** Triggers refuse every `UPDATE`, `DELETE` and `TRUNCATE` on 11 tables (SQLSTATE `VS001`):
+  `board_entries`, `ballots`, `election_records`, `election_manifests`, `spoiled_ballots`, `application_events`, `registry_events`, `fingerprint_flags`, `election_trustee_keys`, `election_admin_actions`, `election_ballot_options`.
 - **The database checks the chains itself.** A board entry must extend the hash chain (`VS002`),
   and an election step must follow the one before it (`VS003`).
 - **No usable secrets at rest.** Enrollment codes, session tokens and application status tokens
@@ -46,7 +46,7 @@ can be recomputed, and the three tiers compare their copies (THREAT_MODEL S03).
 | [`schema_migrations`](#schema_migrations) | yes | yes | yes | Which migration files have run on this database, with the SHA-256 of each file. |
 | [`board_head`](#board_head) | yes | yes | yes | The tip of this tier's public board: a single row (`id = 1`) with the last sequence number and entry hash. |
 | [`board_entries`](#board_entries) | yes | yes | yes | This tier's public bulletin board (DESIGN §13.2): a hash chain where every entry commits to the one before it and is signed with the tier's Ed25519 key. |
-| [`ballots`](#ballots) | yes | yes | yes | Accepted ballots, filled once voting is built (Phase 4b). |
+| [`ballots`](#ballots) | yes | yes | yes | Accepted ballots (Phase 4b, DESIGN §10.3). |
 | [`totals`](#totals) | yes | yes | yes | Sealed running totals: for each option, the sum of every active encrypted ballot. |
 | [`counters`](#counters) | yes | yes | yes | Public turnout numbers per county and election: `ballot_count` is how many aliases have an active ballot, `submission_count` how many ballots were cast, re-votes included. |
 | [`alerts`](#alerts) | yes | yes | yes | Problems the reconciler found when comparing this tier with the others, for example a ballot one tier has and another lacks. |
@@ -56,12 +56,16 @@ can be recomputed, and the three tiers compare their copies (THREAT_MODEL S03).
 | [`passkeys`](#passkeys) | yes | yes | yes | Passkey public keys (COSE format) for each principal. |
 | [`enrollment_codes`](#enrollment_codes) | yes | yes | yes | One-time codes for creating a passkey: first enrollment, recovery, or the first registrar or admin (a bootstrap code). |
 | [`sessions`](#sessions) | yes | yes | yes | Signed-in sessions. |
-| [`webauthn_challenges`](#webauthn_challenges) | yes | yes | yes | Random challenges for passkey sign-in and enrollment, each tied to its flow and to what started it. |
+| [`webauthn_challenges`](#webauthn_challenges) | yes | yes | yes | Random challenges for passkey sign-in and enrollment, and for creating a voting passkey (`voting_key`, bound to the session and the election), each tied to its flow and to what started it. |
 | [`election_records`](#election_records) | yes | yes | yes | Every lifecycle step federal signed (create, key ceremony, open, close and later steps), stored exactly as signed, at every tier. |
 | [`election_manifests`](#election_manifests) | yes | yes | yes | The election's manifest signed by federal: the ballot, the trustees' public keys, the joint encryption key and the tier keys (DESIGN §7). |
+| [`roster_keys`](#roster_keys) | yes | yes | yes | The roster (DESIGN §10.1): the public key of each voting passkey under its anonymous alias, per election and county, at all three tiers that hold the county. |
+| [`spoiled_ballots`](#spoiled_ballots) | yes | yes | yes | Tracking codes of ballots the voter audited (spoiled) instead of casting (DESIGN §8.5), with their board entry. |
 | [`applications`](#applications) | yes |  |  | Voter registration applications. |
 | [`application_events`](#application_events) | yes |  |  | The county's audit trail: every application status change and every registrar action on a voter's credentials (enrollment code issued, passkey recovery), with the registrar's id. |
 | [`sync_cursors`](#sync_cursors) | yes | yes |  | How far this tier has read a peer's event feed: a county reads its state's `registry_events`, a state reads federal's `fingerprint_flags`. |
+| [`alias_links`](#alias_links) | yes |  |  | County only: which voter (principal) holds which anonymous alias in an election (DESIGN §10.1). |
+| [`roster_pushes`](#roster_pushes) | yes |  |  | County only: which of the county's roster entries its state and federal have acknowledged (the voting-passkey call and its retry loop). |
 | [`dmv_records`](#dmv_records) |  | yes |  | The state's simulated DMV, which the state checks applications against. |
 | [`registrations`](#registrations) |  | yes |  | The state's authoritative voter registry, with each voter's statewide id. |
 | [`registry_events`](#registry_events) |  | yes |  | Every status a registration takes, in order. |
@@ -103,6 +107,47 @@ REVOKE ALL ON SCHEMA public FROM PUBLIC;
 - Every app role is a member of `vote_app`, so each migration grants to that one name.
 
 ## Functions
+
+### `vs_alias_links_delete_guard`
+
+Refuses deleting an alias link unless the election is CLOSED or later and its CLOSED record is stored (SQLSTATE `VS004`). It fires for the owner role too.
+
+```sql
+CREATE OR REPLACE FUNCTION vs_alias_links_delete_guard()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM election_state WHERE election_id = OLD.election_id
+                    AND state IN ('CLOSED', 'TALLYING', 'CERTIFIED'))
+     OR NOT EXISTS (SELECT 1 FROM election_records WHERE election_id = OLD.election_id
+                    AND to_state = 'CLOSED') THEN
+    RAISE EXCEPTION 'vs: alias links can be deleted only once the election is CLOSED'
+      USING ERRCODE = 'VS004';
+  END IF;
+  RETURN OLD;
+END;
+$function$;
+```
+
+### `vs_alias_links_insert_guard`
+
+Refuses a new alias link unless the election is OPEN at this county (SQLSTATE `VS005`).
+
+```sql
+CREATE OR REPLACE FUNCTION vs_alias_links_insert_guard()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM election_state
+                  WHERE election_id = NEW.election_id AND state = 'OPEN') THEN
+    RAISE EXCEPTION 'vs: aliases are issued only while the election is OPEN' USING ERRCODE = 'VS005';
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+```
 
 ### `vs_board_check_link`
 
@@ -163,6 +208,55 @@ AS $function$
 BEGIN
   RAISE EXCEPTION 'vs: % on % is not allowed (append-only table)', TG_OP, TG_TABLE_NAME
     USING ERRCODE = 'VS001';
+END;
+$function$;
+```
+
+### `vs_roster_keys_revoke_only`
+
+Lets a roster key change only from active to revoked, once, with nothing else changed (SQLSTATE `VS001` otherwise).
+
+```sql
+CREATE OR REPLACE FUNCTION vs_roster_keys_revoke_only()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+  IF OLD.status <> 'active' OR NEW.status <> 'revoked'
+     OR NEW.credential_id IS DISTINCT FROM OLD.credential_id
+     OR NEW.election_id IS DISTINCT FROM OLD.election_id
+     OR NEW.county_id IS DISTINCT FROM OLD.county_id
+     OR NEW.alias IS DISTINCT FROM OLD.alias
+     OR NEW.public_key IS DISTINCT FROM OLD.public_key
+     OR NEW.algorithm IS DISTINCT FROM OLD.algorithm
+     OR NEW.county_board_seq IS DISTINCT FROM OLD.county_board_seq
+     OR NEW.board_seq IS DISTINCT FROM OLD.board_seq
+     OR NEW.added_at IS DISTINCT FROM OLD.added_at THEN
+    RAISE EXCEPTION 'vs: a roster key can only be revoked, once' USING ERRCODE = 'VS001';
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+```
+
+### `vs_roster_pushes_ack_only`
+
+Lets a roster push row change only by setting each receiver acknowledgement once (SQLSTATE `VS001` otherwise).
+
+```sql
+CREATE OR REPLACE FUNCTION vs_roster_pushes_ack_only()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+  IF NEW.county_board_seq IS DISTINCT FROM OLD.county_board_seq
+     OR NEW.election_id IS DISTINCT FROM OLD.election_id
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at
+     OR (OLD.state_acked_at IS NOT NULL AND NEW.state_acked_at IS DISTINCT FROM OLD.state_acked_at)
+     OR (OLD.federal_acked_at IS NOT NULL AND NEW.federal_acked_at IS DISTINCT FROM OLD.federal_acked_at) THEN
+    RAISE EXCEPTION 'vs: a roster push is acknowledged once per receiver' USING ERRCODE = 'VS001';
+  END IF;
+  RETURN NEW;
 END;
 $function$;
 ```
@@ -248,7 +342,7 @@ Constraints:
 - `board_entries_pkey`: `PRIMARY KEY (seq)`
 - `board_entries_entry_hash_key`: `UNIQUE (entry_hash)`
 - `board_entries_entry_hash_check`: `CHECK (octet_length(entry_hash) = 32)`
-- `board_entries_entry_type_check`: `CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text]))`
+- `board_entries_entry_type_check`: `CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text]))`
 - `board_entries_prev_hash_check`: `CHECK (octet_length(prev_hash) = 32)`
 - `board_entries_seq_check`: `CHECK (seq >= 1)`
 - `board_entries_sig_check`: `CHECK (octet_length(sig) = 64)`
@@ -265,7 +359,7 @@ Privileges:
 
 ### `ballots`
 
-Accepted ballots, filled once voting is built (Phase 4b). A row is the cast request exactly as accepted: the ElGamal-encrypted choices with their zero-knowledge proofs, signed by the voter's voting passkey under an anonymous alias. `tc` is the ballot's tracking code (its hash).
+Accepted ballots (Phase 4b, DESIGN §10.3). A row is the cast request exactly as accepted by the shared intake: the ElGamal-encrypted choices with their zero-knowledge proofs, signed by the voter's voting passkey under an anonymous alias. `tc` is the ballot's tracking code (its hash).
 
 **Where:** every tier. **Append-only:** yes, enforced by triggers (`VS001`).
 
@@ -274,6 +368,7 @@ What protects it:
 - Encrypted: no tier can read a choice. Only the four trustees together can decrypt, and only the totals (DESIGN §8, §12).
 - No name or voter id: only the alias. The link from alias to voter exists only at the county and is deleted at close (DESIGN §13.1).
 - Every accepted ballot is also a board entry (`board_seq`), and the three tiers compare their copies (the reconciler, DESIGN §11).
+- No signature is stored: `received_at` is written in milliseconds, so the row regenerates the tier's identical signed confirmation for a replayed cast and for Check my vote.
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -614,6 +709,7 @@ What protects it:
 
 - Only a hash of the session token is stored (`token_hash`), so a database leak gives no usable sessions.
 - Sessions expire and can be revoked.
+- At a county, applying an election's CLOSED record ends every voter session and sets its times (created, last seen, expiry, revoked) to the close time, so sign-in times cannot be matched against the roster's and the ballots' times to re-link voters to aliases.
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -622,9 +718,9 @@ What protects it:
 | `principal_id` | `uuid` | yes |  |  |
 | `role` | `text` | yes |  |  |
 | `county_id` | `text` | yes |  |  |
-| `created_at` | `timestamp with time zone` | yes |  |  |
+| `created_at` | `timestamp with time zone` | yes |  | yes |
 | `last_seen_at` | `timestamp with time zone` | yes |  | yes |
-| `expires_at` | `timestamp with time zone` | yes |  |  |
+| `expires_at` | `timestamp with time zone` | yes |  | yes |
 | `revoked_at` | `timestamp with time zone` |  |  | yes |
 
 Constraints:
@@ -644,11 +740,12 @@ Indexes:
 Privileges:
 
 - `GRANT SELECT, INSERT ON sessions TO vote_app`
-- `GRANT UPDATE (last_seen_at, revoked_at) ON sessions TO vote_app`
+- `GRANT UPDATE (created_at, last_seen_at, expires_at, revoked_at) ON sessions TO vote_app` *(county only)*
+- `GRANT UPDATE (last_seen_at, revoked_at) ON sessions TO vote_app` *(state and federal)*
 
 ### `webauthn_challenges`
 
-Random challenges for passkey sign-in and enrollment, each tied to its flow and to what started it.
+Random challenges for passkey sign-in and enrollment, and for creating a voting passkey (`voting_key`, bound to the session and the election), each tied to its flow and to what started it.
 
 **Where:** every tier. **Append-only:** no.
 
@@ -656,6 +753,7 @@ What protects it:
 
 - Single use and short-lived, so a recorded passkey response cannot be replayed.
 - Expired rows are deleted: one of the few tables where the app role may `DELETE`.
+- A `voting_key` row never names an alias. It is deleted when the voting passkey is stored, and every remaining one of the election is deleted when the county applies CLOSED.
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -668,6 +766,7 @@ What protects it:
 | `created_at` | `timestamp with time zone` | yes |  |  |
 | `expires_at` | `timestamp with time zone` | yes |  |  |
 | `used_at` | `timestamp with time zone` |  |  | yes |
+| `election_id` | `text` |  |  |  |
 
 Constraints:
 
@@ -678,8 +777,10 @@ Constraints:
 - `webauthn_challenges_session_id_fkey`: `FOREIGN KEY (session_id) REFERENCES sessions(id)`
 - `webauthn_challenges_challenge_check`: `CHECK (octet_length(challenge) = 32)`
 - `webauthn_challenges_check`: `CHECK (flow = 'login'::text OR principal_id IS NOT NULL AND (enrollment_code_id IS NULL) <> (session_id IS NULL))`
-- `webauthn_challenges_check1`: `CHECK (flow = 'register'::text OR principal_id IS NULL AND enrollment_code_id IS NULL AND session_id IS NULL)`
-- `webauthn_challenges_flow_check`: `CHECK (flow = ANY (ARRAY['register'::text, 'login'::text]))`
+- `webauthn_challenges_check1`: `CHECK (flow <> 'login'::text OR principal_id IS NULL AND enrollment_code_id IS NULL AND session_id IS NULL)`
+- `webauthn_challenges_election_id_check`: `CHECK (election_id ~ '^[a-z0-9][a-z0-9-]{0,63}$'::text)`
+- `webauthn_challenges_flow_check`: `CHECK (flow = ANY (ARRAY['register'::text, 'login'::text, 'voting_key'::text]))`
+- `webauthn_challenges_voting_key_check`: `CHECK ((flow = 'voting_key'::text) = (election_id IS NOT NULL) AND (flow <> 'voting_key'::text OR session_id IS NOT NULL AND enrollment_code_id IS NULL))`
 
 Privileges:
 
@@ -770,6 +871,106 @@ Triggers:
 Privileges:
 
 - `GRANT SELECT, INSERT ON election_manifests TO vote_app`
+
+### `roster_keys`
+
+The roster (DESIGN §10.1): the public key of each voting passkey under its anonymous alias, per election and county, at all three tiers that hold the county. Each row points at this tier's `roster_entry` board entry and at the county's (`county_board_seq`).
+
+**Where:** every tier. **Append-only:** no.
+
+What protects it:
+
+- Public (`GET /roster`) and holds no name or voter id: only the alias and the key.
+- A key can only be revoked, once; every other change is refused (`VS001`), and no row can be deleted. At most one active key per alias (a partial unique index).
+- A credential id is never reused: not across elections, and never as a login passkey.
+- A state or federal stores a key only from the county's own signed board entry, sent with a tier-signed request.
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `credential_id` | `text` | yes |  |  |
+| `election_id` | `text` | yes |  |  |
+| `county_id` | `text` | yes |  |  |
+| `alias` | `text` | yes |  |  |
+| `public_key` | `bytea` | yes |  |  |
+| `algorithm` | `integer` | yes |  |  |
+| `county_board_seq` | `bigint` | yes |  |  |
+| `board_seq` | `bigint` | yes |  |  |
+| `status` | `text` | yes | `'active'::text` | yes |
+| `added_at` | `timestamp with time zone` | yes |  |  |
+| `revoked_at` | `timestamp with time zone` |  |  | yes |
+| `revoked_county_board_seq` | `bigint` |  |  | yes |
+| `revoke_board_seq` | `bigint` |  |  | yes |
+
+Constraints:
+
+- `roster_keys_pkey`: `PRIMARY KEY (credential_id)`
+- `roster_keys_board_seq_fkey`: `FOREIGN KEY (board_seq) REFERENCES board_entries(seq)`
+- `roster_keys_election_id_fkey`: `FOREIGN KEY (election_id) REFERENCES election_state(election_id)`
+- `roster_keys_revoke_board_seq_fkey`: `FOREIGN KEY (revoke_board_seq) REFERENCES board_entries(seq)`
+- `roster_keys_algorithm_check`: `CHECK (algorithm = ANY (ARRAY['-8'::integer, '-7'::integer, '-257'::integer]))`
+- `roster_keys_alias_check`: `CHECK (alias ~ '^[A-Za-z0-9_-]{21}[AQgw]$'::text)`
+- `roster_keys_check`: `CHECK ((status = 'active'::text) = (revoked_at IS NULL))`
+- `roster_keys_check1`: `CHECK ((status = 'active'::text) = (revoked_county_board_seq IS NULL))`
+- `roster_keys_check2`: `CHECK ((status = 'active'::text) = (revoke_board_seq IS NULL))`
+- `roster_keys_county_board_seq_check`: `CHECK (county_board_seq >= 1)`
+- `roster_keys_county_id_check`: `CHECK (county_id ~ '^[a-z][a-z0-9-]{0,31}$'::text)`
+- `roster_keys_credential_id_check`: `CHECK (credential_id ~ '^[A-Za-z0-9_-]+$'::text AND length(credential_id) >= 22 AND length(credential_id) <= 1366)`
+- `roster_keys_public_key_check`: `CHECK (octet_length(public_key) >= 1 AND octet_length(public_key) <= 2048)`
+- `roster_keys_revoked_county_board_seq_check`: `CHECK (revoked_county_board_seq >= 1)`
+- `roster_keys_status_check`: `CHECK (status = ANY (ARRAY['active'::text, 'revoked'::text]))`
+
+Indexes:
+
+- `CREATE INDEX roster_keys_by_alias ON roster_keys USING btree (election_id, county_id, alias)`
+- `CREATE UNIQUE INDEX roster_keys_one_active ON roster_keys USING btree (election_id, alias) WHERE (status = 'active'::text)`
+
+Triggers:
+
+- `CREATE TRIGGER roster_keys_no_delete BEFORE DELETE ON roster_keys FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER roster_keys_no_truncate BEFORE TRUNCATE ON roster_keys FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER roster_keys_revoke_only BEFORE UPDATE ON roster_keys FOR EACH ROW EXECUTE FUNCTION vs_roster_keys_revoke_only()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT ON roster_keys TO vote_app`
+- `GRANT UPDATE (status, revoked_at, revoked_county_board_seq, revoke_board_seq) ON roster_keys TO vote_app`
+
+### `spoiled_ballots`
+
+Tracking codes of ballots the voter audited (spoiled) instead of casting (DESIGN §8.5), with their board entry.
+
+**Where:** every tier. **Append-only:** yes, enforced by triggers (`VS001`).
+
+What protects it:
+
+- A spoiled tracking code can never be cast, and a cast one can never be spoiled.
+- Append-only (`VS001`). Only the tracking code is posted, never the revealed randomness.
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `tc` | `bytea` | yes |  |  |
+| `election_id` | `text` | yes |  |  |
+| `county_id` | `text` | yes |  |  |
+| `board_seq` | `bigint` | yes |  |  |
+| `spoiled_at` | `timestamp with time zone` | yes |  |  |
+
+Constraints:
+
+- `spoiled_ballots_pkey`: `PRIMARY KEY (tc)`
+- `spoiled_ballots_board_seq_key`: `UNIQUE (board_seq)`
+- `spoiled_ballots_board_seq_fkey`: `FOREIGN KEY (board_seq) REFERENCES board_entries(seq)`
+- `spoiled_ballots_election_id_fkey`: `FOREIGN KEY (election_id) REFERENCES election_state(election_id)`
+- `spoiled_ballots_county_id_check`: `CHECK (county_id ~ '^[a-z][a-z0-9-]{0,31}$'::text)`
+- `spoiled_ballots_tc_check`: `CHECK (octet_length(tc) = 32)`
+
+Triggers:
+
+- `CREATE TRIGGER spoiled_ballots_append_only BEFORE DELETE OR UPDATE ON spoiled_ballots FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER spoiled_ballots_no_truncate BEFORE TRUNCATE ON spoiled_ballots FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT ON spoiled_ballots TO vote_app`
 
 ### `applications`
 
@@ -903,6 +1104,82 @@ Constraints:
 Privileges:
 
 - `GRANT SELECT, INSERT, UPDATE ON sync_cursors TO vote_app`
+
+### `alias_links`
+
+County only: which voter (principal) holds which anonymous alias in an election (DESIGN §10.1). Deliberately no timestamp column.
+
+**Where:** county databases only. **Append-only:** no.
+
+What protects it:
+
+- The only table at any tier that holds a voter id together with an alias or a voting key (THREAT_MODEL S24), and the only table where the app role may `DELETE` voting data.
+- Deletable only once the election is CLOSED (a trigger, `VS004`); a new link only while it is OPEN (`VS005`). Applying CLOSED deletes every link of the election in the same transaction and records the count on the board (`alias_links_deleted`; THREAT_MODEL R-15).
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `election_id` | `text` | yes |  |  |
+| `alias` | `text` | yes |  |  |
+| `principal_id` | `uuid` | yes |  |  |
+
+Constraints:
+
+- `alias_links_pkey`: `PRIMARY KEY (election_id, alias)`
+- `alias_links_election_id_principal_id_key`: `UNIQUE (election_id, principal_id)`
+- `alias_links_election_id_fkey`: `FOREIGN KEY (election_id) REFERENCES election_state(election_id)`
+- `alias_links_principal_id_fkey`: `FOREIGN KEY (principal_id) REFERENCES principals(id)`
+- `alias_links_alias_check`: `CHECK (alias ~ '^[A-Za-z0-9_-]{21}[AQgw]$'::text)`
+
+Triggers:
+
+- `CREATE TRIGGER alias_links_delete_guard BEFORE DELETE ON alias_links FOR EACH ROW EXECUTE FUNCTION vs_alias_links_delete_guard()`
+- `CREATE TRIGGER alias_links_insert_guard BEFORE INSERT ON alias_links FOR EACH ROW EXECUTE FUNCTION vs_alias_links_insert_guard()`
+- `CREATE TRIGGER alias_links_no_truncate BEFORE TRUNCATE ON alias_links FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER alias_links_no_update BEFORE UPDATE ON alias_links FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT, DELETE ON alias_links TO vote_app`
+
+### `roster_pushes`
+
+County only: which of the county's roster entries its state and federal have acknowledged (the voting-passkey call and its retry loop).
+
+**Where:** county databases only. **Append-only:** no.
+
+What protects it:
+
+- No alias and no voter id: the board entry (`county_board_seq`) holds the content.
+- Each acknowledgement is set once and never changed (`VS001`); no row can be deleted.
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `county_board_seq` | `bigint` | yes |  |  |
+| `election_id` | `text` | yes |  |  |
+| `created_at` | `timestamp with time zone` | yes |  |  |
+| `state_acked_at` | `timestamp with time zone` |  |  | yes |
+| `federal_acked_at` | `timestamp with time zone` |  |  | yes |
+
+Constraints:
+
+- `roster_pushes_pkey`: `PRIMARY KEY (county_board_seq)`
+- `roster_pushes_county_board_seq_fkey`: `FOREIGN KEY (county_board_seq) REFERENCES board_entries(seq)`
+- `roster_pushes_election_id_fkey`: `FOREIGN KEY (election_id) REFERENCES election_state(election_id)`
+
+Indexes:
+
+- `CREATE INDEX roster_pushes_pending ON roster_pushes USING btree (county_board_seq) WHERE ((state_acked_at IS NULL) OR (federal_acked_at IS NULL))`
+
+Triggers:
+
+- `CREATE TRIGGER roster_pushes_ack_only BEFORE UPDATE ON roster_pushes FOR EACH ROW EXECUTE FUNCTION vs_roster_pushes_ack_only()`
+- `CREATE TRIGGER roster_pushes_no_delete BEFORE DELETE ON roster_pushes FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER roster_pushes_no_truncate BEFORE TRUNCATE ON roster_pushes FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT ON roster_pushes TO vote_app`
+- `GRANT UPDATE (state_acked_at, federal_acked_at) ON roster_pushes TO vote_app`
 
 ### `dmv_records`
 

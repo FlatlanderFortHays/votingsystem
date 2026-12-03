@@ -10,6 +10,8 @@ export type PageId =
   | 'vote-register'
   | 'vote-sign-in'
   | 'vote-enroll'
+  | 'vote-ballot'
+  | 'vote-check'
   | 'manage'
   | 'manage-dev'
   | 'manage-admin'
@@ -23,6 +25,8 @@ export const PAGE_PATHS: Readonly<Record<PageId, string>> = {
   'vote-register': '/vote/register',
   'vote-sign-in': '/vote/sign-in',
   'vote-enroll': '/vote/enroll',
+  'vote-ballot': '/vote/ballot',
+  'vote-check': '/vote/check',
   manage: '/manage',
   'manage-dev': '/manage/dev',
   'manage-admin': '/manage/admin',
@@ -39,6 +43,7 @@ export const OLD_PATH_REDIRECTS: Readonly<Record<string, string>> = {
   '/registrar': '/manage/registrar',
   '/election': '/manage/election',
   '/admin': '/manage/admin',
+  '/check': '/vote/check', // Check my vote (DESIGN 10.5; the /audit page is folded into the ballot)
 };
 
 const PAGE_BY_PATH: ReadonlyMap<string, PageId> = new Map(
@@ -194,4 +199,16 @@ export function registrarPath(countyId: string): string {
 /** Election status for one election. */
 export function electionStatusPath(electionId: string): string {
   return pathWithQuery(PAGE_PATHS['manage-election'], { election: electionId });
+}
+
+/** The ballot page for one election at one county (Phase 4b). */
+export function ballotPath(countyId: string, electionId: string): string {
+  return pathWithQuery(PAGE_PATHS['vote-ballot'], { county: countyId, election: electionId });
+}
+
+/** Check my vote, optionally for one county (a receipt carries the county too). */
+export function checkVotePath(countyId?: string): string {
+  return countyId === undefined
+    ? PAGE_PATHS['vote-check']
+    : pathWithQuery(PAGE_PATHS['vote-check'], { county: countyId });
 }

@@ -3,11 +3,24 @@
 // MAX_VOTER_FLOWS, and only one job runs at a time, so at most 8 are in flight overall. The
 // automatic simulated registrar (auto-approve.ts) shares the registrar sessions and the held codes.
 import type { JurisdictionsConfig, SimManualCode, SimMode, SimStatus } from '@vs/shared';
+import type { RetrySchedule, VoteDriver, VoteRunResult, VotingClientEnv } from '@vs/voting-client';
 import type { ActorSession, WebIdentity } from './actors.js';
 import type { SimLog } from './log.js';
 import type { Random } from './popularity.js';
-import type { SimStore, SimVoter } from './store.js';
+import type { SimStore, SimVoter, SimVotesFile } from './store.js';
 import type { TierClient } from './tiers.js';
+
+/** @vs/voting-client's runVote (the website's own flow); tests inject a stub. */
+export type RunVoteFn = (env: VotingClientEnv, driver: VoteDriver) => Promise<VoteRunResult>;
+
+/** Simulate voting's settings (Phase 4b spec 6.4). */
+export interface VoteSettings {
+  concurrency: number; // voter flows in flight (default SIM_VOTE.concurrency)
+  retry: RetrySchedule; // the cast and setup-call schedule (default SIMULATOR_RETRY)
+  keyReadyPollMs: number; // SIM_VOTE.keyReadyPollMs
+  keyReadyTimeoutMs: number; // default SIM_VOTE.keyReadyTimeoutMs
+  runVote: RunVoteFn;
+}
 
 export interface BootstrapCodes {
   /** A fresh election-admin bootstrap code at federal (like admin:bootstrap --tier federal). */
@@ -51,6 +64,11 @@ export interface SimContext {
    *  mode, cfg.web.production in public mode. */
   readonly web: WebIdentity;
   readonly client: TierClient;
+  /** A tier's base URL (no trailing slash) and the fetch the tier client uses: Simulate voting
+   *  hands both to @vs/voting-client, which makes its own requests exactly as the website does. */
+  readonly tierUrl: (tierId: string) => string;
+  readonly fetch: typeof fetch;
+  readonly vote: VoteSettings;
   readonly store: SimStore;
   readonly log: SimLog;
   readonly now: () => Date;
@@ -77,6 +95,11 @@ export interface SimContext {
   nudgeApprover: () => void;
   /** The newest election the simulator randomized. */
   election: SimStatus['election'];
+  /**
+   * Simulate voting's votes files as last read or written, by election id, then county id (only
+   * the newest election's and the one voting ran for are kept). The status reads counts from it.
+   */
+  readonly votes: Map<string, Map<string, SimVotesFile>>;
 }
 
 export interface CodeRequest {

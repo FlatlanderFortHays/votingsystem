@@ -1,4 +1,5 @@
-// Jobs (Phase 4a spec 7.1, 4.11): one at a time (409 job_running), every answer schema-valid,
+// Jobs (Phase 4a spec 7.1, 4.11): one at a time (409 job_running, Phase 4b's vote and close
+// included), every answer schema-valid,
 // failures carry one of the documented codes, close() interrupts a running job, and setup without
 // sim-data accounts or bootstrap codes fails as bootstrap_unavailable.
 import assert from 'node:assert/strict';
@@ -112,12 +113,16 @@ describe('simulator jobs over /sim', () => {
         ['/sim/randomize', {}],
         ['/sim/register', { scale: 0.5 }],
         ['/sim/register', {}],
+        ['/sim/vote', {}],
+        ['/sim/close', {}],
       ] as const) {
         const res = await simRequest(t, { method: 'POST', path, body });
         assert.equal(res.statusCode, 409, path);
         assert.equal(res.json<{ error: string }>().error, 'job_running');
       }
-      const status = SimStatusSchema.parse((await simRequest(t, { path: '/sim/status' })).json());
+      const status = SimStatusSchema.parse(
+        (await simRequest(t, { path: '/sim/status/v4' })).json(),
+      );
       assert.equal(status.job?.jobId, view.jobId);
       assert.equal(status.job?.state, 'running');
 
@@ -137,7 +142,9 @@ describe('simulator jobs over /sim', () => {
       assert.equal(view.kind, 'setup');
       assert.equal(view.state, 'failed');
       assert.equal(view.error?.code, 'bootstrap_unavailable');
-      const status = SimStatusSchema.parse((await simRequest(t, { path: '/sim/status' })).json());
+      const status = SimStatusSchema.parse(
+        (await simRequest(t, { path: '/sim/status/v4' })).json(),
+      );
       assert.equal(status.ready, false);
       assert.equal(status.job?.jobId, view.jobId);
 

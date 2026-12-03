@@ -24,6 +24,7 @@
     "@types/pg": "8.23.1",
     "@vs/e2e": "*",
     "@vs/identities": "*",
-    "@vs/virtual-authenticator": "*"
+    "@vs/virtual-authenticator": "*",
+    "@vs/voting-client": "*"
   }
 }

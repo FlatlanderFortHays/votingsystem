@@ -25,11 +25,16 @@
 //
 // Every answer is JSON (except a 204 preflight) with cache-control: no-store and
 // x-content-type-options: nosniff. Errors are { error, message? }; a 429 carries retry-after.
+//
+// Phase 4b adds GET /sim/status/v4 (GET /sim/status stays the frozen v3 document for sites built
+// before it), POST /sim/vote and POST /sim/close, all behind the same gate.
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import type { z } from 'zod';
 import {
+  SimCloseRequestSchema,
   SimRandomizeRequestSchema,
   SimRegisterRequestSchema,
+  SimVoteRequestSchema,
   SIM_PATHS,
   type SimAccessGrant,
   type SimJobView,
@@ -37,6 +42,7 @@ import {
   type SimMyCodeResponse,
   type SimRegisterRequest,
   type SimStatus,
+  type SimStatusV3,
 } from '@vs/shared';
 import { addressBucket, CLIENT_IP_HEADER, parseClientIp } from '@vs/shared/node';
 import { JobRunningError } from './jobs.js';
@@ -68,9 +74,14 @@ export interface SimRequestInfo {
 }
 
 export interface SimRoutes {
-  status(req: SimRequestInfo): SimStatus;
+  /** GET /sim/status: the frozen v3 document, for sites built before Phase 4b. */
+  status(req: SimRequestInfo): SimStatusV3;
+  /** GET /sim/status/v4 (Phase 4b). */
+  statusV4(req: SimRequestInfo): SimStatus;
   randomize(req: SimRequestInfo): SimJobView;
   register(body: SimRegisterRequest, req: SimRequestInfo): SimJobView;
+  vote(req: SimRequestInfo): SimJobView;
+  close(req: SimRequestInfo): SimJobView;
   // These three parse their own bodies (with parseBody), after their limits (hosting spec 4.3,
   // 4.4): an attempt with a bad body still counts against POST /sim/my-code's limit.
   myCode(body: unknown, req: SimRequestInfo): Promise<SimMyCodeResponse>;
@@ -252,6 +263,7 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
   const { routes } = options;
 
   app.get(SIM_PATHS.status, async (request) => routes.status(infoOf(request.raw)));
+  app.get(SIM_PATHS.statusV4, async (request) => routes.statusV4(infoOf(request.raw)));
 
   app.post(SIM_PATHS.randomize, async (request, reply) => {
     parseBody(SimRandomizeRequestSchema, request.body);
@@ -261,6 +273,16 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
   app.post(SIM_PATHS.register, async (request, reply) => {
     const body = parseBody(SimRegisterRequestSchema, request.body);
     return send(reply, 202, routes.register(body, infoOf(request.raw)));
+  });
+
+  app.post(SIM_PATHS.vote, async (request, reply) => {
+    parseBody(SimVoteRequestSchema, request.body);
+    return send(reply, 202, routes.vote(infoOf(request.raw)));
+  });
+
+  app.post(SIM_PATHS.close, async (request, reply) => {
+    parseBody(SimCloseRequestSchema, request.body);
+    return send(reply, 202, routes.close(infoOf(request.raw)));
   });
 
   app.post(SIM_PATHS.myCode, async (request, reply) =>

@@ -93,6 +93,7 @@ describe(
         const identity = randomIdentity(t.id, t.kind);
         const board = createBoardStore(identity);
         const reconciler = new Reconciler({
+          ownRowsPerRun: 0, // fake rows (no real cast request): the S03 sweep is tested elsewhere
           tierId: t.id,
           jurisdictions: cfg,
           pool,
@@ -260,6 +261,7 @@ describe(
 
       // A restarted process (fresh reconciler, same database) does not record the problem again.
       const restarted = new Reconciler({
+        ownRowsPerRun: 0, // fake rows (no real cast request): the S03 sweep is tested elsewhere
         tierId: 'pine',
         jurisdictions: cfg,
         pool: pine.pool,
@@ -398,6 +400,7 @@ describe(
       const nopePort = await listen(nope);
       await put(pine, ballot(1, 1));
       const lonely = new Reconciler({
+        ownRowsPerRun: 0, // fake rows (no real cast request): the S03 sweep is tested elsewhere
         tierId: 'pine',
         jurisdictions: cfg,
         pool: pine.pool,
@@ -457,6 +460,7 @@ describe(
       }) as typeof fetch;
       await put(federal, ballot(1, 1));
       const r = new Reconciler({
+        ownRowsPerRun: 0, // fake rows (no real cast request): the S03 sweep is tested elsewhere
         tierId: 'pine',
         jurisdictions: cfg,
         pool: pine.pool,
@@ -482,6 +486,7 @@ describe(
     // A pine reconciler with its own options (fetch wrapper, limits) next to the rig's.
     const pineReconciler = (options: Partial<ReconcilerOptions> = {}): Reconciler =>
       new Reconciler({
+        ownRowsPerRun: 0, // fake rows (no real cast request): the S03 sweep is tested elsewhere
         tierId: 'pine',
         jurisdictions: cfg,
         pool: pine.pool,
@@ -507,6 +512,44 @@ describe(
     const isAurora = (url: URL): boolean => url.port === String(ports.get('aurora'));
     const createdOf = (rep: ReconcileRunReport): string[] =>
       rep.alertsCreated.map((a) => `${a.kind}:${'peer' in a ? a.peer : '-'}`);
+
+    it('lists equal but the first snapshots straddled a ballot in flight: re-snapshot, no item, no alert', async () => {
+      for (const rig of [pine, aurora, federal]) await put(rig, ballot(1, 1));
+      // Aurora's first /reconcile of every run disagrees (a ballot "in flight"), the second agrees.
+      let calls = 0;
+      const r = pineReconciler({
+        fetch: routeFetch(async (url) => {
+          if (!isAurora(url) || url.pathname !== '/reconcile') return null;
+          const snap = await computeReconcileSnapshot(aurora.pool, 'aurora', ELECTION, 'pine');
+          calls++;
+          return jsonResponse(calls % 2 === 1 ? { ...snap, submissionCount: 2 } : snap);
+        }),
+      });
+      for (let run = 0; run < 3; run++) {
+        const rep = await r.runOnce();
+        assert.deepEqual(rep.errors, []);
+        assert.deepEqual(rep.alertsCreated, []);
+        assert.equal(r.status().find((p) => p.peer === 'aurora')?.state, 'match');
+        nowMs += GRACE;
+      }
+      assert.equal(calls, 6, 'two snapshots per run');
+      assert.deepEqual(await alertsOf(pine), []);
+    });
+
+    it('a totals difference that persists in the fresh snapshots still alerts after grace', async () => {
+      for (const rig of [pine, aurora, federal]) await put(rig, ballot(1, 1));
+      const r = pineReconciler({
+        fetch: routeFetch(async (url) => {
+          if (!isAurora(url) || url.pathname !== '/reconcile') return null;
+          const snap = await computeReconcileSnapshot(aurora.pool, 'aurora', ELECTION, 'pine');
+          return jsonResponse({ ...snap, totalsHash: bytesToB64u(bytes32('tampered')) });
+        }),
+      });
+      assert.deepEqual((await r.runOnce()).alertsCreated, []);
+      nowMs += GRACE;
+      const rep = await r.runOnce();
+      assert.deepEqual(createdOf(rep), ['totals_mismatch:aurora']);
+    });
 
     it('totals tampered while voting continues: alert after grace, once per episode', async () => {
       const addTotals = (r: Rig, optionId: string, beta: string) =>
@@ -762,6 +805,7 @@ describe(
 
     it('start() runs immediately and stop() waits for the run', async () => {
       const r = new Reconciler({
+        ownRowsPerRun: 0, // fake rows (no real cast request): the S03 sweep is tested elsewhere
         tierId: 'pine',
         jurisdictions: cfg,
         pool: pine.pool,

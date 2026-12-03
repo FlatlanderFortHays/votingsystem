@@ -232,6 +232,32 @@ describe('0004_auth schema', { skip: underHarness() ? false : 'run through npm t
     await expectCode(challenge('register', { principalId: p, codeId: c, sessionId: s }), '23514');
     await expectCode(challenge('login', { principalId: p }), '23514');
     await expectCode(challenge('other'), '23514');
+    // 0007: a voting_key ceremony needs a session and an election, and nothing else may name one.
+    await expectCode(challenge('voting_key', { principalId: p, sessionId: s }), '23514');
+    await expectCode(
+      app.query(
+        `INSERT INTO webauthn_challenges (id, flow, challenge, principal_id, enrollment_code_id,
+           session_id, created_at, expires_at, election_id)
+         VALUES ($1, 'voting_key', $2, $3, $4, NULL, $5, $6, 'e1')`,
+        [randomUUID(), randomBytes(32), p, c, T0, T1],
+      ),
+      '23514',
+    );
+    await expectCode(
+      app.query(
+        `INSERT INTO webauthn_challenges (id, flow, challenge, principal_id, enrollment_code_id,
+           session_id, created_at, expires_at, election_id)
+         VALUES ($1, 'register', $2, $3, NULL, $4, $5, $6, 'e1')`,
+        [randomUUID(), randomBytes(32), p, s, T0, T1],
+      ),
+      '23514',
+    );
+    await app.query(
+      `INSERT INTO webauthn_challenges (id, flow, challenge, principal_id, enrollment_code_id,
+         session_id, created_at, expires_at, election_id)
+       VALUES ($1, 'voting_key', $2, $3, NULL, $4, $5, $6, 'e1')`,
+      [randomUUID(), randomBytes(32), p, s, T0, T1],
+    );
     // enrollment codes and sessions
     await expectCode(
       app.query(

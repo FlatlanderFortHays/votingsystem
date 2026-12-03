@@ -11,7 +11,25 @@ export { ENROLLMENT_CODE_MAX_ATTEMPTS } from './enrollment-codes.js';
 export { MAX_ACTIVE_PASSKEYS } from './passkeys.js';
 export { SESSION_TOUCH_MS } from './sessions.js';
 export { HASH_TAGS } from './tokens.js';
-export { SUPPORTED_ALGORITHM_IDS, WEBAUTHN_TIMEOUT_MS } from './webauthn.js';
+export {
+  clientDataIsTopLevel,
+  registrationOptions,
+  SUPPORTED_ALGORITHM_IDS,
+  verifyAuthentication,
+  verifyRegistration,
+  WEBAUTHN_TIMEOUT_MS,
+} from './webauthn.js';
+export type { RpSettings, VerifiedCredential } from './webauthn.js';
+export {
+  consumeChallenge,
+  deleteOpenVotingKeyChallenges,
+  deleteStaleChallenges,
+  insertChallenge,
+} from './challenges.js';
+export type { ChallengeFlow, ConsumedChallenge, NewChallengeInput } from './challenges.js';
+export { passkeyExists } from './passkeys.js';
+export { sessionStillValid } from './sessions.js';
+export { newUserHandle } from './tokens.js';
 export type {
   AuthService,
   EnrollmentPurpose,

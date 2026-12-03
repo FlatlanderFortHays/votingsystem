@@ -1,9 +1,10 @@
 // Home (DESIGN 15; site restructure A2): the two choices, Vote and Manage Election, then the county
 // map for the newest election, coloured by registered voters (the state's registry count, DESIGN
-// 11.4). The test controls live under Manage Election -> Dev options. On a build without the tier
+// 11.4), or, once that election is open or later, by turnout (ballots / registered voters, Phase
+// 4b; the per-team counts stay sealed). The test controls live under Manage Election -> Dev options. On a build without the tier
 // servers the map shows "no data" and no tier request is made.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ElectionSummary, TierCounts } from '@vs/shared';
+import type { ElectionState, ElectionSummary, TierCounts } from '@vs/shared';
 import { useApp } from '../app-context.js';
 import { NotDeployedNotice, PageTitle, useTierDeployed } from '../components.js';
 import { MapView } from '../components/MapView.js';
@@ -12,6 +13,8 @@ import {
   noDataColouring,
   registeredColouring,
   registeredCounts,
+  turnoutColouring,
+  turnoutCounts,
   type MapColouring,
 } from '../lib/map.js';
 import { fixedDelay } from '../lib/polling.js';
@@ -20,6 +23,14 @@ import { Link } from '../router.js';
 import { usePolling } from '../use-polling.js';
 
 const MAP_POLL_MS = 5000;
+
+/** The newest election's states in which the map shows turnout instead of registered voters. */
+const TURNOUT_STATES: ReadonlySet<ElectionState> = new Set<ElectionState>([
+  'OPEN',
+  'CLOSED',
+  'TALLYING',
+  'CERTIFIED',
+]);
 
 export function HomePage() {
   const { cfg } = useApp();
@@ -87,26 +98,40 @@ function HomeMap() {
     noDataColouring('Registered voters'),
   );
   const [reachable, setReachable] = useState<number | null>(null);
+  const [turnout, setTurnout] = useState(false);
   const generation = useRef(0);
 
   const refresh = useCallback(async () => {
     const mine = ++generation.current;
-    const tierIds = cfg.states.flatMap((s) => [s.id, ...s.counties.map((c) => c.id)]);
-    const [list, ...counts] = await Promise.allSettled([
-      api.listElections(),
-      ...tierIds.map((id) => api.tierCounts(id)),
-    ]);
+    const stateAndCounty = cfg.states.flatMap((s) => [s.id, ...s.counties.map((c) => c.id)]);
+    let newest: ElectionSummary | null | undefined;
+    try {
+      newest = (await api.listElections()).elections[0] ?? null;
+    } catch {
+      newest = undefined;
+    }
     if (mine !== generation.current) return;
-    setElection(list?.status === 'fulfilled' ? (list.value.elections[0] ?? null) : undefined);
+    // Turnout once the newest election is open or later: every state, county and federal count
+    // that election's ballots (federal has no registered count, so it is not asked otherwise).
+    const forTurnout = newest !== undefined && newest !== null && TURNOUT_STATES.has(newest.state);
+    const electionId = forTurnout ? newest?.electionId : undefined;
+    const tierIds = forTurnout ? [...stateAndCounty, cfg.federal.id] : stateAndCounty;
+    const counts = await Promise.allSettled(tierIds.map((id) => api.tierCounts(id, electionId)));
+    if (mine !== generation.current) return;
+    setElection(newest);
     const answers = new Map<string, TierCounts>();
     counts.forEach((r, i) => {
       if (r.status === 'fulfilled') answers.set(tierIds[i] as string, r.value);
     });
-    setReachable(answers.size);
+    setReachable([...answers.keys()].filter((id) => stateAndCounty.includes(id)).length);
+    setTurnout(forTurnout);
+    const title = forTurnout ? 'Turnout' : 'Registered voters';
     setColouring(
       answers.size === 0
-        ? noDataColouring('Registered voters')
-        : registeredColouring(registeredCounts(cfg, answers)),
+        ? noDataColouring(title)
+        : forTurnout
+          ? turnoutColouring(turnoutCounts(cfg, answers))
+          : registeredColouring(registeredCounts(cfg, answers)),
     );
   }, [api, cfg]);
 
@@ -150,7 +175,11 @@ function HomeMap() {
             .
           </>
         )}{' '}
-        Each county is coloured by its registered voters as the state's registry counts them.
+        {turnout
+          ? 'Each county is coloured by its turnout: ballots cast (as the county counts them) ' +
+            "divided by registered voters (as the state's registry counts them). How many chose " +
+            'each team stays sealed until the votes are counted.'
+          : "Each county is coloured by its registered voters as the state's registry counts them."}
         {reachable !== null && reachable < tierCount && (
           <>
             {' '}
@@ -158,7 +187,10 @@ function HomeMap() {
           </>
         )}
       </p>
-      <MapView colouring={colouring} caption="Registered voters per county" />
+      <MapView
+        colouring={colouring}
+        caption={turnout ? 'Turnout per county' : 'Registered voters per county'}
+      />
     </section>
   );
 }

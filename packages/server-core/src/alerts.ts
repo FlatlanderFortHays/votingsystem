@@ -13,9 +13,14 @@ const DEDUP_TAG = 'vs/alert-dedup/v1';
 
 // The same problem seen again (by a later reconciler run or a restarted process) maps to the same
 // key, so it is recorded once. detectedAt is excluded because it changes with every sighting.
+// An equivocation is keyed by its (election, county, alias, seq) without the submitted tc: the
+// first conflicting ballot already proves the alias's key signed two ballots for one number, and
+// every fresh encryption has a new tc, so keying on it would let one voter append an unbounded
+// number of alerts (THREAT_MODEL S33).
 export function alertDedupKey(body: AlertBody | AlertDraft): string {
   const copy: Record<string, unknown> = { ...body };
   delete copy.detectedAt;
+  if (copy.kind === 'equivocation') delete copy.tcSubmitted;
   return bytesToHex(sha256(concatBytes(lpUtf8(DEDUP_TAG), canonicalizeToBytes(copy))));
 }
 

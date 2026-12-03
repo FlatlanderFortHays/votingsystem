@@ -22,26 +22,36 @@ two choices:
   seconds, and the page shows each check (county, state DMV and registry, federal duplicate check)
   as it happens. Your enrollment code then appears in your own tab (in a real election it would
   arrive by mail), and you create a passkey right there. Then sign in to see the open elections.
-  Casting a ballot comes in Phase 4b. Registering details that are already registered says "It
-  looks like you are already registered" and takes you to sign-in.
+  Registering details that are already registered says "It looks like you are already
+  registered" and takes you to sign-in.
+- **Vote in an open election.** The ballot page shows its security checks as they happen. Your
+  first visit creates a separate voting passkey for this election. Your choice is encrypted in the
+  browser, and the tracking code appears before you pick Cast or Audit. Audit (signed with your
+  voting passkey) reveals what the encrypted ballot really said, spoils it, and lets you encrypt
+  again. Cast sends the same ballot to your county, state and federal at once, and three lines
+  confirm it, each naming your choice. Then download your receipt (it never holds your choice),
+  use **Check my vote** with the receipt or the tracking code, no sign-in needed, or change your
+  vote: only your newest ballot counts. The home map shows each county's turnout.
 - **Manage Election.** It has four sections:
-  - Dev options: Randomize election, Simulate registration, Become a registrar, Become election
-    admin, and the limits;
+  - Dev options: Randomize election, Simulate registration, Simulate voting, Close voting (after a
+    confirmation), Become a registrar, Become election admin, and the limits;
   - the election admin console;
   - the county registrar console;
   - the status of every tier.
 
 It is a **simulation, not a real election**. The Dev options are open to everyone and shared by
-everyone: what you start, every other visitor sees. Anyone can press Randomize election or
-Simulate registration, and anyone can become a county registrar or the election admin, so anyone
-can read the applications. **Never enter real personal data.** Use the generated sample identities
-on the register form. Rate limits and caps, not a password, keep it usable; Dev options lists them
-under "Limits on this shared demo".
+everyone: what you start, every other visitor sees. Anyone can press Randomize election,
+Simulate registration, Simulate voting or Close voting, and anyone can become a county registrar or
+the election admin, so anyone can read the applications. When an election closes, every voter at
+each county is signed out, as part of forgetting which alias is whose; sign in again with your
+passkey. **Never enter real personal data.** Use the generated sample identities on the register
+form. Rate limits and caps, not a password, keep it usable; Dev options lists them under "Limits
+on this shared demo".
 
 Use this address only: other copies of the site (such as Pages per-deployment links) make no API
 calls and show a link back here.
 
-## Status (2026-12-02)
+## Status (2026-12-03)
 
 Phase 1 is built:
 - the workspace and config;
@@ -94,7 +104,18 @@ The site restructure is built (2026-12-02):
   registrations are left for a human registrar);
 - after sign-in, the voter's page lists the open elections, verified in the browser.
 
-Voting comes next (Phase 4b), then the count, the cheating flags and the scorecard (Phase 5).
+Phase 4b is built (2026-12-03):
+- voting: an anonymous alias and a separate voting passkey per election, stored at all three
+  tiers; the ballot encrypted in the browser and sent to the county, state and federal at once,
+  each checking it with the same code and answering with a signed confirmation;
+- the ballot page with its security checks, the Benaloh audit (Cast or Audit after the tracking
+  code), the three confirmation lines, a downloadable receipt, Check my vote and re-voting;
+- sealed running totals that the three tiers compare without decrypting, and turnout on the map;
+- when an election closes, each county deletes which alias belongs to which voter and signs its
+  voters out;
+- **Simulate voting** and **Close voting** in Dev options, running the website's own ballot code.
+
+Next comes Phase 5: the count, the cheating flags and the scorecard.
 
 ## Running the demo
 

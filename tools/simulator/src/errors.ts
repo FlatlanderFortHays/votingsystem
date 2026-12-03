@@ -11,6 +11,8 @@ export type SimErrorCode =
   | 'trustee_keygen_failed'
   | 'manifest_refused'
   | 'election_limit' // federal already holds ELECTION_LIMIT elections (hosting spec 4.6)
+  | 'no_open_election' // Simulate voting / Close voting: no simulator election is OPEN
+  | 'voting_failed' // Simulate voting: every voter it processed failed
   | 'interrupted'
   | 'internal';
 

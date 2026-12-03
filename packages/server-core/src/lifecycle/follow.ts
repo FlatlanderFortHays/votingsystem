@@ -27,10 +27,11 @@ import {
   type ElectionDetail,
   type ElectionState,
   type ElectionSummary,
+  type SignedElectionRecord,
   type SignedManifest,
 } from '@vs/shared';
 import { BackgroundLoop } from '../background-loop.js';
-import { withTransaction } from '../db.js';
+import { withTransaction, type PoolClient } from '../db.js';
 import type { TierContext, TierExtension } from '../extension.js';
 import type { PeerClient, PeerResult } from '../peer-client.js';
 import {
@@ -64,6 +65,13 @@ export interface ElectionSyncReport {
 
 type Refusal = ElectionSyncReport['refused'][number];
 
+/**
+ * Runs inside the follow loop's apply transaction, right after each applyElectionRecord stored a
+ * record (e.g. the county deleting its alias links when CLOSED is applied, THREAT_MODEL S24). A
+ * throw rolls the whole apply back; the next pass tries again.
+ */
+export type RecordAppliedHook = (client: PoolClient, signed: SignedElectionRecord) => Promise<void>;
+
 function peerFailure(result: PeerResult<unknown>): Record<string, unknown> {
   if (result.ok) return {};
   return { kind: result.kind, status: result.status, message: result.message };
@@ -85,6 +93,7 @@ async function syncElection(
   id: string,
   summary: ElectionSummary | null,
   report: ElectionSyncReport,
+  onRecordApplied: RecordAppliedHook | undefined,
 ): Promise<void> {
   const cfg = ctx.jurisdictions;
   const federalId = cfg.federal.id;
@@ -280,6 +289,7 @@ async function syncElection(
     local,
     verified,
     storeManifest ? (pendingManifest?.signed ?? null) : null,
+    onRecordApplied,
   );
   if (applied === null) return; // another pass moved the head first
   ctx.log('info', 'election sync: applied', {
@@ -315,6 +325,7 @@ async function applyVerified(
   seen: ElectionHead | null,
   verified: readonly VerifiedElectionRecord[],
   manifest: SignedManifest | null,
+  onRecordApplied: RecordAppliedHook | undefined,
 ): Promise<{ manifest: boolean } | null> {
   return withTransaction(ctx.pool, async (client) => {
     await client.query('SELECT pg_advisory_xact_lock($1)', [ELECTION_LOCK_KEY]);
@@ -338,6 +349,7 @@ async function applyVerified(
         recordHash: v.recordHash,
         appliedAt: ctx.now(),
       });
+      if (onRecordApplied !== undefined) await onRecordApplied(client, v.signed);
     }
     if (pending !== null) {
       await store(pending);
@@ -351,8 +363,9 @@ async function applyVerified(
 export async function runElectionSync(deps: {
   ctx: TierContext;
   peers: PeerClient;
+  onRecordApplied?: RecordAppliedHook;
 }): Promise<ElectionSyncReport> {
-  const { ctx, peers } = deps;
+  const { ctx, peers, onRecordApplied } = deps;
   const cfg = ctx.jurisdictions;
   const report: ElectionSyncReport = { reachable: false, applied: [], refused: [] };
 
@@ -404,7 +417,7 @@ export async function runElectionSync(deps: {
   const errors: unknown[] = [];
   for (const { id, summary } of work) {
     try {
-      await syncElection(ctx, peers, federalPublicKey, id, summary, report);
+      await syncElection(ctx, peers, federalPublicKey, id, summary, report, onRecordApplied);
     } catch (error) {
       ctx.log('error', 'election sync: apply failed', {
         electionId: id,
@@ -420,7 +433,7 @@ export async function runElectionSync(deps: {
 /** The follow loop for a state or county tier. Throws if ctx.tier.kind === 'federal'. */
 export function createElectionFollowExtension(
   ctx: TierContext,
-  deps: { peers?: PeerClient } = {},
+  deps: { peers?: PeerClient; onRecordApplied?: RecordAppliedHook } = {},
 ): TierExtension {
   if (ctx.tier.kind === 'federal') {
     throw new Error('federal does not follow anyone: it signs the election lifecycle');
@@ -430,7 +443,12 @@ export function createElectionFollowExtension(
     name: 'election follow',
     enabled: ctx.env.electionSyncEnabled,
     intervalMs: ctx.env.electionSyncIntervalMs,
-    run: () => runElectionSync({ ctx, peers }).then(() => undefined),
+    run: () =>
+      runElectionSync({
+        ctx,
+        peers,
+        ...(deps.onRecordApplied !== undefined ? { onRecordApplied: deps.onRecordApplied } : {}),
+      }).then(() => undefined),
     log: ctx.log,
   });
   return {

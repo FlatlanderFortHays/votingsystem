@@ -197,6 +197,8 @@ describe(
         'tier_info',
         'election_records',
         'election_manifests',
+        'roster_keys',
+        'spoiled_ballots',
       ]) {
         await app.query(`SELECT * FROM ${t} LIMIT 1`);
       }
@@ -223,6 +225,63 @@ describe(
       const head = await board.head(app);
       await expectCode(insert(next + 3, head.entryHash), 'VS002');
       await expectCode(insert(1, new Uint8Array(32)), '23505'); // seq 1 exists: primary key
+    });
+
+    it('0007 voting tables: the app role revokes roster keys only and never rewrites a spoiled tc', async () => {
+      const alias = aliasN(7);
+      const credentialId = 'C'.repeat(43);
+      const roster = await withTransaction(app, (c) =>
+        board.append(c, 'roster_entry', {
+          electionId: ELECTION,
+          countyId: 'pine',
+          alias,
+          credentials: [{ credentialId, publicKey: 'pQEC', algorithm: -7 }],
+        }),
+      );
+      await app.query(
+        `INSERT INTO roster_keys (credential_id, election_id, county_id, alias, public_key, algorithm,
+           county_board_seq, board_seq, added_at) VALUES ($1, $2, 'pine', $3, $4, -7, $5, $5, $6)`,
+        [credentialId, ELECTION, alias, Buffer.from([1, 2, 3]), roster.seq, AT],
+      );
+      const spoiled = await withTransaction(app, (c) =>
+        board.append(c, 'ballot_spoiled', {
+          electionId: ELECTION,
+          countyId: 'pine',
+          tc: Buffer.from(tcN(77)).toString('base64url'),
+        }),
+      );
+      await app.query(
+        `INSERT INTO spoiled_ballots (tc, election_id, county_id, board_seq, spoiled_at)
+         VALUES ($1, $2, 'pine', $3, $4)`,
+        [Buffer.from(tcN(77)), ELECTION, spoiled.seq, AT],
+      );
+      for (const sql of [
+        'UPDATE roster_keys SET alias = alias',
+        'UPDATE roster_keys SET public_key = public_key',
+        'UPDATE roster_keys SET algorithm = algorithm',
+        'UPDATE roster_keys SET county_board_seq = county_board_seq',
+        'UPDATE roster_keys SET added_at = added_at',
+        'DELETE FROM roster_keys',
+        'TRUNCATE roster_keys',
+        'UPDATE spoiled_ballots SET tc = tc',
+        'DELETE FROM spoiled_ballots',
+        'TRUNCATE spoiled_ballots',
+      ]) {
+        await expectCode(app.query(sql), '42501');
+      }
+      // The revocation columns are granted (and the trigger allows active -> revoked once).
+      const revoked = await app.query(
+        `UPDATE roster_keys SET status = 'revoked', revoked_at = $2, revoked_county_board_seq = $3,
+           revoke_board_seq = $3 WHERE credential_id = $1`,
+        [credentialId, AT, roster.seq],
+      );
+      assert.equal(revoked.rowCount, 1);
+      await expectCode(owner.query("UPDATE roster_keys SET status = 'revoked'"), 'VS001');
+      await expectCode(owner.query('DELETE FROM roster_keys'), 'VS001');
+      await expectCode(owner.query('TRUNCATE roster_keys'), 'VS001');
+      await expectCode(owner.query('UPDATE spoiled_ballots SET spoiled_at = spoiled_at'), 'VS001');
+      await expectCode(owner.query('DELETE FROM spoiled_ballots'), 'VS001');
+      await expectCode(owner.query('TRUNCATE spoiled_ballots'), 'VS001');
     });
   },
 );

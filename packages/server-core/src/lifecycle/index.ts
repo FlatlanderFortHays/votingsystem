@@ -12,4 +12,4 @@ export {
 export type { ElectionHead, StoredElectionManifest, StoredElectionRecord } from './store.js';
 export { readTierElectionStatus } from './status.js';
 export { createElectionFollowExtension, runElectionSync } from './follow.js';
-export type { ElectionSyncReport } from './follow.js';
+export type { ElectionSyncReport, RecordAppliedHook } from './follow.js';

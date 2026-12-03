@@ -127,6 +127,9 @@ export interface StartClusterOptions {
   syncIntervalMs?: number; // default 200; only used with backgroundSync
   /** Merged last into every tier's env (hosting spec 10.1), e.g. VS_WEB_MODE=production. */
   env?: Readonly<Record<string, string>>;
+  /** Every tier's app logger writes its lines here (Phase 4b spec 7.1: the log scan); pair it
+   *  with env LOG_LEVEL, which is 'silent' by default. */
+  logSink?: (text: string) => void;
 }
 
 const START_ORDER = ['federal', 'aurora', 'borealis', 'pine', 'cedar', 'harbor'] as const;
@@ -188,6 +191,8 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
   const tmp = await mkdtemp(join(tmpdir(), 'vs-e2e-'));
   const clock = new E2eClock();
   const tiers = new Map<string, E2eTier>();
+  const sink = options.logSink;
+  const logStream = sink !== undefined ? { write: (chunk: string) => sink(chunk) } : undefined;
   try {
     // Temp config: the repo config with free ports and null public keys; generateMissingKeys then
     // writes fresh tier keys (and keys/states_fp.key) and the matching public keys.
@@ -231,10 +236,12 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
         RECONCILE_ENABLED: 'false',
         REGISTRATION_SYNC_ENABLED: backgroundSync ? 'true' : 'false',
         ELECTION_SYNC_ENABLED: backgroundSync ? 'true' : 'false',
+        ROSTER_PUSH_ENABLED: backgroundSync ? 'true' : 'false',
         ...(backgroundSync
           ? {
               REGISTRATION_SYNC_INTERVAL_MS: syncIntervalMs,
               ELECTION_SYNC_INTERVAL_MS: syncIntervalMs,
+              ROSTER_PUSH_INTERVAL_MS: syncIntervalMs,
             }
           : {}),
         RATE_LIMIT_MULTIPLIER: '100',
@@ -260,6 +267,7 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
             ...serviceOptionsFor(info.kind),
             env,
             now: clock.now,
+            ...(logStream !== undefined ? { logStream } : {}),
           });
         },
         async stop() {

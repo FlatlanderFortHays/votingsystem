@@ -18,6 +18,7 @@ import {
   rateLimitClient,
   scaledRule,
   VISITOR_TOTAL_LIMITS,
+  VisitorBudget,
 } from '../src/index.js';
 
 describe('RATE_LIMITS / scaledRule', () => {
@@ -29,11 +30,23 @@ describe('RATE_LIMITS / scaledRule', () => {
       login: { max: 20, windowMs: 60_000 },
       electionCreate: { max: 10, windowMs: 3_600_000 },
       registrarCode: { max: 20, windowMs: 600_000 },
+      // Phase 4b voting (spec 4.2, 8).
+      myBallot: { max: 60, windowMs: 600_000 },
+      votingKey: { max: 10, windowMs: 600_000 },
+      cast: { max: 30, windowMs: 600_000 },
+      spoiled: { max: 20, windowMs: 600_000 },
+      mismatch: { max: 10, windowMs: 600_000 },
+      ballotCheck: { max: 120, windowMs: 60_000 },
+      roster: { max: 30, windowMs: 60_000 },
     });
     assert.deepEqual(VISITOR_TOTAL_LIMITS, {
       apply: { max: 60, windowMs: 600_000 },
       electionCreate: { max: 20, windowMs: 3_600_000 },
       registrarCode: { max: 200, windowMs: 600_000 },
+      votingKey: { max: 200, windowMs: 600_000 },
+      cast: { max: 300, windowMs: 600_000 },
+      spoiled: { max: 200, windowMs: 600_000 },
+      mismatch: { max: 50, windowMs: 600_000 },
     });
   });
 
@@ -443,5 +456,53 @@ describe('ClientRateLimiter', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe('VisitorBudget (spec 4.2: counts stored rows only)', () => {
+  const req = (ip: string, headers: Record<string, string> = {}): FastifyRequest =>
+    ({ ip, headers }) as unknown as FastifyRequest;
+  const visitor = (n: number) => req('127.0.0.1', { 'cf-connecting-ip': `2001:db8:0:${n}::1` });
+
+  it('a production visitor is counted per key; check never counts; spend does', () => {
+    let t = 1_000_000;
+    const budget = new VisitorBudget(
+      { max: 2, windowMs: 60_000 },
+      { rateLimitMultiplier: 1, webMode: 'production' },
+      { now: () => t },
+    );
+    for (let i = 0; i < 5; i++) budget.check(visitor(i), 'pine'); // checks alone count nothing
+    budget.spend(visitor(1), 'pine');
+    budget.spend(visitor(2), 'pine'); // a different visitor: one shared bucket per key
+    assert.throws(
+      () => budget.check(visitor(3), 'pine'),
+      (e: unknown) => e instanceof HttpError && e.statusCode === 429 && e.code === 'rate_limited',
+    );
+    budget.check(visitor(3), 'cedar'); // another key is another bucket
+    // A local caller (no header, loopback) and dev web mode are never limited by it.
+    budget.check(req('127.0.0.1'), 'pine');
+    budget.spend(req('127.0.0.1'), 'pine');
+    const dev = new VisitorBudget(
+      { max: 1, windowMs: 60_000 },
+      { rateLimitMultiplier: 1, webMode: 'dev' },
+      { now: () => t },
+    );
+    dev.spend(visitor(1), 'pine');
+    dev.spend(visitor(1), 'pine');
+    dev.check(visitor(1), 'pine');
+    t += 60_000;
+    budget.check(visitor(3), 'pine'); // a new window
+  });
+
+  it('scales with the visitor multiplier', () => {
+    const budget = new VisitorBudget(
+      { max: 1, windowMs: 60_000 },
+      { rateLimitMultiplier: 3, webMode: 'production' },
+    );
+    for (let i = 0; i < 3; i++) {
+      budget.check(visitor(i), 'pine');
+      budget.spend(visitor(i), 'pine');
+    }
+    assert.throws(() => budget.check(visitor(9), 'pine'), HttpError);
   });
 });

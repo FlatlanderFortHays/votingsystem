@@ -62,6 +62,8 @@ describe('demo tier environment', () => {
       DEFAULT_TIER_ENV.REGISTRATION_SYNC_INTERVAL_MS,
     );
     assert.equal(merged.ELECTION_SYNC_INTERVAL_MS, '2000');
+    assert.equal(merged.ROSTER_PUSH_INTERVAL_MS, '2000');
+    assert.equal('BALLOT_SEQ_LIMIT' in merged, false, 'no re-vote cap in the local demo');
     assert.equal(mergedTierEnv({}, urls).LOG_LEVEL, 'warn');
     for (const k of [
       'VS_CONFIG_PATH',
@@ -136,6 +138,7 @@ describe('hosted tier environment (hosting spec 2.4)', () => {
       APPLICATION_LIMIT: '2000',
       VISITOR_ELECTION_LIMIT: '20',
       VISITOR_APPLICATION_LIMIT: '1800',
+      BALLOT_SEQ_LIMIT: '20',
     });
     // Visitors never fill what the simulator needs (review F1): its voters per county, and most
     // of the elections for Randomize.
@@ -146,6 +149,7 @@ describe('hosted tier environment (hosting spec 2.4)', () => {
       LOG_LEVEL: 'warn',
       REGISTRATION_SYNC_INTERVAL_MS: '1000',
       ELECTION_SYNC_INTERVAL_MS: '5000',
+      ROSTER_PUSH_INTERVAL_MS: '2000',
     });
   });
 
@@ -170,6 +174,13 @@ describe('hosted tier environment (hosting spec 2.4)', () => {
     const quiet = hostedTierEnv({}, urls, { visitorRateMultiplier: 1 });
     assert.equal(quiet.LOG_LEVEL, 'warn');
     assert.equal(quiet.ELECTION_SYNC_INTERVAL_MS, '5000');
+    assert.equal(quiet.ROSTER_PUSH_INTERVAL_MS, '2000');
+    assert.equal(
+      hostedTierEnv({ BALLOT_SEQ_LIMIT: '1000000' }, urls, { visitorRateMultiplier: 1 })
+        .BALLOT_SEQ_LIMIT,
+      '20',
+      'the re-vote cap is forced',
+    );
     for (const k of [
       'VS_CONFIG_PATH',
       'VS_KEYS_DIR',

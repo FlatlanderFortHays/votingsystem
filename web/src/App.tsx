@@ -1,6 +1,8 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { Link, navigate, useLocation } from './router.js';
 import { AdminPage } from './pages/AdminPage.js';
+import { BallotPage } from './pages/BallotPage.js';
+import { CheckVotePage } from './pages/CheckVotePage.js';
 import { ElectionPage } from './pages/ElectionPage.js';
 import { EnrollPage } from './pages/EnrollPage.js';
 import { HomePage, NotFoundPage } from './pages/HomePage.js';
@@ -25,6 +27,8 @@ const PAGES: Record<PageId, () => ReactNode> = {
   'vote-register': () => <VoteRegisterPage />,
   'vote-sign-in': () => <VoteSignInPage />,
   'vote-enroll': () => <EnrollPage audience="voter" />,
+  'vote-ballot': () => <BallotPage />,
+  'vote-check': () => <CheckVotePage />,
   manage: () => <ManageLandingPage />,
   'manage-dev': () => <DevOptionsPage />,
   'manage-admin': () => <AdminPage />,

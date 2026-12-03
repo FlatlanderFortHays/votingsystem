@@ -281,7 +281,7 @@ describe('POST /sim/my-code (stub counties)', () => {
       assert.equal(world.codesIssued, 1);
 
       // The status shows the count only.
-      const statusRes = await simRequest(t, { path: '/sim/status' });
+      const statusRes = await simRequest(t, { path: '/sim/status/v4' });
       assert.equal(statusRes.body.includes(CODE), false);
       assert.equal(SimStatusSchema.parse(statusRes.json()).codesWaiting, 1);
 

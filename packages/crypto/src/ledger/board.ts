@@ -16,6 +16,7 @@ export const BOARD_ENTRY_TYPES = [
   'alert',
   'decryption_share',
   'result',
+  'alias_links_deleted',
 ] as const;
 export type BoardEntryType = (typeof BOARD_ENTRY_TYPES)[number];
 

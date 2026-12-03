@@ -44,6 +44,9 @@ describe('parseServerEnv', () => {
       registrationSyncIntervalMs: 5_000,
       electionSyncEnabled: true,
       electionSyncIntervalMs: 5_000,
+      ballotSeqLimit: null,
+      rosterPushEnabled: true,
+      rosterPushIntervalMs: 5_000,
     });
   });
 
@@ -80,6 +83,9 @@ describe('parseServerEnv', () => {
       REGISTRATION_SYNC_INTERVAL_MS: '100',
       ELECTION_SYNC_ENABLED: 'false',
       ELECTION_SYNC_INTERVAL_MS: '2147483647',
+      BALLOT_SEQ_LIMIT: '20',
+      ROSTER_PUSH_ENABLED: 'false',
+      ROSTER_PUSH_INTERVAL_MS: '2000',
     });
     assert.equal(env.host, 'localhost');
     assert.equal(env.port, 0);
@@ -114,6 +120,18 @@ describe('parseServerEnv', () => {
     assert.equal(env.registrationSyncIntervalMs, 100);
     assert.equal(env.electionSyncEnabled, false);
     assert.equal(env.electionSyncIntervalMs, 2_147_483_647);
+    assert.equal(env.ballotSeqLimit, 20);
+    assert.equal(env.rosterPushEnabled, false);
+    assert.equal(env.rosterPushIntervalMs, 2000);
+  });
+
+  it('BALLOT_SEQ_LIMIT spans 1..1_000_000 (the seq range); unset means no limit', () => {
+    assert.equal(parseServerEnv({ ...BASE, BALLOT_SEQ_LIMIT: '1' }).ballotSeqLimit, 1);
+    assert.equal(
+      parseServerEnv({ ...BASE, BALLOT_SEQ_LIMIT: '1000000' }).ballotSeqLimit,
+      1_000_000,
+    );
+    assert.equal(parseServerEnv({ ...BASE, BALLOT_SEQ_LIMIT: '' }).ballotSeqLimit, null);
   });
 
   it('LOCAL_RATE_LIMIT_MULTIPLIER defaults to RATE_LIMIT_MULTIPLIER (hosting spec 3.1)', () => {
@@ -217,6 +235,12 @@ describe('parseServerEnv', () => {
     ['ELECTION_SYNC_INTERVAL_MS', '99'],
     ['ELECTION_SYNC_INTERVAL_MS', '2147483648'],
     ['ELECTION_SYNC_INTERVAL_MS', '1.5'],
+    ['BALLOT_SEQ_LIMIT', '0'],
+    ['BALLOT_SEQ_LIMIT', '1000001'],
+    ['BALLOT_SEQ_LIMIT', 'twenty'],
+    ['ROSTER_PUSH_ENABLED', 'yes'],
+    ['ROSTER_PUSH_INTERVAL_MS', '99'],
+    ['ROSTER_PUSH_INTERVAL_MS', '2147483648'],
   ];
   for (const [name, value] of failures) {
     it(`rejects ${name}=${JSON.stringify(value)}`, () => {

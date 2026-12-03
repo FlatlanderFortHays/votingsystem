@@ -86,3 +86,34 @@ export function drawPopularity(
     return { contestId: contest.contestId, national, counties: byCounty };
   });
 }
+
+/**
+ * Simulate voting's choice for one contest (DESIGN 20; Phase 4b spec 6.2): ONE draw u = random(),
+ * then the first option (in the given order: the manifest's option order) whose cumulative share
+ * exceeds u * total. Shares need not sum to 100; negative or non-finite shares count as 0. When
+ * every share is 0, the draw picks uniformly by position. Throws RangeError for no options.
+ */
+export function drawChoice(
+  shares: readonly { readonly optionId: string; readonly share: number }[],
+  random: Random,
+): string {
+  if (shares.length === 0) throw new RangeError('drawChoice needs at least one option');
+  const weight = (s: number): number => (Number.isFinite(s) && s > 0 ? s : 0);
+  const total = shares.reduce((n, o) => n + weight(o.share), 0);
+  const u = random();
+  if (total <= 0) {
+    const i = Math.min(shares.length - 1, Math.max(0, Math.floor(u * shares.length)));
+    return (shares[i] as { optionId: string }).optionId;
+  }
+  const target = u * total;
+  let cumulative = 0;
+  let last: string | null = null;
+  for (const o of shares) {
+    const w = weight(o.share);
+    if (w === 0) continue;
+    cumulative += w;
+    last = o.optionId;
+    if (target < cumulative) return o.optionId;
+  }
+  return last as string; // u at (or rounding just below) 1: the last option with a share
+}

@@ -19,7 +19,12 @@ export const SIM_DEFAULT_PORT = 8700;
 // v2 (hosting phase): no enrollment codes in the status any more; mode, access and limits added.
 // v3 (site restructure): the Approve pending job is gone (no 'approve_pending' job kind, no
 // /sim/approve-pending route); the automatic simulated registrar's view `autoApprove` added.
-export const SIM_STATUS_FORMAT = 'vs-sim-status/v3';
+// v4 (Phase 4b voting): the 'vote' and 'close' job kinds, their limits and the `voting` summary.
+// Served at GET /sim/status/v4. GET /sim/status keeps serving v3 in the frozen 0bef3fd shape
+// (SimStatusV3Schema below) for sites built before Phase 4b, whose strict schemas would refuse
+// any new field or job kind.
+export const SIM_STATUS_FORMAT = 'vs-sim-status/v4';
+export const SIM_STATUS_V3_FORMAT = 'vs-sim-status/v3';
 export const SIM_GRANT_FORMAT = 'vs-sim-grant/v1';
 export const SIM_MY_CODE_FORMAT = 'vs-sim-my-code/v1';
 
@@ -31,7 +36,23 @@ export const SIM_PATHS = {
   myCode: '/sim/my-code',
   becomeRegistrar: '/sim/become-registrar',
   becomeAdmin: '/sim/become-admin',
+  statusV4: '/sim/status/v4', // `status` stays the frozen v3 document
+  vote: '/sim/vote',
+  close: '/sim/close',
 } as const;
+
+/**
+ * Simulate voting (DESIGN 20): `concurrency` voter flows in flight; each election and county draws
+ * its turnout once, uniformly in turnoutMinPct..turnoutMaxPct; a new voting key is polled every
+ * keyReadyPollMs until its state and federal stored it, at most keyReadyTimeoutMs.
+ */
+export const SIM_VOTE = {
+  concurrency: 8,
+  turnoutMinPct: 55,
+  turnoutMaxPct: 85,
+  keyReadyPollMs: 1_000,
+  keyReadyTimeoutMs: 30_000,
+} as const satisfies Record<string, number>;
 
 /**
  * The automatic simulated registrar (site restructure spec B). In both demo modes the simulator,
@@ -88,6 +109,10 @@ export const SIM_PUBLIC_LIMITS = {
   grantsPerClient: { max: 5, windowS: 3600 }, // become-registrar + become-admin together
   grantsGlobal: { max: 60, windowS: 3600 },
   myCodePerClient: { max: 30, windowS: 600 },
+  votePerClient: { max: 4, windowS: 3600 }, // Simulate voting
+  voteGlobal: { max: 12, windowS: 3600 },
+  closePerClient: { max: 4, windowS: 3600 }, // Close voting
+  closeGlobal: { max: 12, windowS: 3600 },
 } as const satisfies Record<string, { max: number; windowS: number }>;
 /** Registrar and admin grants a data folder ever hands out (both modes; persisted in sim-data). */
 export const SIM_GRANTS_TOTAL = 500;
@@ -102,6 +127,10 @@ export const SimLimitsSchema = z.strictObject({
   grantsPerClient: SimRateSchema,
   grantsGlobal: SimRateSchema,
   myCodePerClient: SimRateSchema,
+  votePerClient: SimRateSchema,
+  voteGlobal: SimRateSchema,
+  closePerClient: SimRateSchema,
+  closeGlobal: SimRateSchema,
   grantsTotal: CountSchema,
   keptElections: CountSchema,
 });
@@ -139,8 +168,8 @@ export function simVoterTarget(
 }
 
 // 'approve_pending' was removed in the site restructure: the automatic simulated registrar
-// (SIM_AUTO_APPROVE) replaced the Approve pending registrations job.
-export const SimJobKindSchema = z.enum(['setup', 'randomize', 'register']);
+// (SIM_AUTO_APPROVE) replaced the Approve pending registrations job. 'vote' and 'close': Phase 4b.
+export const SimJobKindSchema = z.enum(['setup', 'randomize', 'register', 'vote', 'close']);
 export const SimJobStateSchema = z.enum(['running', 'succeeded', 'failed']);
 export const SimErrorSchema = z.strictObject({
   code: z.string().regex(/^[a-z0-9_]{1,64}$/),
@@ -150,6 +179,8 @@ export const SimErrorSchema = z.strictObject({
 // ---- requests ----
 
 export const SimRandomizeRequestSchema = z.strictObject({});
+export const SimVoteRequestSchema = z.strictObject({});
+export const SimCloseRequestSchema = z.strictObject({});
 export const SimRegisterRequestSchema = z
   .strictObject({
     scale: z.number().gt(0).max(10).optional(),
@@ -198,10 +229,32 @@ export const SimRegisterResultSchema = z.strictObject({
   kind: z.literal('register'),
   counties: z.array(SimRegisterCountySchema).max(256),
 });
+export const SimVoteCountySchema = z.strictObject({
+  countyId: TierIdSchema,
+  enrolled: CountSchema, // simulated voters of this county with a passkey
+  turnoutPct: z.number().min(0).max(100), // drawn once per election and county
+  target: CountSchema, // round(enrolled * turnoutPct / 100)
+  voted: CountSchema, // confirmed at all three tiers (cumulative)
+  failed: CountSchema,
+});
+export const SimVoteResultSchema = z.strictObject({
+  kind: z.literal('vote'),
+  electionId: ElectionIdSchema,
+  counties: z.array(SimVoteCountySchema).max(256),
+  castThisRun: CountSchema,
+  skipped: CountSchema, // had already voted
+});
+export const SimCloseResultSchema = z.strictObject({
+  kind: z.literal('close'),
+  electionId: ElectionIdSchema,
+  followers: z.strictObject({ closed: CountSchema, total: CountSchema }), // states + counties CLOSED
+});
 export const SimJobResultSchema = z.discriminatedUnion('kind', [
   SimSetupResultSchema,
   SimRandomizeResultSchema,
   SimRegisterResultSchema,
+  SimVoteResultSchema,
+  SimCloseResultSchema,
 ]);
 
 // ---- job view and status ----
@@ -300,6 +353,14 @@ export const SimAutoApproveSchema = z
     message: "state is 'off' exactly when the automatic registrar is not enabled",
   });
 
+/** Simulate voting's progress for the newest simulator election (counts only). */
+export const SimVotingSummarySchema = z.strictObject({
+  electionId: ElectionIdSchema,
+  counties: z
+    .array(z.strictObject({ countyId: TierIdSchema, target: CountSchema, voted: CountSchema }))
+    .max(256),
+});
+
 export const SimStatusSchema = z
   .strictObject({
     format: z.literal(SIM_STATUS_FORMAT),
@@ -333,6 +394,104 @@ export const SimStatusSchema = z
     autoApprove: SimAutoApproveSchema, // the automatic simulated registrar (SIM_AUTO_APPROVE)
     access: SimAccessSummarySchema,
     limits: SimLimitsSchema.nullable(), // public mode: the limits in force; local mode: null
+    voting: SimVotingSummarySchema.nullable(), // null: no votes file for the newest election
+  })
+  .refine((st) => (st.mode === 'public') === (st.limits !== null), {
+    path: ['limits'],
+    message: 'limits are shown exactly in public mode',
+  });
+
+// ---- the frozen v3 status (GET /sim/status), exactly the 0bef3fd shapes ----
+// Sites built before Phase 4b parse GET /sim/status with these strict schemas. Never change them:
+// the simulator projects its v4 status onto them (a vote or close job shows as `job: null`).
+
+export const SimJobKindV3Schema = z.enum(['setup', 'randomize', 'register']);
+export const SimJobResultV3Schema = z.discriminatedUnion('kind', [
+  SimSetupResultSchema,
+  SimRandomizeResultSchema,
+  SimRegisterResultSchema,
+]);
+export const SimJobViewV3Schema = z
+  .strictObject({
+    jobId: UuidSchema,
+    kind: SimJobKindV3Schema,
+    state: SimJobStateSchema,
+    startedAt: IsoTimestampSchema,
+    finishedAt: IsoTimestampSchema.nullable(),
+    step: z.string().max(200), // human text, never PII, codes or tokens
+    done: CountSchema,
+    total: CountSchema,
+    error: SimErrorSchema.nullable(),
+    result: SimJobResultV3Schema.nullable(),
+  })
+  .superRefine((j, ctx) => {
+    const issue = (path: PropertyKey[], message: string): void => {
+      ctx.addIssue({ code: 'custom', path, message });
+    };
+    switch (j.state) {
+      case 'running':
+        if (j.finishedAt !== null) issue(['finishedAt'], 'a running job has no finishedAt');
+        if (j.error !== null) issue(['error'], 'a running job has no error');
+        if (j.result !== null) issue(['result'], 'a running job has no result');
+        break;
+      case 'succeeded':
+        if (j.finishedAt === null) issue(['finishedAt'], 'a finished job has a finishedAt');
+        if (j.error !== null) issue(['error'], 'a succeeded job has no error');
+        if (j.result === null) issue(['result'], 'a succeeded job has a result');
+        else if (j.result.kind !== j.kind) issue(['result', 'kind'], 'result.kind must equal kind');
+        break;
+      case 'failed':
+        if (j.finishedAt === null) issue(['finishedAt'], 'a finished job has a finishedAt');
+        if (j.error === null) issue(['error'], 'a failed job has an error');
+        if (j.result !== null) issue(['result'], 'a failed job has no result');
+        break;
+    }
+    if (j.done > j.total) issue(['done'], 'done must not exceed total');
+  });
+export const SimLimitsV3Schema = z.strictObject({
+  statusPerClient: SimRateSchema,
+  jobsPerClient: SimRateSchema,
+  randomizePerClient: SimRateSchema,
+  randomizeGlobal: SimRateSchema,
+  grantsPerClient: SimRateSchema,
+  grantsGlobal: SimRateSchema,
+  myCodePerClient: SimRateSchema,
+  grantsTotal: CountSchema,
+  keptElections: CountSchema,
+});
+export const SimStatusV3Schema = z
+  .strictObject({
+    format: z.literal(SIM_STATUS_V3_FORMAT),
+    mode: SimModeSchema,
+    ready: z.boolean(), // setup done: admin and every county's registrar work
+    setup: z.strictObject({
+      admin: z.boolean(),
+      registrars: z.array(z.strictObject({ countyId: TierIdSchema, ready: z.boolean() })).max(256),
+    }),
+    election: z
+      .strictObject({
+        electionId: ElectionIdSchema, // the newest election the simulator randomized
+        includeOptional: z.array(OptionRefSchema).max(MAX_OPTION_REFS),
+        createdAt: IsoTimestampSchema,
+      })
+      .nullable(),
+    voters: z
+      .array(
+        z.strictObject({
+          countyId: TierIdSchema,
+          defaultTarget: CountSchema, // simVoterTarget(population) with no request options
+          simulated: CountSchema, // voters in sim-data
+          enrolled: CountSchema,
+        }),
+      )
+      .max(256),
+    job: SimJobViewV3Schema.nullable(), // the running job, else the last finished one since start
+    // Unexpired enrollment codes held for applicants the simulator did not create. Only the count:
+    // each code goes to its applicant's own browser through POST /sim/my-code.
+    codesWaiting: CountSchema,
+    autoApprove: SimAutoApproveSchema, // the automatic simulated registrar (SIM_AUTO_APPROVE)
+    access: SimAccessSummarySchema,
+    limits: SimLimitsV3Schema.nullable(), // public mode: the limits in force; local mode: null
   })
   .refine((st) => (st.mode === 'public') === (st.limits !== null), {
     path: ['limits'],
@@ -370,6 +529,8 @@ export type SimJobKind = z.infer<typeof SimJobKindSchema>;
 export type SimJobState = z.infer<typeof SimJobStateSchema>;
 export type SimError = z.infer<typeof SimErrorSchema>;
 export type SimRandomizeRequest = z.infer<typeof SimRandomizeRequestSchema>;
+export type SimVoteRequest = z.infer<typeof SimVoteRequestSchema>;
+export type SimCloseRequest = z.infer<typeof SimCloseRequestSchema>;
 export type SimRegisterRequest = z.infer<typeof SimRegisterRequestSchema>;
 export type SimBecomeRegistrarRequest = z.infer<typeof SimBecomeRegistrarRequestSchema>;
 export type SimBecomeAdminRequest = z.infer<typeof SimBecomeAdminRequestSchema>;
@@ -384,6 +545,10 @@ export type SimSetupResult = z.infer<typeof SimSetupResultSchema>;
 export type SimRandomizeResult = z.infer<typeof SimRandomizeResultSchema>;
 export type SimRegisterCounty = z.infer<typeof SimRegisterCountySchema>;
 export type SimRegisterResult = z.infer<typeof SimRegisterResultSchema>;
+export type SimVoteCounty = z.infer<typeof SimVoteCountySchema>;
+export type SimVoteResult = z.infer<typeof SimVoteResultSchema>;
+export type SimCloseResult = z.infer<typeof SimCloseResultSchema>;
+export type SimVotingSummary = z.infer<typeof SimVotingSummarySchema>;
 export type SimJobResult = z.infer<typeof SimJobResultSchema>;
 export type SimJobView = z.infer<typeof SimJobViewSchema>;
 export type SimManualCode = z.infer<typeof SimManualCodeSchema>;
@@ -391,3 +556,8 @@ export type SimAutoApproveState = z.infer<typeof SimAutoApproveStateSchema>;
 export type SimAutoApprovePass = z.infer<typeof SimAutoApprovePassSchema>;
 export type SimAutoApprove = z.infer<typeof SimAutoApproveSchema>;
 export type SimStatus = z.infer<typeof SimStatusSchema>;
+export type SimJobKindV3 = z.infer<typeof SimJobKindV3Schema>;
+export type SimJobResultV3 = z.infer<typeof SimJobResultV3Schema>;
+export type SimJobViewV3 = z.infer<typeof SimJobViewV3Schema>;
+export type SimLimitsV3 = z.infer<typeof SimLimitsV3Schema>;
+export type SimStatusV3 = z.infer<typeof SimStatusV3Schema>;

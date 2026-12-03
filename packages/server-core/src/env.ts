@@ -64,6 +64,13 @@ export interface ServerEnv {
   registrationSyncIntervalMs: number;
   electionSyncEnabled: boolean;
   electionSyncIntervalMs: number;
+  /** Phase 4b: the highest ballot seq an alias may cast (re-votes = limit - 1). null: no limit.
+   *  Must be identical at every tier, or a re-vote could be stored at some tiers only (hosted
+   *  mode sets 20). */
+  ballotSeqLimit: number | null;
+  /** County only: the roster push retry loop (voting keys not yet stored at state or federal). */
+  rosterPushEnabled: boolean;
+  rosterPushIntervalMs: number;
 }
 
 // Tiers are only ever reached through the local tunnel end or a reverse proxy on the same host,
@@ -197,6 +204,9 @@ export function parseServerEnv(env: NodeJS.ProcessEnv): ServerEnv {
     registrationSyncIntervalMs: int('REGISTRATION_SYNC_INTERVAL_MS', 5_000, 100, MAX_TIMER_MS),
     electionSyncEnabled: bool('ELECTION_SYNC_ENABLED', true),
     electionSyncIntervalMs: int('ELECTION_SYNC_INTERVAL_MS', 5_000, 100, MAX_TIMER_MS),
+    ballotSeqLimit: optionalLimit('BALLOT_SEQ_LIMIT', 1_000_000),
+    rosterPushEnabled: bool('ROSTER_PUSH_ENABLED', true),
+    rosterPushIntervalMs: int('ROSTER_PUSH_INTERVAL_MS', 5_000, 100, MAX_TIMER_MS),
   };
   for (const [visitorName, visitor, totalName, total] of [
     ['VISITOR_ELECTION_LIMIT', result.visitorElectionLimit, 'ELECTION_LIMIT', result.electionLimit],

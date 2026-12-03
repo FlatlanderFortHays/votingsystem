@@ -77,7 +77,7 @@ async function runJob(path: string, body: unknown): Promise<SimJobView> {
     120_000,
     50,
   );
-  const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status`)).json());
+  const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status/v4`)).json());
   const job = status.job;
   assert.ok(job);
   assert.equal(job.state, 'succeeded', JSON.stringify(job.error));
@@ -198,7 +198,7 @@ describe(
       const view = SimJobViewSchema.parse(await sim.setup());
       assert.equal(view.state, 'succeeded', JSON.stringify(view.error));
       assert.deepEqual(view.result, { kind: 'setup', admin: true, registrars: 3 });
-      const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status`)).json());
+      const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status/v4`)).json());
       assert.equal(status.ready, true);
       assert.equal(status.setup.admin, true);
       assert.deepEqual(
@@ -247,7 +247,7 @@ describe(
           2,
         );
       }
-      const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status`)).json());
+      const status = SimStatusSchema.parse(await (await fetch(`${base}/sim/status/v4`)).json());
       assert.deepEqual(
         status.voters.map((v) => [v.countyId, v.defaultTarget, v.simulated, v.enrolled]),
         listCountyIds(c.cfg).map((id) => [id, 3, 2, 2]),
@@ -336,7 +336,7 @@ describe(
       secretsSeen.push(entry.code);
 
       // The status holds only the count, never the code.
-      const statusText = await (await fetch(`${base}/sim/status`)).text();
+      const statusText = await (await fetch(`${base}/sim/status/v4`)).text();
       const status = SimStatusSchema.parse(JSON.parse(statusText));
       assert.equal(status.codesWaiting, 1);
       assert.equal(ENROLLMENT_CODE_RE.test(statusText), false);
@@ -454,7 +454,7 @@ describe(
         `SELECT role FROM principals WHERE id = '${grant.principalId}'`,
       );
       assert.deepEqual(rows, [{ role: 'registrar' }]);
-      const statusText = await (await fetch(`${base}/sim/status`)).text();
+      const statusText = await (await fetch(`${base}/sim/status/v4`)).text();
       assert.equal(statusText.includes(grant.code), false);
       const status = SimStatusSchema.parse(JSON.parse(statusText));
       assert.deepEqual(status.access, {
@@ -572,7 +572,7 @@ describe(
         assert.equal(text.includes(value), false, 'a secret or identity value is in the log');
       }
       // Nor in the status the panel reads.
-      const status = await (await fetch(`${base}/sim/status`)).text();
+      const status = await (await fetch(`${base}/sim/status/v4`)).text();
       for (const value of forbidden.filter((v) => !secretsSeen.includes(v))) {
         assert.equal(status.includes(value), false);
       }

@@ -7,6 +7,7 @@ import {
   BoardQuerySchema,
   ElectionIdSchema,
   ReconcileQuerySchema,
+  redactLoggedUrl,
   type AlertList,
   type BoardHead as BoardHeadWire,
   type BoardPage,
@@ -42,12 +43,45 @@ export interface TierAppDeps {
 }
 
 const READ_ONLY = { isolation: 'repeatable read', readOnly: true } as const;
+
+// Request logs never carry an alias, a tracking code or a voting key: redactLoggedUrl (@vs/shared,
+// shared with the front proxy) keeps the path with long base64url-like segments replaced, no query.
+export { redactLoggedUrl };
+
+interface LoggedRequest {
+  method: string;
+  url: string;
+  host?: string;
+  ip?: string;
+  socket?: { remotePort?: number };
+}
+
+function requestSerializer(req: LoggedRequest): Record<string, unknown> {
+  return {
+    method: req.method,
+    url: redactLoggedUrl(req.url),
+    host: req.host,
+    remoteAddress: req.ip,
+    remotePort: req.socket?.remotePort,
+  };
+}
+
+function withRedactedRequests(
+  logger: FastifyServerOptions['logger'] | undefined,
+): FastifyServerOptions['logger'] {
+  if (logger === undefined || logger === false) return false;
+  if (logger === true) return { serializers: { req: requestSerializer } };
+  return {
+    ...logger,
+    serializers: { ...(logger.serializers ?? {}), req: requestSerializer },
+  } as FastifyServerOptions['logger'];
+}
 const ElectionParamsSchema = z.strictObject({ electionId: ElectionIdSchema });
 
 export function buildTierApp(deps: TierAppDeps): FastifyInstance {
   const { tier, pool, board } = deps;
   const app: FastifyInstance = Fastify({
-    logger: deps.logger ?? false,
+    logger: withRedactedRequests(deps.logger),
     bodyLimit: 262_144,
     // Idle keep-alive sockets (from peers' reconcilers) must not hold close() open.
     forceCloseConnections: 'idle',

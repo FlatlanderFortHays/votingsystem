@@ -46,8 +46,8 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
   },
   ballots: {
     holds:
-      'Accepted ballots, filled once voting is built (Phase 4b). A row is the cast request exactly ' +
-      "as accepted: the ElGamal-encrypted choices with their zero-knowledge proofs, signed by the voter's " +
+      'Accepted ballots (Phase 4b, DESIGN §10.3). A row is the cast request exactly as accepted by ' +
+      "the shared intake: the ElGamal-encrypted choices with their zero-knowledge proofs, signed by the voter's " +
       "voting passkey under an anonymous alias. `tc` is the ballot's tracking code (its hash).",
     protection: [
       'Encrypted: no tier can read a choice. Only the four trustees together can decrypt, and only ' +
@@ -56,6 +56,8 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
         'and is deleted at close (DESIGN §13.1).',
       'Every accepted ballot is also a board entry (`board_seq`), and the three tiers compare their ' +
         'copies (the reconciler, DESIGN §11).',
+      'No signature is stored: `received_at` is written in milliseconds, so the row regenerates the ' +
+        "tier's identical signed confirmation for a replayed cast and for Check my vote.",
     ],
   },
   totals: {
@@ -137,15 +139,21 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
       'Only a hash of the session token is stored (`token_hash`), so a database leak gives no usable ' +
         'sessions.',
       'Sessions expire and can be revoked.',
+      "At a county, applying an election's CLOSED record ends every voter session and sets its " +
+        'times (created, last seen, expiry, revoked) to the close time, so sign-in times cannot be ' +
+        "matched against the roster's and the ballots' times to re-link voters to aliases.",
     ],
   },
   webauthn_challenges: {
     holds:
-      'Random challenges for passkey sign-in and enrollment, each tied to its flow and to what ' +
+      'Random challenges for passkey sign-in and enrollment, and for creating a voting passkey ' +
+      '(`voting_key`, bound to the session and the election), each tied to its flow and to what ' +
       'started it.',
     protection: [
       'Single use and short-lived, so a recorded passkey response cannot be replayed.',
       'Expired rows are deleted: one of the few tables where the app role may `DELETE`.',
+      'A `voting_key` row never names an alias. It is deleted when the voting passkey is stored, ' +
+        'and every remaining one of the election is deleted when the county applies CLOSED.',
     ],
   },
   election_records: {
@@ -252,6 +260,50 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
       'Public data: no secret key is ever stored in any database.',
     ],
   },
+  roster_keys: {
+    holds:
+      'The roster (DESIGN §10.1): the public key of each voting passkey under its anonymous alias, ' +
+      "per election and county, at all three tiers that hold the county. Each row points at this tier's " +
+      "`roster_entry` board entry and at the county's (`county_board_seq`).",
+    protection: [
+      'Public (`GET /roster`) and holds no name or voter id: only the alias and the key.',
+      'A key can only be revoked, once; every other change is refused (`VS001`), and no row can be ' +
+        'deleted. At most one active key per alias (a partial unique index).',
+      'A credential id is never reused: not across elections, and never as a login passkey.',
+      "A state or federal stores a key only from the county's own signed board entry, sent with a " +
+        'tier-signed request.',
+    ],
+  },
+  spoiled_ballots: {
+    holds:
+      'Tracking codes of ballots the voter audited (spoiled) instead of casting (DESIGN §8.5), with ' +
+      'their board entry.',
+    protection: [
+      'A spoiled tracking code can never be cast, and a cast one can never be spoiled.',
+      'Append-only (`VS001`). Only the tracking code is posted, never the revealed randomness.',
+    ],
+  },
+  alias_links: {
+    holds:
+      'County only: which voter (principal) holds which anonymous alias in an election (DESIGN ' +
+      '§10.1). Deliberately no timestamp column.',
+    protection: [
+      'The only table at any tier that holds a voter id together with an alias or a voting key ' +
+        '(THREAT_MODEL S24), and the only table where the app role may `DELETE` voting data.',
+      'Deletable only once the election is CLOSED (a trigger, `VS004`); a new link only while it is ' +
+        'OPEN (`VS005`). Applying CLOSED deletes every link of the election in the same transaction ' +
+        'and records the count on the board (`alias_links_deleted`; THREAT_MODEL R-15).',
+    ],
+  },
+  roster_pushes: {
+    holds:
+      "County only: which of the county's roster entries its state and federal have acknowledged " +
+      '(the voting-passkey call and its retry loop).',
+    protection: [
+      'No alias and no voter id: the board entry (`county_board_seq`) holds the content.',
+      'Each acknowledgement is set once and never changed (`VS001`); no row can be deleted.',
+    ],
+  },
   election_admin_actions: {
     holds: "Federal's audit trail: every election admin action with the admin's id.",
     protection: ['Every admin power leaves an attributable row, like registrar actions do.'],
@@ -272,4 +324,15 @@ export const FUNCTION_NOTES: Readonly<Record<string, string>> = {
     'gap (SQLSTATE `VS002`).',
   vs_election_record_check_link:
     'Refuses a lifecycle record whose predecessor is missing (SQLSTATE `VS003`).',
+  vs_roster_keys_revoke_only:
+    'Lets a roster key change only from active to revoked, once, with nothing else changed ' +
+    '(SQLSTATE `VS001` otherwise).',
+  vs_roster_pushes_ack_only:
+    'Lets a roster push row change only by setting each receiver acknowledgement once (SQLSTATE ' +
+    '`VS001` otherwise).',
+  vs_alias_links_insert_guard:
+    'Refuses a new alias link unless the election is OPEN at this county (SQLSTATE `VS005`).',
+  vs_alias_links_delete_guard:
+    'Refuses deleting an alias link unless the election is CLOSED or later and its CLOSED record ' +
+    'is stored (SQLSTATE `VS004`). It fires for the owner role too.',
 };

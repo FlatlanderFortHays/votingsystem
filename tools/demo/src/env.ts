@@ -26,6 +26,7 @@ export const DEFAULT_TIER_ENV: Readonly<Record<string, string>> = {
   LOG_LEVEL: 'warn',
   REGISTRATION_SYNC_INTERVAL_MS: '1000',
   ELECTION_SYNC_INTERVAL_MS: '2000',
+  ROSTER_PUSH_INTERVAL_MS: '2000',
 };
 
 /** The inherited environment without anything a tier must not inherit. */
@@ -93,7 +94,8 @@ export function mergedTierEnv(
  *  RP ID, CORS for it), peers on loopback, the local class's budget for the simulator and peers,
  *  and the hosted bounds (federal ELECTION_LIMIT, county APPLICATION_LIMIT). Visitors of the
  *  public site get only part of each (VISITOR_*), so whatever they create, the simulator keeps room
- *  for 70 Randomize elections and its at most 130 voters per county (SIM_MAX_VOTERS_PER_COUNTY). */
+ *  for 70 Randomize elections and its at most 130 voters per county (SIM_MAX_VOTERS_PER_COUNTY).
+ *  BALLOT_SEQ_LIMIT caps re-votes per alias (Phase 4b spec 8). */
 export const HOSTED_FORCED_TIER_ENV: Readonly<Record<string, string>> = {
   VS_WEB_MODE: 'production',
   VS_PEER_MODE: 'dev', // peers stay on loopback http://127.0.0.1:<devPort>
@@ -102,12 +104,16 @@ export const HOSTED_FORCED_TIER_ENV: Readonly<Record<string, string>> = {
   APPLICATION_LIMIT: '2000',
   VISITOR_ELECTION_LIMIT: '20',
   VISITOR_APPLICATION_LIMIT: '1800',
+  // Phase 4b: at most 20 ballots per alias (19 re-votes); the same value at every tier, or a
+  // re-vote could be stored at some tiers only.
+  BALLOT_SEQ_LIMIT: '20',
 };
 
 export const HOSTED_DEFAULT_TIER_ENV: Readonly<Record<string, string>> = {
   LOG_LEVEL: 'warn',
   REGISTRATION_SYNC_INTERVAL_MS: '1000',
   ELECTION_SYNC_INTERVAL_MS: '5000',
+  ROSTER_PUSH_INTERVAL_MS: '2000',
 };
 
 /** defaults < shell (stripped) < forced < RATE_LIMIT_MULTIPLIER < local DB URLs */

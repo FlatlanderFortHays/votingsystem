@@ -1,6 +1,7 @@
-// Client for the simulator's /sim routes (DESIGN 20; hosting spec 4, 5.2), used by the
-// test-controls panel (Manage Election, Dev options) and the Register to vote flow. Dev: same-origin /sim through the Vite proxy to the
-// simulator `npm run demo` starts. Production with an API origin (VITE_VS_API_ORIGIN): the hosted
+// Client for the simulator's /sim routes (DESIGN 20; hosting spec 4, 5.2; Phase 4b: the v4 status
+// at /sim/status/v4, Simulate voting and Close voting), used by the test-controls panel (Manage
+// Election, Dev options) and the Register to vote flow. Dev: same-origin /sim through the Vite
+// proxy to the simulator `npm run demo` starts. Production with an API origin (VITE_VS_API_ORIGIN): the hosted
 // demo's public simulator at <apiOrigin>/sim, cross-origin. Production without one: this client
 // never calls fetch and the panel stays hidden. Pure: no DOM, no Vite, so web/test covers it.
 // Nothing here logs or stores anything: an enrollment or bootstrap code is shown once and dropped.
@@ -43,8 +44,8 @@ export interface SimClientOptions {
   fetch?: FetchLike;
 }
 
-/** The job-starting actions; the panel's buttons are this list (4b/5 append vote, close, ...). */
-export type SimAction = 'randomize' | 'register';
+/** The job-starting actions; the panel's buttons are this list (Phase 5 appends count, ...). */
+export type SimAction = 'randomize' | 'register' | 'vote' | 'close';
 
 export interface SimActionInfo {
   action: SimAction;
@@ -53,6 +54,8 @@ export interface SimActionInfo {
   path: string;
   label: string;
   description: string;
+  /** Asks for confirmation first (ConfirmDialog): the action cannot be undone. */
+  confirm: boolean;
 }
 
 export const SIM_ACTIONS: readonly SimActionInfo[] = [
@@ -64,6 +67,7 @@ export const SIM_ACTIONS: readonly SimActionInfo[] = [
     description:
       'Creates a new election (Team C runs about one time in three), runs the key ceremony with ' +
       'the four trustees, checks the signed manifest and opens it.',
+    confirm: false,
   },
   {
     action: 'register',
@@ -73,13 +77,47 @@ export const SIM_ACTIONS: readonly SimActionInfo[] = [
     description:
       'Simulated voters apply at their county, the registrar approves them, the state and ' +
       'federal checks run, and each voter creates a passkey. Pressing again tops up and resumes.',
+    confirm: false,
+  },
+  {
+    action: 'vote',
+    kind: 'vote',
+    path: SIM_PATHS.vote,
+    label: 'Simulate voting',
+    description:
+      "In the newest open simulator election, 55 to 85% of each county's simulated voters sign " +
+      'in, create a voting passkey and cast one encrypted ballot to the county, state and federal ' +
+      'at once, checking all three signed confirmations exactly as this website does. Voters who ' +
+      'already voted are skipped, so pressing again only tops up.',
+    confirm: false,
+  },
+  {
+    action: 'close',
+    kind: 'close',
+    path: SIM_PATHS.close,
+    label: 'Close voting',
+    description:
+      'Closes the newest open simulator election through the federal election admin. Every tier ' +
+      'then stops accepting ballots, and each county deletes which alias belongs to which voter.',
+    confirm: true,
   },
 ];
+
+/** The text of the Close voting confirmation. */
+export function closeConfirmText(electionId: string | null): string {
+  const which = electionId === null ? 'the newest open simulator election' : electionId;
+  return (
+    `Close ${which}? Every tier stops accepting ballots and each county deletes which alias ` +
+    'belongs to which voter.'
+  );
+}
 
 export const SIM_JOB_LABELS: Record<SimJobKind, string> = {
   setup: 'Setup',
   randomize: 'Randomize election',
   register: 'Simulate registration',
+  vote: 'Simulate voting',
+  close: 'Close voting',
 };
 
 /** The simulator client. Every answer is parsed with the shared schemas. */
@@ -94,7 +132,8 @@ export function createSimClient(options: SimClientOptions) {
     /** False when this build has no API origin: the panel is never shown and nothing is fetched. */
     available: simBaseUrl(options.target) !== null,
     status(): Promise<SimStatus> {
-      return call(SIM_PATHS.status, { method: 'GET' }, SimStatusSchema);
+      // The v4 document (Phase 4b). GET /sim/status stays the frozen v3 one for older sites.
+      return call(SIM_PATHS.statusV4, { method: 'GET' }, SimStatusSchema);
     },
     start(action: SimAction, register: SimRegisterRequest = {}): Promise<SimJobView> {
       const info = SIM_ACTIONS.find((a) => a.action === action);
@@ -162,11 +201,14 @@ export function afterStatusFailure(
  * answering.
  */
 export function statusFailureNotice(err: unknown): { title: string; text: string } {
+  // A 404 from the v4 status route: a simulator from before Phase 4b (it has no such route).
+  const oldSimulator = err instanceof ApiError && err.status === 404;
   if (
-    err instanceof ApiError &&
-    err.code === 'bad_response' &&
-    err.status >= 200 &&
-    err.status < 300
+    oldSimulator ||
+    (err instanceof ApiError &&
+      err.code === 'bad_response' &&
+      err.status >= 200 &&
+      err.status < 300)
   ) {
     return {
       title: 'The simulator answered in a format this site does not understand',
@@ -222,6 +264,32 @@ export function jobProgressText(job: SimJobView): string | null {
   return job.total > 0 ? `${job.done} of ${job.total}` : null;
 }
 
+/**
+ * A finished vote or close job's result in words (counts only: never an alias, a credential, a
+ * tracking code or a choice). Null for the other job kinds.
+ */
+export function jobResultText(job: SimJobView): string | null {
+  const r = job.result;
+  if (r === null) return null;
+  if (r.kind === 'vote') {
+    const voted = r.counties.reduce((n, c) => n + c.voted, 0);
+    const target = r.counties.reduce((n, c) => n + c.target, 0);
+    const failed = r.counties.reduce((n, c) => n + c.failed, 0);
+    return (
+      `${r.castThisRun} ${r.castThisRun === 1 ? 'ballot' : 'ballots'} cast this run, ` +
+      `${r.skipped} already voted; ${voted} of ${target} selected voters have voted` +
+      (failed > 0 ? `, ${failed} failed.` : '.')
+    );
+  }
+  if (r.kind === 'close') {
+    return (
+      `Closed ${r.electionId}: ${r.followers.closed} of ${r.followers.total} state and county ` +
+      'servers have applied the close so far.'
+    );
+  }
+  return null;
+}
+
 /** "4 per hour", "30 per 10 minutes", "1 per 2 hours". */
 export function rateText(rate: SimRate): string {
   const w = rate.windowS;
@@ -239,11 +307,15 @@ export function limitsDescription(limits: SimLimits): string[] {
   return [
     `Randomize election: at most ${rateText(limits.randomizePerClient)} from you, ` +
       `${rateText(limits.randomizeGlobal)} in total.`,
-    `Starting any job (randomize, registration): at most ` +
+    `Starting any job (randomize, registration, voting, closing): at most ` +
       `${rateText(limits.jobsPerClient)} from you. One job runs at a time for everyone.`,
     `Become a registrar or election admin: at most ${rateText(limits.grantsPerClient)} from ` +
       `you, ${rateText(limits.grantsGlobal)} in total, and ${limits.grantsTotal} ever until the ` +
       `demo is reset.`,
+    `Simulate voting: at most ${rateText(limits.votePerClient)} from you, ` +
+      `${rateText(limits.voteGlobal)} in total.`,
+    `Close voting: at most ${rateText(limits.closePerClient)} from you, ` +
+      `${rateText(limits.closeGlobal)} in total.`,
     `Fetching your own enrollment code: at most ${rateText(limits.myCodePerClient)} from you.`,
     `Status refreshes: at most ${rateText(limits.statusPerClient)} from you.`,
     `Each new simulated election closes the previous simulator election; trustee key files are ` +

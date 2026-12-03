@@ -8,6 +8,7 @@ export type { SimLog, SimLogLevel } from './log.js';
 export { SimJobError } from './errors.js';
 export type { SimErrorCode } from './errors.js';
 export {
+  drawChoice,
   drawIncludeOptional,
   drawPopularity,
   LEADER_SHARE,
@@ -25,19 +26,25 @@ export {
   SIM_GRANTS_FILE_FORMAT,
   SIM_STATE_FORMAT,
   SIM_VOTERS_FORMAT,
+  SIM_VOTES_FORMAT,
   SimDataError,
   SimElectionFileSchema,
   SimGrantsFileSchema,
   SimStateFileSchema,
   SimStore,
   SimVotersFileSchema,
+  SimVotesFileSchema,
   writeJsonAtomic,
 } from './store.js';
 export type {
   SimElectionFile,
   SimGrantsFile,
   SimStateFile,
+  SimVoteEntry,
   SimVoter,
   SimVotersFile,
+  SimVotesFile,
 } from './store.js';
+export type { RunVoteFn } from './context.js';
+export { toStatusV3 } from './status-v3.js';
 export { SIM_BODY_LIMIT } from './server.js';

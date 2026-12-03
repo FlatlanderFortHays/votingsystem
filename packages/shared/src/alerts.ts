@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SignedConfirmationSchema } from './confirmation.js';
 import {
   AliasSchema,
   B64u32Schema,
@@ -103,6 +104,29 @@ export const AlertBodySchema = z.discriminatedUnion('kind', [
     seq: SeqSchema,
     tcStored: B64u32Schema,
     tcSubmitted: B64u32Schema,
+  }),
+  // A voter's browser reported a provable confirmation mismatch (POST /alerts/mismatch): `confirmation`
+  // is validly signed by `peer` (another tier of the county), is about the same (election, county,
+  // alias, seq), and names another tc than `tcCast`, the one this observer holds. The two tiers
+  // disagree: the peer lied, or the voter's key signed two ballots sent to different tiers.
+  z.strictObject({
+    kind: z.literal('confirmation_mismatch'),
+    ...AlertBase,
+    peer: TierIdSchema,
+    alias: AliasSchema,
+    seq: SeqSchema,
+    tcCast: B64u32Schema,
+    confirmation: SignedConfirmationSchema,
+  }),
+  // This observer's OWN stored ballot row no longer matches its tracking code: the stored request
+  // does not hash to the tc column, or its fields differ from the row's (THREAT_MODEL S03; found by
+  // a re-vote, Check my vote or the reconciler's own-row sweep). `alias`, `seq`, `tc` are the row's.
+  z.strictObject({
+    kind: z.literal('stored_ballot_invalid'),
+    ...AlertBase,
+    alias: AliasSchema,
+    seq: SeqSchema,
+    tc: B64u32Schema,
   }),
 ]);
 

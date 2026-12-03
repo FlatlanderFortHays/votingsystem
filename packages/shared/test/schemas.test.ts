@@ -16,6 +16,8 @@ import {
   BoardHeadSchema,
   BoardPageSchema,
   BoardQuerySchema,
+  RosterCredentialSchema,
+  RosterEntryWireSchema,
   CastRequestSchema,
   CiphertextSchema,
   ConfirmationSchema,
@@ -175,6 +177,34 @@ const alerts = {
     tcStored: K,
     tcSubmitted: K2,
   },
+  confirmation_mismatch: {
+    kind: 'confirmation_mismatch',
+    ...alertBase,
+    peer: 'aurora',
+    alias: ALIAS,
+    seq: 1,
+    tcCast: K,
+    confirmation: {
+      confirmation: {
+        tier: 'aurora',
+        electionId: 'demo-2026',
+        countyId: 'pine',
+        alias: ALIAS,
+        seq: 1,
+        tc: K2,
+        boardSeq: 9,
+        receivedAt: T0,
+      },
+      signature: SIG,
+    },
+  },
+  stored_ballot_invalid: {
+    kind: 'stored_ballot_invalid',
+    ...alertBase,
+    alias: ALIAS,
+    seq: 2,
+    tc: K,
+  },
 };
 const credential = { credentialId: 'abc', publicKey: 'pQECAyYgASFY', algorithm: -7 };
 const boardBodies: Record<BoardEntryType, unknown> = {
@@ -215,6 +245,7 @@ const boardBodies: Record<BoardEntryType, unknown> = {
     countyId: 'pine',
     contests: [{ contestId: 'sheriff-pine', options: [{ optionId: 'spruce', count: 3 }] }],
   },
+  alias_links_deleted: { electionId: 'demo-2026', countyId: 'pine', deleted: 12, at: T1 },
 };
 const wireEntry = (entryType: BoardEntryType, body: unknown) => ({
   seq: 1,
@@ -416,6 +447,22 @@ describe('alerts', () => {
     }
   });
 
+  test('confirmation_mismatch carries a signed confirmation as evidence', () => {
+    const body = alerts.confirmation_mismatch;
+    assert.equal(
+      AlertBodySchema.safeParse({ ...body, confirmation: { ...body.confirmation, signature: 'x' } })
+        .success,
+      false,
+    );
+    assert.equal(
+      AlertBodySchema.safeParse({ ...body, confirmation: body.confirmation.confirmation }).success,
+      false,
+    );
+    const withoutTc: Record<string, unknown> = { ...body };
+    delete withoutTc.tcCast;
+    assert.equal(AlertBodySchema.safeParse(withoutTc).success, false);
+  });
+
   test('unknown kind fails; fields of another kind fail', () => {
     assert.equal(
       AlertBodySchema.safeParse({ ...alerts.extra_ballot, kind: 'lost_ballot' }).success,
@@ -472,6 +519,35 @@ describe('board entries', () => {
       BoardEntryWireSchema.safeParse({ ...wireEntry('ballot_cast', {}), entryType: 'nope' })
         .success,
       false,
+    );
+  });
+
+  test('alias_links_deleted: counts only, strict', () => {
+    const body = boardBodies.alias_links_deleted as Record<string, unknown>;
+    assert.equal(validateBoardBody('alias_links_deleted', { ...body, deleted: -1 }).ok, false);
+    assert.equal(validateBoardBody('alias_links_deleted', { ...body, alias: ALIAS }).ok, false);
+    assert.equal(validateBoardBody('alias_links_deleted', { ...body, at: 'now' }).ok, false);
+  });
+
+  test('roster_entry: RosterEntryWireSchema and RosterCredentialSchema', () => {
+    assert.ok(RosterCredentialSchema.safeParse(credential).success);
+    assert.equal(RosterCredentialSchema.safeParse({ ...credential, extra: 1 }).success, false);
+    const entry = wireEntry('roster_entry', boardBodies.roster_entry);
+    assert.ok(RosterEntryWireSchema.safeParse(entry).success);
+    assert.equal(
+      RosterEntryWireSchema.safeParse(wireEntry('ballot_cast', boardBodies.ballot_cast)).success,
+      false,
+    );
+    const body = boardBodies.roster_entry as { credentials: unknown[] };
+    assert.equal(
+      validateBoardBody('roster_entry', { ...body, credentials: [] }).ok,
+      false,
+      'at least one credential',
+    );
+    assert.equal(
+      validateBoardBody('roster_entry', { ...body, credentials: Array(11).fill(credential) }).ok,
+      false,
+      'at most ten credentials',
     );
   });
 

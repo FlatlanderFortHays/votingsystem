@@ -19,3 +19,5 @@ export * from './template.js';
 export * from './counts.js';
 export * from './sim.js';
 export * from './host.js';
+export * from './voting.js';
+export * from './log-redact.js';

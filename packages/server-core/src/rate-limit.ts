@@ -43,6 +43,14 @@ export const RATE_LIMITS = {
   // Registrar writes that add rows for good (an enrollment code or a recovery: enrollment_codes
   // and application_events have no DELETE): per client and per registrar account.
   registrarCode: { max: 20, windowMs: 600_000 },
+  // Phase 4b voting (spec 4.2, 8). Every request counts, refused ones included.
+  myBallot: { max: 60, windowMs: 600_000 }, // also per voter account
+  votingKey: { max: 10, windowMs: 600_000 }, // also per voter account
+  cast: { max: 30, windowMs: 600_000 },
+  spoiled: { max: 20, windowMs: 600_000 },
+  mismatch: { max: 10, windowMs: 600_000 },
+  ballotCheck: { max: 120, windowMs: 60_000 },
+  roster: { max: 30, windowMs: 60_000 },
 } as const satisfies Record<string, RateLimitRule>;
 
 /**
@@ -53,6 +61,11 @@ export const VISITOR_TOTAL_LIMITS = {
   apply: { max: 60, windowMs: 600_000 }, // per county
   electionCreate: { max: 20, windowMs: 3_600_000 },
   registrarCode: { max: 200, windowMs: 600_000 }, // per county
+  // Phase 4b: VisitorBudget buckets that count only rows actually stored (spec 4.2).
+  votingKey: { max: 200, windowMs: 600_000 }, // per county
+  cast: { max: 300, windowMs: 600_000 }, // per county, at every tier
+  spoiled: { max: 200, windowMs: 600_000 }, // per county
+  mismatch: { max: 50, windowMs: 600_000 }, // per tier
 } as const satisfies Record<string, RateLimitRule>;
 
 export function scaledRule(rule: RateLimitRule, multiplier: number): RateLimitRule {
@@ -226,4 +239,46 @@ export function enforceSubjectRateLimit(
   const { allowed, retryAfterMs } = limiter.hit({ key: subject, class: client.class });
   if (allowed) return;
   throw rateLimitedError(retryAfterMs);
+}
+
+/**
+ * A bucket every production visitor shares, per key (e.g. a county id), counting only what was
+ * actually stored (spec 4.2): `check` before the work refuses once the key's bucket is spent and
+ * counts nothing; `spend` after a stored row counts one. A refused or replayed request therefore
+ * spends nothing, because the budget's purpose is to bound storage; the per-client limits count
+ * every request. Peek-then-spend may overshoot by the number of concurrent requests. A no-op for
+ * local clients and in dev web mode.
+ */
+export class VisitorBudget {
+  private readonly limiter: RateLimiter;
+  private readonly webMode: 'dev' | 'production';
+
+  constructor(
+    rule: RateLimitRule,
+    env: Pick<ServerEnv, 'rateLimitMultiplier' | 'webMode'>,
+    o: { now?: () => number } = {},
+  ) {
+    this.limiter = new RateLimiter(
+      scaledRule(rule, env.rateLimitMultiplier),
+      o.now !== undefined ? { now: o.now } : {},
+    );
+    this.webMode = env.webMode;
+  }
+
+  private applies(request: FastifyRequest): boolean {
+    return isPublicVisitor(request, this.webMode);
+  }
+
+  /** Throws rateLimitedError when this key's bucket (all visitors together) is spent. Counts nothing. */
+  check(request: FastifyRequest, key: string): void {
+    if (!this.applies(request)) return;
+    const { allowed, retryAfterMs } = this.limiter.peek(key);
+    if (!allowed) throw rateLimitedError(retryAfterMs);
+  }
+
+  /** Counts one stored row against the key's bucket. */
+  spend(request: FastifyRequest, key: string): void {
+    if (!this.applies(request)) return;
+    this.limiter.hit(key);
+  }
 }

@@ -16,7 +16,7 @@ import {
   OPEN_ELECTIONS_POLL_MS,
   openElectionCandidates,
   VOTE_BUTTON_LABEL,
-  VOTE_NOT_BUILT_NOTE,
+  VOTE_NOTE,
   verifyOpenElection,
   type OpenElection,
 } from '../src/lib/voter.js';
@@ -190,7 +190,11 @@ describe('countyLine', () => {
 
   it('has the Vote button texts', () => {
     assert.equal(VOTE_BUTTON_LABEL, 'Vote in this election');
-    assert.match(VOTE_NOT_BUILT_NOTE, /^Casting a ballot is the next part being built\./);
+    assert.equal(
+      VOTE_NOTE,
+      'Your ballot is encrypted in this browser and sent to your county, state and federal ' +
+        'servers at once.',
+    );
     assert.equal(OPEN_ELECTIONS_POLL_MS, 15_000);
   });
 });

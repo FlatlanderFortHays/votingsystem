@@ -883,6 +883,89 @@ describe('election follow loop', { skip: underHarness() ? false : 'run through n
     assert.equal(rows[0].n, 3, 'nothing applied');
   });
 
+  it('onRecordApplied runs once per applied record, inside the apply transaction (Phase 4b)', async () => {
+    const f = await fresh('county');
+    const s = sim().advanceTo('OPEN');
+    serve(s.detail());
+    const seen: [string, number, number][] = [];
+    const r = await runElectionSync({
+      ctx: f.ctx,
+      peers: f.ctx.peers,
+      onRecordApplied: async (client, signed) => {
+        // Inside the transaction: the record just applied is visible on this client only.
+        const { rows } = await client.query<{ n: number }>(
+          'SELECT count(*)::int AS n FROM election_records WHERE election_id = $1',
+          [signed.record.electionId],
+        );
+        const outside = await f.pool.query<{ n: number }>(
+          'SELECT count(*)::int AS n FROM election_records WHERE election_id = $1',
+          [signed.record.electionId],
+        );
+        seen.push([signed.record.to, rows[0]!.n, outside.rows[0]!.n]);
+      },
+    });
+    assert.deepEqual(r.refused, []);
+    assert.deepEqual(seen, [
+      ['DRAFT', 1, 0],
+      ['KEY_CEREMONY', 2, 0],
+      ['OPEN', 3, 0],
+    ]);
+    // Nothing new: the hook does not run again.
+    seen.length = 0;
+    await runElectionSync({
+      ctx: f.ctx,
+      peers: f.ctx.peers,
+      onRecordApplied: async (_c, signed) => {
+        seen.push([signed.record.to, 0, 0]);
+      },
+    });
+    assert.deepEqual(seen, []);
+  });
+
+  it('a throwing onRecordApplied rolls the whole apply back; the next pass applies it', async () => {
+    const f = await fresh('county');
+    const s = sim().advanceTo('OPEN');
+    serve(s.detail());
+    await assert.rejects(
+      runElectionSync({
+        ctx: f.ctx,
+        peers: f.ctx.peers,
+        onRecordApplied: async (_client, signed) => {
+          if (signed.record.to === 'OPEN') throw new Error('hook failed');
+        },
+      }),
+      /hook failed/,
+    );
+    assert.deepEqual(await lifecycleCounts(f.pool), {
+      board: 0,
+      records: 0,
+      manifests: 0,
+      states: 0,
+    });
+    assert.ok(errorLogs(f.logs).some((l) => l.message === 'election sync: apply failed'));
+    const again = await runElectionSync({
+      ctx: f.ctx,
+      peers: f.ctx.peers,
+      onRecordApplied: async () => undefined,
+    });
+    assert.equal(again.applied[0]?.state, 'OPEN');
+    assert.equal(await stateOf(f), 'OPEN');
+  });
+
+  it('createElectionFollowExtension passes onRecordApplied to its loop', async () => {
+    const f = await fresh('county');
+    serve(sim().advanceTo('DRAFT').detail());
+    const seen: string[] = [];
+    const ext = createElectionFollowExtension(f.ctx, {
+      onRecordApplied: async (_c, signed) => {
+        seen.push(signed.record.to);
+      },
+    });
+    await ext.runOnce?.();
+    await ext.stop?.();
+    assert.deepEqual(seen, ['DRAFT']);
+  });
+
   it('a config without every tier key cannot verify a manifest (config_incomplete)', async () => {
     const f = await fresh('state', { cfg: withPublicKeys(cfg, { harbor: null }) });
     serve(sim().advanceTo('OPEN').detail());

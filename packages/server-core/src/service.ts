@@ -29,6 +29,8 @@ export interface RunTierServiceOptions {
   /** Runs with the owner pool right after migrations (e.g. the state DMV seed). */
   afterMigrations?: AfterMigrationsHook;
   now?: () => Date;
+  /** Where the app logger writes (default stdout); the e2e log scan passes a capturing stream. */
+  logStream?: { write(chunk: string): void };
 }
 
 export interface TierServiceHandle {
@@ -167,7 +169,10 @@ export async function runTierService(
       pool: appPool,
       board,
       reconciler,
-      logger: { level: env.logLevel },
+      logger:
+        options.logStream !== undefined
+          ? { level: env.logLevel, stream: options.logStream }
+          : { level: env.logLevel },
       webMode: env.webMode,
       extensions,
     });

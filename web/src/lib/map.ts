@@ -202,6 +202,131 @@ export function registeredColouring(counts: readonly RegisteredCounts[] | null):
   };
 }
 
+// ---- turnout (Phase 4b) ----
+
+export interface TurnoutCounts {
+  countyId: string;
+  /** Ballots (aliases with at least one ballot) for the election, as each tier counts them. */
+  ballots: { county: number | null; state: number | null; federal: number | null };
+  /** Registered voters: the state's registry count, else the county's own. */
+  registered: number | null;
+}
+
+/**
+ * Ballots and registered voters per county from the tiers' GET /counts?election= answers (keyed by
+ * tier id; a missing tier is unreachable). Only counts: per-team numbers stay sealed (DESIGN 11.1).
+ */
+export function turnoutCounts(
+  cfg: JurisdictionsConfig,
+  answers: ReadonlyMap<string, TierCounts>,
+): TurnoutCounts[] {
+  const row = (tierId: string, countyId: string) => {
+    const answer = answers.get(tierId);
+    if (answer === undefined || answer.tier !== tierId) return undefined;
+    return answer.counties.find((c) => c.countyId === countyId);
+  };
+  return listCounties(cfg).map((c) => {
+    const county = row(c.id, c.id);
+    const state = row(c.stateId, c.id);
+    const federal = row(cfg.federal.id, c.id);
+    return {
+      countyId: c.id,
+      ballots: {
+        county: county?.ballotCount ?? null,
+        state: state?.ballotCount ?? null,
+        federal: federal?.ballotCount ?? null,
+      },
+      registered: state?.registeredVoters ?? county?.registeredVoters ?? null,
+    };
+  });
+}
+
+/** The ballots the map uses: the county's count, else the state's, else federal's. */
+export function turnoutBallots(t: TurnoutCounts): number | null {
+  return t.ballots.county ?? t.ballots.state ?? t.ballots.federal;
+}
+
+/** Ballots / registered voters (null when either is unknown or nobody is registered). */
+export function turnoutValue(t: TurnoutCounts): number | null {
+  const ballots = turnoutBallots(t);
+  if (ballots === null || t.registered === null || t.registered === 0) return null;
+  return ballots / t.registered;
+}
+
+export const TURNOUT_LEGEND: readonly MapLegendItem[] = [
+  { key: 'n0', label: '0%' },
+  { key: 'n1', label: '1–20%' },
+  { key: 'n2', label: '21–40%' },
+  { key: 'n3', label: '41–60%' },
+  { key: 'n4', label: '61–80%' },
+  { key: 'n5', label: '81% and more' },
+];
+
+/** The bucket of a turnout ratio: n0 = 0, n1 (0, 20%], n2 .. n4 by 20%, n5 above 80%. */
+export function turnoutKey(value: number | null): string {
+  if (value === null) return NO_DATA.key;
+  if (value <= 0) return 'n0';
+  if (value <= 0.2) return 'n1';
+  if (value <= 0.4) return 'n2';
+  if (value <= 0.6) return 'n3';
+  if (value <= 0.8) return 'n4';
+  return 'n5';
+}
+
+/** "42%"; "under 1%" for a small non-zero turnout. */
+export function percentText(value: number): string {
+  if (value > 0 && value < 0.005) return 'under 1%';
+  return `${Math.round(value * 100)}%`;
+}
+
+/** "42% turnout (55 ballots, 130 registered voters)". */
+export function turnoutText(t: TurnoutCounts): string {
+  const value = turnoutValue(t);
+  const ballots = turnoutBallots(t);
+  if (value === null || ballots === null || t.registered === null) {
+    if (ballots !== null) return `${plural(ballots, 'ballot', 'ballots')}, no registered count`;
+    return 'no data';
+  }
+  const counts = `${plural(ballots, 'ballot', 'ballots')}, ${registeredText(t.registered)}`;
+  if (value > 1) {
+    return `more ballots than registered voters (${percentText(value)}: ${counts})`;
+  }
+  return `${percentText(value)} turnout (${counts})`;
+}
+
+/** The home page colouring once an election is open or later: turnout per county. */
+export function turnoutColouring(counts: readonly TurnoutCounts[] | null): MapColouring {
+  if (counts === null) return noDataColouring('Turnout');
+  const byId = new Map(counts.map((c) => [c.countyId, c]));
+  const legend: MapLegendItem[] = [...TURNOUT_LEGEND];
+  if (counts.some((c) => turnoutValue(c) === null)) legend.push(NO_DATA);
+  const num = (n: number | null | undefined): string =>
+    n === null || n === undefined ? '–' : n.toLocaleString('en-US');
+  return {
+    title: 'Turnout',
+    legend,
+    cell: (countyId) => {
+      const t = byId.get(countyId);
+      if (t === undefined) return { key: NO_DATA.key, text: 'no data' };
+      return { key: turnoutKey(turnoutValue(t)), text: turnoutText(t) };
+    },
+    columns: [
+      { header: 'County ballots', value: (id) => num(byId.get(id)?.ballots.county) },
+      { header: 'State ballots', value: (id) => num(byId.get(id)?.ballots.state) },
+      { header: 'Federal ballots', value: (id) => num(byId.get(id)?.ballots.federal) },
+      { header: 'Registered (state registry)', value: (id) => num(byId.get(id)?.registered) },
+      {
+        header: 'Turnout',
+        value: (id) => {
+          const t = byId.get(id);
+          const v = t === undefined ? null : turnoutValue(t);
+          return v === null ? '–' : percentText(v);
+        },
+      },
+    ],
+  };
+}
+
 // ---- tier status (the /election page) ----
 
 /**

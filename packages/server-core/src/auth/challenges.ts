@@ -3,7 +3,9 @@
 import type { PoolClient, Queryable } from '../db.js';
 import { newChallenge, newId } from './tokens.js';
 
-export type ChallengeFlow = 'register' | 'login';
+// 'voting_key' (Phase 4b): the per-election voting passkey ceremony at a county; bound to the
+// session and the election, never to an alias.
+export type ChallengeFlow = 'register' | 'login' | 'voting_key';
 
 /** Expired challenges older than this are deleted opportunistically. */
 export const CHALLENGE_RETENTION_MS = 3_600_000;
@@ -15,6 +17,7 @@ export interface ConsumedChallenge {
   principalId: string | null;
   enrollmentCodeId: string | null;
   sessionId: string | null;
+  electionId: string | null;
 }
 
 export async function deleteStaleChallenges(q: Queryable, now: Date): Promise<void> {
@@ -42,11 +45,27 @@ export async function deleteOpenRegisterChallenges(
   );
 }
 
+/**
+ * Deletes this session's open (unused) voting_key challenges, so a session holds at most one
+ * outstanding voting-key ceremony.
+ */
+export async function deleteOpenVotingKeyChallenges(
+  q: Queryable,
+  sessionId: string,
+): Promise<void> {
+  await q.query(
+    "DELETE FROM webauthn_challenges WHERE session_id = $1 AND flow = 'voting_key' AND used_at IS NULL",
+    [sessionId],
+  );
+}
+
 export interface NewChallengeInput {
   flow: ChallengeFlow;
   principalId?: string;
   enrollmentCodeId?: string;
   sessionId?: string;
+  /** voting_key only (required there). */
+  electionId?: string;
   now: Date;
   ttlMs: number;
 }
@@ -58,7 +77,7 @@ export async function insertChallenge(
   const id = newId();
   const challenge = newChallenge();
   await client.query(
-    'INSERT INTO webauthn_challenges (id, flow, challenge, principal_id, enrollment_code_id, session_id, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+    'INSERT INTO webauthn_challenges (id, flow, challenge, principal_id, enrollment_code_id, session_id, created_at, expires_at, election_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
     [
       id,
       input.flow,
@@ -68,6 +87,7 @@ export async function insertChallenge(
       input.sessionId ?? null,
       input.now,
       new Date(input.now.getTime() + input.ttlMs),
+      input.electionId ?? null,
     ],
   );
   return { id, challenge };
@@ -91,10 +111,11 @@ export async function consumeChallenge(
     principal_id: string | null;
     enrollment_code_id: string | null;
     session_id: string | null;
+    election_id: string | null;
   }>(
     `UPDATE webauthn_challenges SET used_at = $3
       WHERE id = $1 AND flow = $2 AND used_at IS NULL AND expires_at > $3
-      RETURNING id, flow, challenge, principal_id, enrollment_code_id, session_id`,
+      RETURNING id, flow, challenge, principal_id, enrollment_code_id, session_id, election_id`,
     [id, flow, now],
   );
   const row = rows[0];
@@ -106,5 +127,6 @@ export async function consumeChallenge(
     principalId: row.principal_id,
     enrollmentCodeId: row.enrollment_code_id,
     sessionId: row.session_id,
+    electionId: row.election_id,
   };
 }

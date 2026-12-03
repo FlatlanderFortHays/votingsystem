@@ -1,13 +1,13 @@
 // The test-controls panel (DESIGN 15, 20; hosting spec 5.3), under Manage Election -> Dev options
 // (site restructure A7.3): drives the simulator. Locally it is the one `npm run demo` starts
 // (through the Vite /sim proxy); on the public site, built with VITE_VS_API_ORIGIN, the hosted
-// demo's shared public simulator at <apiOrigin>/sim. Says "Connecting" until GET /sim/status
-// answers; on a failure it says the simulator is not answering (or, for an answer that fails the
+// demo's shared public simulator at <apiOrigin>/sim. Says "Connecting" until GET /sim/status/v4
+// answers (Phase 4b; GET /sim/status stays the v3 document for older sites); on a failure it says the simulator is not answering (or, for an answer that fails the
 // shared schema, that it runs another version than this site) and retries every 10 s (a 429 keeps
 // the last status on screen with a "refresh paused" note instead). Polls every second while a job
 // runs, else every 5 s, and only while the page is visible. The job buttons come from SIM_ACTIONS
-// (4b/5 add voting, closing, counting and cheating there); the Simulated registrar block shows the
-// automatic approvals (counts only). "Become a registrar" and "Become election admin" show a
+// (Phase 4b: Simulate voting, and Close voting behind a confirmation; Phase 5 adds counting and
+// cheating there); the voting summary and the Simulated registrar block show counts only. "Become a registrar" and "Become election admin" show a
 // one-time bootstrap code once: it lives only in this component's state (never in a URL, storage
 // or a log) and is gone when the panel unmounts.
 import { useId, useMemo, useRef, useState } from 'react';
@@ -21,6 +21,7 @@ import {
 import { useApp } from '../app-context.js';
 import {
   Alert,
+  ConfirmDialog,
   CopyButton,
   CountySelect,
   NotDeployedNotice,
@@ -34,9 +35,11 @@ import {
   actionsEnabled,
   afterStatusFailure,
   autoApproveText,
+  closeConfirmText,
   createSimClient,
   grantNextSteps,
   jobProgressText,
+  jobResultText,
   jobRunning,
   limitsDescription,
   parseScale,
@@ -203,6 +206,7 @@ function PanelBody({
   const id = useId();
   const [scale, setScale] = useState('');
   const [busy, setBusy] = useState<SimAction | null>(null);
+  const [confirming, setConfirming] = useState<SimAction | null>(null);
   const enabled = actionsEnabled(status) && busy === null;
   const registrarsReady = status.setup.registrars.filter((r) => r.ready).length;
   const countyNames = new Map(listCounties(cfg).map((c) => [c.id, c.name]));
@@ -273,7 +277,7 @@ function PanelBody({
                 disabled={!enabled}
                 aria-busy={busy === a.action}
                 aria-describedby={`${id}-${a.action}`}
-                onClick={() => void run(a.action)}
+                onClick={() => (a.confirm ? setConfirming(a.action) : void run(a.action))}
               >
                 {busy === a.action ? 'Starting…' : a.label}
               </button>
@@ -297,6 +301,20 @@ function PanelBody({
           </li>
         ))}
       </ul>
+      <ConfirmDialog
+        open={confirming !== null}
+        title="Close voting?"
+        confirmLabel="Close voting"
+        onCancel={() => setConfirming(null)}
+        onConfirm={() => {
+          const action = confirming;
+          setConfirming(null);
+          if (action !== null) void run(action);
+        }}
+      >
+        <p>{closeConfirmText(status.election?.electionId ?? null)}</p>
+        <p className="hint">This cannot be undone.</p>
+      </ConfirmDialog>
       {!status.ready && (
         <div className="alert alert-warning">
           <p>
@@ -333,6 +351,8 @@ function PanelBody({
           </span>
         </p>
       )}
+
+      {status.voting !== null && <VotingSummary voting={status.voting} />}
 
       {status.codesWaiting > 0 && (
         <p className="hint">
@@ -509,8 +529,45 @@ function AutoApproveView({ autoApprove }: { autoApprove: SimAutoApprove }) {
   );
 }
 
+/** Simulate voting's progress for the newest simulator election: counts per county only. */
+function VotingSummary({ voting }: { voting: NonNullable<SimStatus['voting']> }) {
+  const { cfg } = useApp();
+  const names = new Map(listCounties(cfg).map((c) => [c.id, c.name]));
+  const voted = voting.counties.reduce((n, c) => n + c.voted, 0);
+  const target = voting.counties.reduce((n, c) => n + c.target, 0);
+  return (
+    <details className="sim-voters">
+      <summary>
+        Simulated voting in <span className="mono">{voting.electionId}</span>: {voted} of {target}{' '}
+        selected voters have voted
+      </summary>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th scope="col">County</th>
+              <th scope="col">Selected (turnout)</th>
+              <th scope="col">Voted (confirmed at all 3)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {voting.counties.map((c) => (
+              <tr key={c.countyId}>
+                <th scope="row">{names.get(c.countyId) ?? c.countyId}</th>
+                <td>{c.target}</td>
+                <td>{c.voted}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  );
+}
+
 function JobView({ job }: { job: SimJobView }) {
   const progress = jobProgressText(job);
+  const result = jobResultText(job);
   const stateLabel =
     job.state === 'running' ? 'Running' : job.state === 'succeeded' ? 'Done' : 'Failed';
   return (
@@ -540,6 +597,7 @@ function JobView({ job }: { job: SimJobView }) {
           {progress}
         </p>
       )}
+      {result !== null && <p className="hint">{result}</p>}
       {job.error !== null && (
         <p className="field-error">
           {job.error.message} <span className="mono">({job.error.code})</span>

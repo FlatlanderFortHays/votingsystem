@@ -9,6 +9,9 @@ runs the S21 and S22 checks before it opens anything. The hosting phase (2026-12
 demo on the public site with open test controls, which added adversary A9, scenarios S26–S31 and
 residual risks R-17 to R-20. The site restructure (2026-12-02) added the automatic simulated
 registrar and the "already registered" hand-off to sign-in: scenario S32 and residual risk R-21.
+Phase 4b (2026-12-03) built voting: S04–S09 and S24 are now tested (the browser side of S05
+included), S13 partly (the re-vote override; vote notices are not built), and S03's tracking-code
+recompute is implemented. It added scenarios S33–S39 and residual risks R-22 to R-24.
 This document defines what "more secure than mail-in
 voting" means for this project, and how the simulator checks it. Design details are in [DESIGN.md](DESIGN.md),
 and sources ([R#]) are in [REFERENCES.md](REFERENCES.md).
@@ -22,8 +25,10 @@ the baseline throughout.
 than postal mail-in voting, and the simulator shows it by running the listed attacks.
 
 **Anonymity claim:** no single office, and no group of government offices, can learn how anyone
-voted, and once polls close nothing links a ballot to a voter. The county knows only *that* a voter
-took part, as a poll book does today.
+voted, and once polls close no table links a ballot to a voter. The county knows only *that* a
+voter took part, as a poll book does today. Timestamps that outlive close can still let an insider
+match a voter to their alias, and so to their encrypted ballot, when few people act at once (R-24);
+how they voted stays secret.
 
 **Not claimed:**
 - that this design is safe for real elections (see [R1][R12], and the deployed systems analysed in [R10][R11][R17][R23]);
@@ -98,17 +103,17 @@ regresses. **Must** scenarios are needed for the walkthrough (DESIGN §18).
 |---|---|---|---|---|---|
 | S01 | Must | A tier inserts a ballot with no valid passkey signature (DB superuser) | **Detected**, tally blocked | reconciler (extra at one tier), verifier | alert names the county and `tc` within about 50 s (30 s grace + 2 × 10 s interval, DESIGN §11.2); certification refused |
 | S02 | Must | A tier confirms a ballot, then deletes it (trigger disabled) | **Detected** | reconciler; the voter's receipt holds that tier's signed confirmation | alert within about 50 s; Check my vote shows the tier as missing |
-| S03 | Must | Insider edits a stored ballot's ciphertext in SQL | **Detected** | `tc` recompute fails; reconciler hash mismatch; board chain check | alert names the `tc`; chain verification fails at that tier |
-| S04 | Must | A tier returns a confirmation with a different `tc` | **Detected at cast time** | browser check (DESIGN §10.4) | that line shows red Mismatch; no "confirmed across all 3" |
-| S05 | Must | One tier is down during casting | **No loss** | browser retry (and catch-up, Should) | Retrying… until restart, then all 3 Confirmed; counts match; no ballot alert (a returning tier gets a full grace period), but an outage over 5 min is recorded as `peer_unreachable` |
-| S06 | Must | Malformed ballot: 2 for one option, or two selections in a contest | **Blocked** at all 3 | 0-or-1 and contest proofs | 400 from every tier; counts unchanged |
-| S07 | Must | Replay of an accepted cast request | **No effect** | idempotent intake | same confirmation returned; count unchanged |
-| S08 | Must | Cast request re-pointed at another county, election or alias | **Blocked** | the passkey challenge binds election, alias, seq and `tc` | WebAuthn verification fails at every tier |
-| S09 | Must | Voter submits a second ballot with the same `seq` | **Blocked** + alert | `(alias, seq)` rule | 409 plus an equivocation alert; first ballot stands |
-| S10 | Must | Same person registers in two states (Aurora and Borealis in the test fixture) | **Detected** | federal fingerprint match | both registrations `pending_review` (`cross_state_match`); the first county's unused enrollment code is superseded; rosters (built with voting) take only `registered` voters. Tested: e2e 5, federal and state tests |
+| S03 | Must | Insider edits a stored ballot's ciphertext in SQL | **Detected** | the `tc` recomputed from the stored request (built in Phase 4b): before a re-vote subtracts it, in Check my vote and the alias lookup, which refuse to serve it, and in the reconciler's sweep of its own rows (DESIGN §10.3, §11.2); reconciler hash mismatch; board chain check | a `stored_ballot_invalid` alert names the `tc`; chain verification fails at that tier. Tested (the recompute): server stored-ballot tests |
+| S04 | Must | A tier returns a confirmation with a different `tc` | **Detected at cast time** | browser check against the tier's pinned key and its own `tc` (DESIGN §10.4); a provable report to the tiers that confirmed records a `confirmation_mismatch` alert | that line shows red Mismatch; no "confirmed across all 3". Tested: voting-client cast tests (a wrong `tc`, a bad signature, a malformed answer), voting e2e 11 (mismatch reports) |
+| S05 | Must | One tier is down during casting | **No loss** | browser retry with the same bytes; the client re-sends a ballot one tier missed (S39); the tier-to-tier catch-up (Should) is not built | Retrying… until restart, then all 3 Confirmed; counts match; no ballot alert (a returning tier gets a full grace period), but an outage over 5 min is recorded as `peer_unreachable`. Tested (the browser side): voting-client cast retry tests (503 twice, then confirmed with the same bytes), voting e2e 12 (federal down while a voting key is made: 503 `roster_not_stored`, then the push loop stores it). A tier stopped during a real cast is still a manual check |
+| S06 | Must | Malformed ballot: 2 for one option, or two selections in a contest | **Blocked** at all 3 | 0-or-1 and contest proofs | 400 from every tier; counts unchanged. Tested: voting e2e 8 (a bad proof and a wrong style refused identically at all three), intake tests, crypto proof tests |
+| S07 | Must | Replay of an accepted cast request | **No effect** | idempotent intake | same confirmation returned, byte for byte; count unchanged. Tested: voting e2e 5, intake tests |
+| S08 | Must | Cast request re-pointed at another county, election or alias | **Blocked** | the passkey challenge binds election, alias, seq and `tc`; the proofs bind county and alias; the roster binds the key to one alias | refused at every tier, with the same code wherever the tier holds the county (`not_in_roster`, `credential_not_active`, `assertion_invalid` or `proof_invalid`, depending on what was changed; a tier that doesn't hold the county answers `county_not_in_scope`). Tested: voting e2e 8 |
+| S09 | Must | Voter submits a second ballot with the same `seq` | **Blocked** + alert | `(alias, seq)` rule | 409 `equivocation` plus one equivocation alert per tier; first ballot stands. Tested: voting e2e 6, intake and concurrency tests |
+| S10 | Must | Same person registers in two states (Aurora and Borealis in the test fixture) | **Detected** | federal fingerprint match | both registrations `pending_review` (`cross_state_match`); the first county's unused enrollment code is superseded; only a `registered` voter gets an alias. Tested: e2e 5, federal and state tests |
 | S11 | Must | Same person registers twice in one state | **Blocked** | state dedup | second application rejected (`already_registered`, same licence). Same name and birth date with a different licence is held as `pending_review` instead. Tested: e2e 3 and 4, state registry tests |
 | S12 | Must | Device malware flips selections; voters audit with probability p | **Detected** at the expected rate | Benaloh audit | measured detection rate within the confidence interval of `1 − (1−p)^k` |
-| S13 | Should | A stolen passkey casts a ballot | **Detected + overridden** | vote notice, re-vote | final tally has the real voter's choice; notice sent |
+| S13 | Should | A stolen passkey casts a ballot | **Detected + overridden** | vote notice (not built), re-vote | final tally has the real voter's choice; notice sent. Tested in part: the re-vote supersedes the earlier ballot at all three tiers and the totals hold only the active ballots (voting e2e 10) |
 | S14 | Must (Phase 5) | A county pads its roster with fake aliases | **Detected** | roster size vs state registry count | alert at the state; the county is flagged on the map (DESIGN §11.4) |
 | S15 | Must | Rogue trustee key with no valid proof of knowledge | **Blocked** | PoK check at upload, and again in the manifest by every tier, the browser and `trustee:check` | key rejected; ceremony can't finish. A rogue key `K' − ΣK_j` with a copied proof, the identity key, a key proven for another election or trustee, and a manifest carrying a rogue key are all refused. Tested: election e2e 5 and 6, federal election route tests, follow tests, crypto and web election tests |
 | S16 | Must | Trustee publishes a false decryption share | **Blocked** | decryption proof checked at every tier | share rejected; not certified |
@@ -119,7 +124,7 @@ regresses. **Must** scenarios are needed for the walkthrough (DESIGN §18).
 | S21 | Should | A federal admin uploads a key in a trustee's name (key substitution) | **Detected** before Open, if the trustee runs the check | `trustee:check` compares the manifest's key with the trustee's own share | `key_substituted`, exit 2. Tested: election e2e 6, trustee check tests |
 | S22 | Should | A dishonest federal signs two manifests and shows trustees one and the tiers the other (equivocation) | **Detected** | `trustee:check` asks every state and county which manifest it holds; followers compare federal-signed copies | `manifest_equivocation`, exit 2; a follower logs `record_conflict` / `manifest_conflict`, but never for an unsigned copy; the simulator's Randomize refuses to open (`manifest_refused`). Tested: trustee check tests, follow tests, simulator randomize tests |
 | S23 | Must (Phase 5) | A county reports more ballots than it has registered voters (ballot stuffing) | **Detected** | ballot count vs the state's registered count, at all three tiers; extra ballots also fail S01 | the county is flagged on the map, "more votes than registered" (DESIGN §11.4) |
-| S24 | Must (Phase 4b) | After polls close, an insider with full access to a county database tries to find which ballot is whose | **Blocked** | the alias link is deleted when the county applies CLOSED; ballots are signed with a per-election voting passkey that never appears in the login tables (DESIGN §10.1) | a scan after close finds no table at any tier linking a voter to an alias or voting key |
+| S24 | Must (Phase 4b) | After polls close, an insider with full access to a county database tries to find which ballot is whose | **Blocked** through the tables; timing remains (R-24) | the alias link is deleted when the county applies CLOSED, in the same transaction that sets the voters' session and passkey-use times to the close time; ballots are signed with a per-election voting passkey that never appears in the login tables (DESIGN §10.1) | a scan after close finds no table at any tier linking a voter to an alias or voting key. Tested: voting e2e 14 (links deleted in the CLOSED apply, `VS004` before it) and 15 (the scan), the simulator voting e2e (Close voting), county close tests (the activity times) |
 | S25 | Should | The government offices (federal and the states) team up to decrypt one voter's ballot | **Blocked** | federal holds one of four trustee shares; the others belong to both teams' observers and the auditor, and decryption is n-of-n | combining with fewer than all four shares is refused (crypto tests) |
 | S26 | Should | A9 reads another applicant's enrollment code from the public simulator | **Blocked** | no codes in `GET /sim/status` (only a count); the simulated registrar holds a code only from an approval or from the applicant's own request; `POST /sim/my-code` releases a code only after the county itself confirms that application's status token, and is limited to 30 attempts per 10 minutes per client plus the county's own status budget (DESIGN §20) | a wrong token or another application's id gets 404, the status holds no code, and no code, token or client address appears in any log. The status token is the key: whoever holds it can collect the code and create the first passkey, so the site tells the applicant to keep the status code private until their passkey exists (DESIGN §15). Tested: simulator my-code and auto-approve tests, hosted e2e |
 | S27 | Should | A9 spoofs or omits `cf-connecting-ip` to get the simulator's and peers' local rate-limit budget | **Blocked** | the front proxy refuses a request without exactly one valid header and sets exactly one itself; at the tiers any header at all means visitor, and an invalid one shares the `invalid-client-ip` bucket (DESIGN §6, §17) | no request through the proxy is ever counted as local. Tested: rate-limit tests, proxy tests, public-gate tests |
@@ -128,6 +133,13 @@ regresses. **Must** scenarios are needed for the walkthrough (DESIGN §18).
 | S30 | Should | A9 fills the server's disk through the open registrar role, logins or other append-only rows | **Limited** | per-client and per-account limits (registrar codes and recoveries: 20 per 10 minutes per client and per registrar account, 200 per county for all visitors; logins 20 per minute per client), plus the storage guard: above 6 GiB of `host-data/` or under 1 GiB free, every POST gets 503 `storage_full` (DESIGN §17) | storage stays bounded; the guard can be tripped on purpose, and then writes are refused until a reset (R-20). Tested: proxy and hosted unit tests (not yet in a real hosted run) |
 | S31 | Should | A9 sends slow bodies (slowloris) to hold the front proxy's upstream slots | **Limited** | a POST body is read before it takes an upstream slot, at most 64 at once and 4 per client, within 10 s (408, socket destroyed); headers within 20 s, the whole request within 30 s (DESIGN §17) | a stalled body holds no upstream slot and ends at the deadline. Tested: proxy tests |
 | S32 | Should | A9 uses the register form as an "Am I registered?" lookup for someone else | **Disclosed by design: one fact** | the state's DMV check runs first and needs every detail to match the DMV record. Only then does the registry's licence check answer `already_registered`. Applies are limited (5 per 10 minutes per client, 60 per 10 minutes per county for all visitors, DESIGN §6), and every wrong guess spends the county's DMV `no_match` budget (§5) | the applicant's own status shows only `rejected` / `already_registered`. The website says "It looks like you are already registered" and opens sign-in carrying only the county and the fixed `notice=already-registered` flag. No other application's id, status, code or county is ever shown. Like the public "Am I registered?" lookups many US states offer, it needs the person's details. Tested: web register-flow and routes tests, registration e2e (S11), the simulator's duplicate-identity handling |
+| S33 | Should | A9 floods voting-key creation, casts, spoils, mismatch reports or Check my vote, rotating addresses within a /56 or /48 | **Limited** | per-client limits; budgets shared by all visitors that count only stored rows (voting keys, ballots, spoils, mismatch alerts); an equivocation alert recorded at most once per `(alias, seq)` per tier and counted in the cast budget; `BALLOT_SEQ_LIMIT` 20 on the hosted demo; at most 10 voting keys per alias; the storage guard (DESIGN §6, §14, §17) | storage stays bounded. Spending one tier's cast budget makes honest visitors' casts to that tier wait (the browser keeps retrying the 429), possibly long enough for a reconciler alert about a missing ballot (R-17). Tested: rate-limit tests (`VisitorBudget`), intake tests (an equivocation alert spends the budget), spoil tests (the shared spoil budget), voting-key and mismatch tests (per-client limits) |
+| S34 | Should | A9 reports a false mismatch to get an honest tier accused | **Blocked** | a tier records a `confirmation_mismatch` alert only for evidence validly signed by another of the county's tiers, about the same election, county, alias and `seq` as the claim, naming another `tc` than the one this tier holds for that ballot (DESIGN §10.4) | a genuine confirmation of another ballot gets 409 `not_verifiable`, a forged one 400 `evidence_invalid`, and nothing is recorded. A voter whose key signed two ballots and sent them to different tiers can still cause such an alert, so it records a disagreement between two tiers, not proof that the accused tier lied. Tested: mismatch tests, voting e2e 11 |
+| S35 | Should | A dishonest county replaces a voter's voting key and re-votes under the voter's alias | **Detected** by the voter; not prevented (like R-1) | the key change is a `roster_entry` on all three boards; Check my vote, from the receipt, shows the voter's ballot as "Replaced by a later ballot" | the voter sees the replacement. Not yet run as an attack; the superseded status is tested in voting e2e 10 |
+| S36 | Must | Device malware casts a ballot the voter audited, whose randomness is now known | **Blocked** | the spoiled `tc` is refused at all three tiers (409 `spoiled`); a `tc` that was cast can't be spoiled (409 `already_cast`) | casting a spoiled `tc` is refused everywhere. Tested: voting e2e 9, spoil and intake tests, the cast-or-spoil race in the concurrency tests |
+| S37 | Must | A voting passkey linked to the login passkey, or reused across elections | **Blocked** | the county refuses a credential that is a login passkey or any election's voting key (409 `credential_exists`); a voting key's credential id is the primary key of `roster_keys`; no table holds both a login passkey and a voting key (DESIGN §10.1) | no voting-key credential id appears in `passkeys`. Tested: county voting-key tests, voting e2e 15 |
+| S38 | Should | A third party spoils another voter's ballot at a tier the cast hasn't reached yet (its `tc` is on a public board), so that tier refuses it for good | **Blocked** | a spoil is signed by the alias's active voting key over the spoil challenge, and the ballot's proofs bind it to the alias (DESIGN §8.5) | an unsigned or wrongly signed spoil is refused, and the in-flight `tc` stays castable. Tested: spoil tests (S38), voting e2e 9 |
+| S39 | Should | A ballot one tier missed makes the voter's next ballot a fresh one under the same number, which the other tiers would record as equivocation | **Blocked** | before encrypting, the client reads every tier's newest ballot of the alias and re-sends the stored one to a tier that lacks it; two different ballots under one number stop the page (`ballot_conflict`) (DESIGN §10.4) | the missed ballot is completed at all three tiers and never re-encrypted. Tested: voting-client `runVote` tests, web ballot-flow tests. Not yet driven in a browser |
 
 Phase 5 shows S01–S03, S14 and S23 as red county flags on the map, triggered by the Simulate
 cheating buttons (DESIGN §20).
@@ -173,15 +185,22 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
   against a shared bug. Partial mitigation: the independent verifier re-checks every ballot from the boards.
 - **R-10 Timing and IP metadata.** While polls are open, a county insider watching live traffic
   could match a voter's sign-in to an alias's ballot by time or IP address. That reveals that they
-  voted, not how. Request logs leave out aliases and voting keys, but the connection metadata
-  itself can't be hidden from the server that receives it.
+  voted, not how. Request logs leave out aliases, tracking codes and voting keys: since Phase 4b
+  the tiers' request logs and the front proxy's log lines replace every path segment of 22 or more
+  base64url characters with `:redacted` and drop query strings (DESIGN §10.1, §17), and a log
+  scan in the voting e2e checks it. The connection metadata itself can't be hidden from the server
+  that receives it. After close, see R-24.
 - **R-11 Demo key custody.** In test mode one machine holds every tier key, all four trustee shares
   and every simulated voter's keys (the local simulator, DESIGN §20). The demo process also holds
   every database password (`demo-data/secrets.json`). Apart from creating the databases, it uses
   that access only to create the bootstrap codes the simulator's setup needs (the same codes
   `admin:bootstrap` prints), and it hands those over in memory without printing them. The demo shows the *mechanisms*, not a real separation of power.
   The hosted demo (`npm run host`) is the same on its server, where the process also creates
-  visitors' registrar and admin codes on request (R-19).
+  visitors' registrar and admin codes on request (R-19). Since Phase 4b the simulator's
+  `sim-data/votes/<electionId>/<county>.json` links each simulated voter to their voting passkey
+  (secret key included) and their ballot's tracking code: whoever reads `sim-data/` knows which
+  simulated ballot is whose. Public-mode pruning deletes it with an old election's popularity file
+  (DESIGN §20), and a demo reset deletes it.
 - **R-12 A compromised state can flag other states' voters.** Every state holds `K_states`, and the
   fake identities are public. So whoever holds `K_states` and one state's signing key can compute
   the fingerprints of another state's voters and send them, pushing those voters to
@@ -252,3 +271,47 @@ ballots escapes detection with probability `(1−p)^k`. With `p = 0.10` and `k =
     its status token, at most one active code per application. So the loop adds no unbounded rows,
     and the storage guard (S30) still bounds the rest.
   - Held registrations (`pending_review`) are never resolved.
+- **R-22 An open-demo registrar can re-vote for a voter** (Phase 4b). On the public demo anyone
+  can become a registrar (R-17). Such a registrar can run a recovery for any voter of the county,
+  enroll their own sign-in passkey with the recovery code, sign in as that voter, get the same
+  alias, make a new voting passkey (which revokes the voter's) and cast a re-vote under the
+  voter's alias. Every step is visible and attributable: the recovery is recorded under the
+  registrar's principal id (R-1), the revoke and enroll are board entries, the new key is a
+  `roster_entry` on all three boards, and the voter's Check my vote shows their ballot as replaced.
+  The voter, whose passkeys the recovery revoked, needs their own recovery to vote again. This is
+  the demo's open registrar role, not the design: a real registrar is an accountable official
+  (S35).
+- **R-23 The close race** (Phase 4b, accepted for now). Each tier refuses ballots once it has
+  applied federal's CLOSED record, and the states and counties apply it by pull, up to one
+  `ELECTION_SYNC_INTERVAL_MS` later (5 s by default and in the hosted demo, 2 s in the local demo).
+  A ballot cast in that gap can be stored at the tiers that haven't applied CLOSED yet and refused
+  at those that have. That leaves a real difference between the tiers, which the reconciler
+  reports, and it would block the Phase 5 tally, which needs every county to match at all three
+  tiers. An open question for Patrick: have every tier refuse a ballot received after federal's
+  signed close time.
+- **R-24 Timing after close** (Phase 4b). Deleting the alias links removes the only table that
+  ties a voter to an alias. In the same transaction the county sets its voters' session times
+  (created, last seen, expiry, revocation) and their sign-in passkeys' last use to the close time,
+  so those can't be matched either. But other times and orders remain:
+  - at the county, the sign-in passkey's `created_at`, the application's and its events' times,
+    and the `credential_enroll` board entry, whose time and place in the board's order show when
+    the voter enrolled;
+  - at all three tiers, the `roster_entry` and `ballot_cast` board entries (their times and
+    order), `roster_keys.added_at`, `ballots.received_at` (also inside every signed confirmation),
+    and at the county `roster_pushes.created_at`;
+  - the request logs' timestamps, where they are kept.
+
+  So an insider can still match a voter to their alias when registration, the voting passkey and
+  the ballot come minutes apart and few other voters act in between, as in the demo, where people
+  register and vote in one sitting. That reveals that the voter cast that encrypted ballot, not
+  how they voted (extends R-8, R-10 and R-15).
+
+Two deliberate disclosures of Phase 4b, because this project shows its data openly:
+- `GET /ballots?election=&county=&alias=` publishes, at every tier and to anyone, an alias's stored
+  cast requests word for word: the encrypted ballot with its proofs and the voter's WebAuthn
+  assertion. The client needs it to re-send a ballot one tier missed (S39, DESIGN §10.4). The
+  ciphertexts are under the trustees' joint key, the boards and `/reconcile/tcs` already publish
+  every `(alias, seq, tc)`, and a re-sent request still goes through the full intake.
+- A `ballot_spoiled` board entry carries only `{electionId, countyId, tc}`, not the voter's signed
+  spoil request. Each tier checks the signature before it stores a spoil (S38), but a third party
+  reading the boards can't verify that the voter authorised it.

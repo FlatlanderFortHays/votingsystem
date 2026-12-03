@@ -374,7 +374,25 @@ describe('filterResponseHeaders and logPath', () => {
   it('logs a path without its query, at most 120 safe characters', () => {
     assert.equal(logPath(`/api/federal/x?token=${QUERY_MARKER}`), '/api/federal/x');
     assert.equal(logPath('/a b\u0000"<>%'), '/a?b?????');
-    assert.equal(logPath(`/${'x'.repeat(300)}`).length, 120);
+    assert.equal(logPath('/ab'.repeat(100)).length, 120);
+  });
+
+  it('never logs a tracking code, an alias or a credential id (the tiers redact the same way)', () => {
+    const tc = 'q3Z0' + 'A'.repeat(39); // 43 base64url characters
+    const alias = 'Zm9vYmFyYmF6cXV4MTIzNA';
+    assert.equal(logPath(`/api/federal/ballots/${tc}`), '/api/federal/ballots/:redacted');
+    assert.equal(
+      logPath(`/api/county/pine/ballots/${tc}?x=1`),
+      '/api/county/pine/ballots/:redacted',
+    );
+    assert.equal(
+      logPath(`/api/state/aurora/ballots?election=e&county=pine&alias=${alias}`),
+      '/api/state/aurora/ballots',
+    );
+    assert.equal(logPath(`/api/county/pine/roster?after=${alias}`), '/api/county/pine/roster');
+    for (const line of [logPath(`/api/federal/ballots/${tc}`), logPath(`/x/${alias}/y`)]) {
+      assert.ok(!line.includes(tc) && !line.includes(alias), line);
+    }
   });
 
   it('the allowlist and the limits are exactly the spec', () => {
@@ -479,6 +497,75 @@ describe('front proxy', () => {
     assert.deepEqual([echoOf(r3).name, echoOf(r3).url], ['aurora', '/elections']);
     const r4 = await send(proxy.port, { path: '/sim/status?a=b', headers: visitor() });
     assert.deepEqual([echoOf(r4).name, echoOf(r4).url], ['sim', '/sim/status?a=b']);
+  });
+
+  it('forwards the Phase 4b voting routes unchanged (spec 7.2)', async () => {
+    // base64url tracking codes and aliases are plain path and query characters.
+    const tc = 'Ab-_0123456789abcdefghijklmnopqrstuvwxyzAB-';
+    const alias = 'q3Z0-_abcdefghijklmnopq';
+    const ballot = JSON.stringify({ marker: BODY_MARKER, tc });
+    const cast = await send(proxy.port, {
+      method: 'POST',
+      path: '/api/county/pine/ballots',
+      headers: visitor({ 'content-type': 'application/json', origin: WEB }),
+      body: ballot,
+    });
+    assert.equal(cast.status, 200, cast.body);
+    assert.deepEqual([echoOf(cast).name, echoOf(cast).url], ['pine', '/ballots']);
+    assert.equal(echoOf(cast).body, ballot);
+    for (const [path, name, url] of [
+      [`/api/federal/ballots/${tc}`, 'federal', `/ballots/${tc}`],
+      [
+        `/api/state/aurora/roster?election=e-1&county=pine&after=${alias}&limit=5`,
+        'aurora',
+        `/roster?election=e-1&county=pine&after=${alias}&limit=5`,
+      ],
+      ['/api/county/pine/me/ballot?election=e-1', 'pine', '/me/ballot?election=e-1'],
+      ['/sim/status/v4', 'sim', '/sim/status/v4'],
+    ] as const) {
+      const r = await send(proxy.port, { path, headers: visitor() });
+      assert.equal(r.status, 200, path);
+      assert.deepEqual([echoOf(r).name, echoOf(r).url], [name, url], path);
+    }
+    for (const [path, name, upstream] of [
+      ['/api/county/pine/me/voting-key/options', 'pine', '/me/voting-key/options'],
+      ['/api/county/pine/me/voting-key/verify', 'pine', '/me/voting-key/verify'],
+      ['/api/state/aurora/ballots/spoiled', 'aurora', '/ballots/spoiled'],
+      ['/api/federal/alerts/mismatch', 'federal', '/alerts/mismatch'],
+      ['/sim/vote', 'sim', '/sim/vote'],
+      ['/sim/close', 'sim', '/sim/close'],
+    ] as const) {
+      const r = await send(proxy.port, {
+        method: 'POST',
+        path,
+        headers: visitor({ 'content-type': 'application/json', origin: WEB }),
+        body: '{}',
+      });
+      assert.equal(r.status, 200, path);
+      assert.deepEqual([echoOf(r).name, echoOf(r).url], [name, upstream], path);
+    }
+  });
+
+  it('a visitor POST /roster reaches the tier without any forged x-vs-* signature header', async () => {
+    const r = await send(proxy.port, {
+      method: 'POST',
+      path: '/api/state/aurora/roster',
+      headers: visitor({
+        'content-type': 'application/json',
+        'x-vs-tier': 'pine',
+        'x-vs-audience': 'aurora',
+        'x-vs-timestamp': String(Date.now()),
+        'x-vs-nonce': 'forged-nonce',
+        'x-vs-signature': 'forged',
+      }),
+      body: '{"entry":{}}',
+    });
+    assert.equal(r.status, 200, r.body);
+    const echo = echoOf(r);
+    assert.deepEqual([echo.name, echo.url], ['aurora', '/roster']);
+    for (const name of Object.keys(echo.headers)) {
+      assert.equal(name.startsWith('x-vs-'), false, name);
+    }
   });
 
   it('passes only allowlisted request headers, rewrites Host, sets one cf-connecting-ip', async () => {

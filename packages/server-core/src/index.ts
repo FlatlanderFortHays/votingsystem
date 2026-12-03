@@ -75,6 +75,7 @@ export {
   rateLimitedError,
   scaledRule,
   VISITOR_TOTAL_LIMITS,
+  VisitorBudget,
 } from './rate-limit.js';
 export type {
   ClientRateLimiterOptions,

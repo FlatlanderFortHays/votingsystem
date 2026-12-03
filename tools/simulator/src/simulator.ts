@@ -7,7 +7,9 @@
 // 'local' mode is `npm run demo`; 'public' mode is `npm run host`, the fully open panel of the
 // public site, bounded by per-client limits instead of a password (hosting spec 4). With
 // `autoApprove` (both demo modes) it also runs the automatic simulated registrar (auto-approve.ts;
-// site restructure spec B), which replaced the Approve pending registrations job.
+// site restructure spec B), which replaced the Approve pending registrations job. Phase 4b adds
+// Simulate voting (vote.ts) and Close voting (close.ts), and serves the status twice: v4 at
+// /sim/status/v4, and the frozen v3 projection (status-v3.ts) at /sim/status for older sites.
 import type { AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -15,6 +17,7 @@ import {
   SIM_GRANTS_TOTAL,
   SIM_PUBLIC_KEPT_ELECTIONS,
   SIM_STATUS_FORMAT,
+  SIM_VOTE,
   simVoterTarget,
   type JurisdictionsConfig,
   type SimAutoApprovePass,
@@ -23,11 +26,14 @@ import {
   type SimLimits as SimLimitsView,
   type SimMode,
   type SimStatus,
+  type SimVotingSummary,
 } from '@vs/shared';
+import { runVote, SIMULATOR_RETRY, type RetrySchedule } from '@vs/voting-client';
 import { AccessGranter } from './access.js';
 import { pruneManualCodes } from './approve.js';
 import { AutoApprover } from './auto-approve.js';
-import type { AccessGrants, BootstrapCodes, SimContext } from './context.js';
+import { runClose } from './close.js';
+import type { AccessGrants, BootstrapCodes, RunVoteFn, SimContext } from './context.js';
 import { JobRunner, type JobFn } from './jobs.js';
 import { SimLimits, type SimLimitName } from './limits.js';
 import { consoleSimLog, type SimLog } from './log.js';
@@ -37,8 +43,10 @@ import { runRandomize } from './randomize.js';
 import { runRegister } from './register.js';
 import { buildSimServer, type SimRequestInfo } from './server.js';
 import { runSetup, setupReady } from './setup.js';
-import { SimDataError, SimStore } from './store.js';
+import { toStatusV3 } from './status-v3.js';
+import { SimDataError, SimStore, type SimVotesFile } from './store.js';
 import { createTierClient } from './tiers.js';
+import { runSimulateVoting } from './vote.js';
 
 export interface SimulatorOptions {
   cfg: JurisdictionsConfig;
@@ -74,6 +82,15 @@ export interface SimulatorOptions {
    *  those timings with these overrides (tests). The demo passes true in both modes. */
   autoApprove?:
     boolean | { activeIntervalMs?: number; idleIntervalMs?: number; nudgeMinGapMs?: number };
+  /** Simulate voting: voter flows in flight (default SIM_VOTE.concurrency). */
+  voteConcurrency?: number;
+  /** Simulate voting: the cast and setup-call retry schedule (default SIMULATOR_RETRY). */
+  voteRetry?: RetrySchedule;
+  /** Simulate voting: how long a new voting key may take to be stored at state and federal
+   *  (default SIM_VOTE.keyReadyTimeoutMs). */
+  keyReadyTimeoutMs?: number;
+  /** Simulate voting's ballot flow (tests): default @vs/voting-client's runVote. */
+  runVote?: RunVoteFn;
 }
 
 export interface Simulator {
@@ -95,6 +112,16 @@ export interface Simulator {
   close(): Promise<void>;
 }
 
+/** The newest election's votes files (counts read by the status), when there are any. */
+async function loadVotes(sim: SimContext, electionId: string): Promise<void> {
+  const files = new Map<string, SimVotesFile>();
+  for (const county of listCounties(sim.cfg)) {
+    const file = await sim.store.readVotes(electionId, county.id);
+    if (file !== null) files.set(county.id, file);
+  }
+  if (files.size > 0) sim.votes.set(electionId, files);
+}
+
 /** Fills the status caches from sim-data; a problem is logged (file name and code only). */
 async function loadCaches(sim: SimContext): Promise<void> {
   try {
@@ -114,6 +141,7 @@ async function loadCaches(sim: SimContext): Promise<void> {
         includeOptional: newest.includeOptional,
         createdAt: newest.createdAt,
       };
+      await loadVotes(sim, newest.electionId);
     }
   } catch (error) {
     if (!(error instanceof SimDataError)) throw error;
@@ -147,6 +175,7 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
 
   const store = new SimStore(options.dataDir);
   await store.ensureDirs();
+  const tierFetch = options.fetch ?? fetch;
 
   const sim: SimContext = {
     cfg,
@@ -164,6 +193,15 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
       ...(options.retryBackoffMs !== undefined ? { backoffBaseMs: options.retryBackoffMs } : {}),
       ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
     }),
+    tierUrl: baseUrl,
+    fetch: tierFetch,
+    vote: {
+      concurrency: options.voteConcurrency ?? SIM_VOTE.concurrency,
+      retry: options.voteRetry ?? SIMULATOR_RETRY,
+      keyReadyPollMs: SIM_VOTE.keyReadyPollMs,
+      keyReadyTimeoutMs: options.keyReadyTimeoutMs ?? SIM_VOTE.keyReadyTimeoutMs,
+      runVote: options.runVote ?? runVote,
+    },
     store,
     log,
     now,
@@ -178,6 +216,7 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
     codeRequests: new Map(),
     nudgeApprover: () => undefined,
     election: null,
+    votes: new Map(),
   };
   await loadCaches(sim);
 
@@ -226,6 +265,26 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
   const clientTag = (req: SimRequestInfo): string =>
     limits !== null && req.client !== null ? limits.tag(req.client) : 'local';
 
+  /** Simulate voting's progress for the newest election: counts from its votes files. */
+  const votingSummary = (): SimVotingSummary | null => {
+    if (sim.election === null) return null;
+    const files = sim.votes.get(sim.election.electionId);
+    if (files === undefined || files.size === 0) return null;
+    return {
+      electionId: sim.election.electionId,
+      counties: listCounties(cfg)
+        .filter((c) => files.has(c.id))
+        .map((c) => {
+          const voters = files.get(c.id)?.voters ?? [];
+          return {
+            countyId: c.id,
+            target: voters.length,
+            voted: voters.filter((v) => v.state === 'voted').length,
+          };
+        }),
+    };
+  };
+
   const status = (): SimStatus => {
     pruneManualCodes(sim);
     const counties = listCounties(cfg);
@@ -256,6 +315,7 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
       autoApprove: approver.view(),
       access: granter.summary(),
       limits: limitsView === null ? null : structuredClone(limitsView),
+      voting: votingSummary(),
     };
   };
 
@@ -264,7 +324,14 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
     origin: web.origin,
     boundPort: () => boundPort,
     routes: {
+      // Both status routes share statusPerClient.
       status: (req) => {
+        if (limits !== null && req.client !== null) {
+          limits.consume(req.client, ['statusPerClient']);
+        }
+        return toStatusV3(status());
+      },
+      statusV4: (req) => {
         if (limits !== null && req.client !== null) {
           limits.consume(req.client, ['statusPerClient']);
         }
@@ -276,6 +343,14 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
         ),
       register: (body, req) =>
         startJob(req, 'register', [], (control) => runRegister(sim, control, body)),
+      vote: (req) =>
+        startJob(req, 'vote', ['votePerClient', 'voteGlobal'], (control) =>
+          runSimulateVoting(sim, control),
+        ),
+      close: (req) =>
+        startJob(req, 'close', ['closePerClient', 'closeGlobal'], (control) =>
+          runClose(sim, control),
+        ),
       myCode: (body, req) => {
         // Counted on every attempt, a wrong token or a bad body included.
         if (limits !== null && req.client !== null) {

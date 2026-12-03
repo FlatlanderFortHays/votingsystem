@@ -1,11 +1,12 @@
 // The local /sim request gate (Phase 4a spec 4.11; hosting spec 4.2 'local', unchanged): Host,
 // Origin, methods, content type, body size and JSON, in that order; every answer JSON, no-store,
 // nosniff and without any access-control-* header. The hosting phase's new routes (my-code,
-// become-*) pass the same gate. No tier is reachable here: only the gate and the job-independent
-// routes are exercised. The public gate is in public-gate.test.ts.
+// become-*) pass the same gate, and so do Phase 4b's (/sim/status/v4, /sim/vote, /sim/close).
+// No tier is reachable here: only the gate and the job-independent routes are exercised. The
+// public gate is in public-gate.test.ts.
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { ErrorBodySchema, SimStatusSchema } from '@vs/shared';
+import { ErrorBodySchema, SimStatusSchema, SimStatusV3Schema } from '@vs/shared';
 import { SIM_BODY_LIMIT } from '../src/index.js';
 import { corsHeaders, simRequest, startTestSim, WEB_ORIGIN, type TestSim } from './helpers.js';
 
@@ -38,24 +39,36 @@ describe('simulator request gate', () => {
     await t?.close();
   });
 
-  it('GET /sim/status without Origin answers a schema-valid status', async () => {
+  it('GET /sim/status (v3) and /sim/status/v4 without Origin answer schema-valid statuses', async () => {
     for (const host of [`127.0.0.1:${t.port}`, `localhost:${t.port}`]) {
-      const res = await simRequest(t, { path: '/sim/status', host });
-      assert.equal(res.statusCode, 200, host);
-      assertCommon(res, host);
-      const status = SimStatusSchema.parse(res.json());
-      assert.equal(status.ready, false);
-      assert.equal(status.job, null);
-      assert.deepEqual(
-        status.voters.map((v) => [v.countyId, v.defaultTarget, v.simulated, v.enrolled]),
-        [
-          ['pine', 3, 0, 0],
-          ['cedar', 3, 0, 0],
-          ['harbor', 3, 0, 0],
-        ],
-      );
-      assert.equal(status.codesWaiting, 0);
+      for (const path of ['/sim/status', '/sim/status/v4']) {
+        const res = await simRequest(t, { path, host });
+        assert.equal(res.statusCode, 200, host);
+        assertCommon(res, host);
+        const status =
+          path === '/sim/status'
+            ? SimStatusV3Schema.parse(res.json())
+            : SimStatusSchema.parse(res.json());
+        assert.equal(status.ready, false);
+        assert.equal(status.job, null);
+        assert.deepEqual(
+          status.voters.map((v) => [v.countyId, v.defaultTarget, v.simulated, v.enrolled]),
+          [
+            ['pine', 3, 0, 0],
+            ['cedar', 3, 0, 0],
+            ['harbor', 3, 0, 0],
+          ],
+        );
+        assert.equal(status.codesWaiting, 0);
+      }
     }
+    // Only v4 has the voting summary (none yet); the v3 document never does.
+    const v4 = SimStatusSchema.parse((await simRequest(t, { path: '/sim/status/v4' })).json());
+    assert.equal(v4.voting, null);
+    assert.equal(v4.format, 'vs-sim-status/v4');
+    const v3 = (await simRequest(t, { path: '/sim/status' })).json<Record<string, unknown>>();
+    assert.equal(v3.format, 'vs-sim-status/v3');
+    assert.equal('voting' in v3, false);
     // The dev origin itself is fine on a GET too.
     const withOrigin = await simRequest(t, { path: '/sim/status', origin: WEB_ORIGIN });
     assert.equal(withOrigin.statusCode, 200);
@@ -104,7 +117,13 @@ describe('simulator request gate', () => {
   });
 
   it('refuses a POST without Origin', async () => {
-    for (const path of ['/sim/randomize', '/sim/register', '/sim/my-code']) {
+    for (const path of [
+      '/sim/randomize',
+      '/sim/register',
+      '/sim/my-code',
+      '/sim/vote',
+      '/sim/close',
+    ]) {
       expectError(
         await simRequest(t, { method: 'POST', path, origin: null }),
         403,
@@ -199,6 +218,11 @@ describe('simulator request gate', () => {
       ['/sim/register', { perCounty: 1.5 }],
       ['/sim/register', { voters: 5 }],
       ['/sim/register', []],
+      ['/sim/vote', { x: 1 }],
+      ['/sim/vote', { electionId: 'sim-20261202-101500' }],
+      ['/sim/vote', []],
+      ['/sim/close', { confirm: true }],
+      ['/sim/close', []],
     ] as const) {
       expectError(
         await simRequest(t, { method: 'POST', path, body }),
@@ -212,10 +236,18 @@ describe('simulator request gate', () => {
   it('answers 404 not_found for unknown paths (after the gate)', async () => {
     expectError(await simRequest(t, { path: '/sim/nope' }), 404, 'not_found', 'GET');
     expectError(
-      await simRequest(t, { method: 'POST', path: '/sim/vote' }),
+      await simRequest(t, { method: 'POST', path: '/sim/nope' }),
       404,
       'not_found',
       'POST',
+    );
+    // The status routes are GET only; an unknown status version is not found.
+    expectError(await simRequest(t, { path: '/sim/status/v5' }), 404, 'not_found', 'v5');
+    expectError(
+      await simRequest(t, { method: 'POST', path: '/sim/status/v4' }),
+      404,
+      'not_found',
+      'POST v4',
     );
     // Approve pending registrations is gone (site restructure B8): the automatic simulated
     // registrar replaced it.
@@ -238,7 +270,10 @@ describe('simulator request gate', () => {
     const ok = await fetch(`${base}/sim/status`);
     assert.equal(ok.status, 200);
     assert.equal(ok.headers.get('cache-control'), 'no-store');
-    SimStatusSchema.parse(await ok.json());
+    SimStatusV3Schema.parse(await ok.json());
+    const v4 = await fetch(`${base}/sim/status/v4`);
+    assert.equal(v4.status, 200);
+    SimStatusSchema.parse(await v4.json());
     const foreign = await fetch(`${base}/sim/status`, {
       headers: { origin: 'http://evil.example' },
     });
@@ -260,7 +295,7 @@ describe('simulator request gate', () => {
   });
 
   it('local mode: the status says so, with no limits and no grant callback', async () => {
-    const status = SimStatusSchema.parse((await simRequest(t, { path: '/sim/status' })).json());
+    const status = SimStatusSchema.parse((await simRequest(t, { path: '/sim/status/v4' })).json());
     assert.equal(status.mode, 'local');
     assert.equal(status.limits, null);
     assert.deepEqual(status.access, {
@@ -276,6 +311,8 @@ describe('simulator request gate', () => {
       ['/sim/my-code', { countyId: 'pine', applicationId: UUID, statusToken: TOKEN }],
       ['/sim/become-registrar', { countyId: 'pine' }],
       ['/sim/become-admin', {}],
+      ['/sim/vote', {}],
+      ['/sim/close', {}],
     ] as const;
     for (const [path, body] of routes) {
       expectError(

@@ -1255,3 +1255,82 @@ fieldset.choice legend {
   align-items: center;
   gap: 0.4rem 0.9rem;
 }
+
+/* ---- the ballot page and Check my vote (Phase 4b) ---- */
+
+.tracking-code {
+  font-family: var(--mono);
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.35rem 0.55rem;
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.tracking-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.confirmation-lines {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0.75rem 0;
+}
+
+.confirmation-line {
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  border-radius: 6px;
+  padding: 0.45rem 0.7rem;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.confirmation-text {
+  font-weight: 600;
+}
+
+.confirmation-confirmed {
+  border-left-color: var(--success-border);
+}
+
+.confirmation-retrying,
+.confirmation-sending,
+.confirmation-waiting {
+  border-left-color: var(--warning-border);
+}
+
+/* A mismatch, a refusal or no answer: the existing error colours, plus the ✗ in the text. */
+.confirmation-bad {
+  border-color: var(--error-border);
+  border-left-color: var(--danger);
+  background: var(--error-bg);
+  color: var(--text);
+}
+
+.confirmation-bad .confirmation-text {
+  color: var(--danger);
+}
+
+.confirmation-reports {
+  margin: 0.3rem 0 0;
+  padding-left: 1.2rem;
+  font-size: 0.9rem;
+}
+
+.security-checklist .progress-steps {
+  margin-bottom: 0;
+}
+
+.ballot-header {
+  margin-bottom: 0.5rem;
+}

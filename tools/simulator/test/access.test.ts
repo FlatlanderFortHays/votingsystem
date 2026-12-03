@@ -142,7 +142,7 @@ describe('become-registrar and become-admin', () => {
       assert.deepEqual(access.calls, ['registrar cedar', 'admin']);
 
       // The status: counts only.
-      const statusRes = await simRequest(t, { path: '/sim/status' });
+      const statusRes = await simRequest(t, { path: '/sim/status/v4' });
       const status = SimStatusSchema.parse(statusRes.json());
       assert.deepEqual(status.access, {
         available: true,
@@ -186,7 +186,7 @@ describe('become-registrar and become-admin', () => {
         assert.equal(errorOf(res), 'grants_unavailable');
       }
       const status = SimStatusSchema.parse(
-        (await publicRequest(t, { path: '/sim/status' })).json(),
+        (await publicRequest(t, { path: '/sim/status/v4' })).json(),
       );
       assert.equal(status.access.available, false);
     });
@@ -210,7 +210,7 @@ describe('become-registrar and become-admin', () => {
       assert.equal(t.logs.filter((l) => l.includes('grant failed')).length, 3);
       // Nothing was counted: the status and the per-client budget are untouched.
       const status = SimStatusSchema.parse(
-        (await publicRequest(t, { path: '/sim/status' })).json(),
+        (await publicRequest(t, { path: '/sim/status/v4' })).json(),
       );
       assert.equal(status.access.remaining, SIM_GRANTS_TOTAL);
       access.fail = 'no';
@@ -249,7 +249,7 @@ describe('become-registrar and become-admin', () => {
           assert.equal(access.maxInFlight, 1);
           assert.equal(access.issued.length, 5);
           const status = SimStatusSchema.parse(
-            (await simRequest(t, { path: '/sim/status' })).json(),
+            (await simRequest(t, { path: '/sim/status/v4' })).json(),
           );
           assert.equal(status.access.remaining, 0);
           assert.equal(status.access.registrarGrants + status.access.adminGrants, SIM_GRANTS_TOTAL);
@@ -267,7 +267,7 @@ describe('become-registrar and become-admin', () => {
           assert.equal(errorOf(res), 'grant_limit');
           assert.deepEqual(again.calls, []);
           const status = SimStatusSchema.parse(
-            (await simRequest(t, { path: '/sim/status' })).json(),
+            (await simRequest(t, { path: '/sim/status/v4' })).json(),
           );
           assert.equal(status.access.remaining, 0);
         },
@@ -301,7 +301,7 @@ describe('become-registrar and become-admin', () => {
             ),
           );
           const status = SimStatusSchema.parse(
-            (await simRequest(t, { path: '/sim/status' })).json(),
+            (await simRequest(t, { path: '/sim/status/v4' })).json(),
           );
           assert.equal(status.access.remaining, 0);
         },
@@ -358,7 +358,7 @@ describe('become-registrar and become-admin', () => {
       clock.advance(3600 * 1000);
       assert.equal((await become(t, 'public', 'admin', { client: 1 })).statusCode, 201);
       const status = SimStatusSchema.parse(
-        (await publicRequest(t, { path: '/sim/status' })).json(),
+        (await publicRequest(t, { path: '/sim/status/v4' })).json(),
       );
       assert.deepEqual(status.access, {
         available: true,

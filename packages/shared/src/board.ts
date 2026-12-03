@@ -36,11 +36,13 @@ export const BOARD_ENTRY_TYPES = [
   'alert',
   'decryption_share',
   'result',
+  'alias_links_deleted',
 ] as const;
 export const BoardEntryTypeSchema = z.enum(BOARD_ENTRY_TYPES);
 export type BoardEntryType = z.infer<typeof BoardEntryTypeSchema>;
 
-const CredentialSchema = z.strictObject({
+// One voting-key credential in a roster_entry body (DESIGN 10.1).
+export const RosterCredentialSchema = z.strictObject({
   credentialId: b64uString(1, 1366),
   publicKey: b64uString(1, 1366),
   algorithm: z.int(), // COSE alg id
@@ -68,11 +70,15 @@ export const BoardBodySchemas = {
         });
       }
     }),
+  // The alias's COMPLETE active voting-key set after the change. In this system it always holds
+  // exactly one credential: a new key revokes every earlier key of that alias, so a reader
+  // reconstructs an alias's active key from its newest roster_entry (there is no separate
+  // "revoked" entry).
   roster_entry: z.strictObject({
     electionId: ElectionIdSchema,
     countyId: TierIdSchema,
     alias: AliasSchema,
-    credentials: z.array(CredentialSchema).min(1).max(10),
+    credentials: z.array(RosterCredentialSchema).min(1).max(10),
   }),
   // Non-PII and election-independent: no credential id or alias, so an enrollment time can never be
   // linked to a later roster alias. Per-county counts by role / via / reason are public.
@@ -114,6 +120,14 @@ export const BoardBodySchemas = {
       }),
     ),
   }),
+  // The county deleted every alias -> voter link of the election in the transaction that applied
+  // CLOSED (THREAT_MODEL S24); `deleted` is how many. County boards only.
+  alias_links_deleted: z.strictObject({
+    electionId: ElectionIdSchema,
+    countyId: TierIdSchema,
+    deleted: CountSchema,
+    at: IsoTimestampSchema,
+  }),
 } as const satisfies Record<BoardEntryType, z.ZodType>;
 
 export type BoardBody<T extends BoardEntryType> = z.infer<(typeof BoardBodySchemas)[T]>;
@@ -142,8 +156,14 @@ export const BoardEntryWireSchema = z.discriminatedUnion('entryType', [
   wireEntry('alert'),
   wireEntry('decryption_share'),
   wireEntry('result'),
+  wireEntry('alias_links_deleted'),
 ]);
 export type BoardEntryWire = z.infer<typeof BoardEntryWireSchema>;
+
+// A roster_entry as served by GET /board and carried by POST /roster (tier-signed by the county).
+export const RosterEntryWireSchema = wireEntry('roster_entry');
+export type RosterEntryWire = z.infer<typeof RosterEntryWireSchema>;
+export type RosterCredential = z.infer<typeof RosterCredentialSchema>;
 
 export function validateBoardBody(
   entryType: BoardEntryType,

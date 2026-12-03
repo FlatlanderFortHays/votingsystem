@@ -2,11 +2,14 @@
 // trailing slash); the six old URLs redirect to their new homes with the query kept; nothing that
 // comes from the URL can become a redirect target (no open redirect); the two-item nav and its
 // aria-current; the Manage Election sections; the sign-in path with the fixed already-registered
-// flag; pathWithQuery's encoding.
+// flag; pathWithQuery's encoding. Phase 4b: the ballot page and Check my vote (/check redirects
+// there with its query), ballotPath and checkVotePath encoding.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   ALREADY_REGISTERED_NOTICE,
+  ballotPath,
+  checkVotePath,
   hasAlreadyRegisteredNotice,
   isManagePage,
   MANAGE_SECTIONS,
@@ -25,7 +28,7 @@ const PAGES = Object.entries(PAGE_PATHS) as [PageId, string][];
 
 describe('matchRoute', () => {
   it('matches every page path, with and without a trailing slash', () => {
-    assert.equal(PAGES.length, 11);
+    assert.equal(PAGES.length, 13);
     for (const [page, path] of PAGES) {
       assert.deepEqual(matchRoute(path, ''), { kind: 'page', page, path });
       assert.deepEqual(matchRoute(`${path}/`, '?x=1'), { kind: 'page', page, path });
@@ -42,6 +45,7 @@ describe('matchRoute', () => {
       '/registrar': '/manage/registrar',
       '/election': '/manage/election',
       '/admin': '/manage/admin',
+      '/check': '/vote/check',
     });
     for (const [from, to] of Object.entries(OLD_PATH_REDIRECTS)) {
       assert.deepEqual(matchRoute(from, ''), { kind: 'redirect', to });
@@ -61,6 +65,10 @@ describe('matchRoute', () => {
       to: '/manage/enroll?tier=federal',
     });
     assert.deepEqual(matchRoute('/login', ''), { kind: 'redirect', to: '/vote/sign-in' });
+    assert.deepEqual(matchRoute('/check', '?county=pine'), {
+      kind: 'redirect',
+      to: '/vote/check?county=pine',
+    });
   });
 
   it('never turns anything else into a redirect (no open redirect)', () => {
@@ -196,5 +204,31 @@ describe('sign-in path and query helpers', () => {
       pathWithQuery('/manage/election', { election: 'sim-20261201-1' }),
       '/manage/election?election=sim-20261201-1',
     );
+  });
+});
+
+describe('ballot and Check my vote paths (Phase 4b)', () => {
+  it('has the two voting pages under /vote', () => {
+    assert.equal(PAGE_PATHS['vote-ballot'], '/vote/ballot');
+    assert.equal(PAGE_PATHS['vote-check'], '/vote/check');
+    assert.deepEqual(matchRoute('/vote/ballot', '?county=pine&election=e1'), {
+      kind: 'page',
+      page: 'vote-ballot',
+      path: '/vote/ballot',
+    });
+    assert.equal(isManagePage('vote-ballot'), false);
+    assert.equal(isManagePage('vote-check'), false);
+    assert.equal(navCurrent('/vote/ballot', '/vote'), 'true');
+  });
+
+  it('encodes the county and the election of a ballot link', () => {
+    assert.equal(
+      ballotPath('pine', 'sim-20261202-101500'),
+      '/vote/ballot?county=pine&election=sim-20261202-101500',
+    );
+    assert.equal(ballotPath('a&b', 'x y/z'), '/vote/ballot?county=a%26b&election=x%20y%2Fz');
+    assert.equal(checkVotePath(), '/vote/check');
+    assert.equal(checkVotePath('little-river'), '/vote/check?county=little-river');
+    assert.equal(checkVotePath('a=b'), '/vote/check?county=a%3Db');
   });
 });

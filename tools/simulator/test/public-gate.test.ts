@@ -5,12 +5,21 @@
 // mode. Every answer is no-store and nosniff and carries a CORS grant exactly when the request's
 // Origin is the production origin. The limits: status counted on every request, job starts and
 // Randomize counted only when the job actually starts, all per client (an IPv6 /64) except the
-// global Randomize limit. No tier is reachable: jobs fail fast, which is all the limits need.
+// global Randomize limit. Phase 4b: GET /sim/status/v4 shares the status limit with the frozen v3
+// /sim/status; Simulate voting and Close voting are 4 per hour per client and 12 per hour in total,
+// counted only when the job starts. No tier is reachable: jobs fail fast, which is all the limits
+// need.
 import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
 import { after, before, describe, it } from 'node:test';
 import type { LightMyRequestResponse } from 'fastify';
-import { ErrorBodySchema, SIM_PUBLIC_LIMITS, SimJobViewSchema, SimStatusSchema } from '@vs/shared';
+import {
+  ErrorBodySchema,
+  SIM_PUBLIC_LIMITS,
+  SimJobViewSchema,
+  SimStatusSchema,
+  SimStatusV3Schema,
+} from '@vs/shared';
 import { SIM_BODY_LIMIT } from '../src/index.js';
 import {
   clientIp,
@@ -142,7 +151,14 @@ describe('public simulator gate', () => {
       assertCommon(res, label);
     }
     // Every /sim path, including the new routes.
-    for (const path of ['/sim/status', '/sim/my-code', '/sim/become-registrar']) {
+    for (const path of [
+      '/sim/status',
+      '/sim/status/v4',
+      '/sim/my-code',
+      '/sim/become-registrar',
+      '/sim/vote',
+      '/sim/close',
+    ]) {
       const res = await preflight(
         t,
         { origin: PROD_ORIGIN, 'access-control-request-method': 'POST' },
@@ -215,6 +231,9 @@ describe('public simulator gate', () => {
         ['POST', '/sim/randomize'],
         ['POST', '/sim/my-code'],
         ['POST', '/sim/become-admin'],
+        ['GET', '/sim/status/v4'],
+        ['POST', '/sim/vote'],
+        ['POST', '/sim/close'],
       ] as const) {
         const res = await publicRequest(t, { method, path, clientIp: ip });
         const label = `${method} ${path} ${JSON.stringify(ip)}`;
@@ -279,7 +298,8 @@ describe('public simulator gate', () => {
   });
 
   it('the status shows public mode and the limits in force', async () => {
-    const res = await publicRequest(t, { path: '/sim/status', client: 77 });
+    const res = await publicRequest(t, { path: '/sim/status/v4', client: 77 });
+    assertGrant(res, 'v4');
     const status = SimStatusSchema.parse(res.json());
     assert.equal(status.mode, 'public');
     assert.deepEqual(status.limits, {
@@ -290,6 +310,22 @@ describe('public simulator gate', () => {
     assert.equal(status.access.available, false);
     assert.equal(status.codesWaiting, 0);
     assert.equal(status.autoApprove.state, 'off');
+    assert.equal(status.voting, null);
+    // The frozen v3 document for older sites: exactly the seven old rates.
+    const v3 = SimStatusV3Schema.parse(
+      (await publicRequest(t, { path: '/sim/status', client: 77 })).json(),
+    );
+    assert.deepEqual(v3.limits, {
+      statusPerClient: SIM_PUBLIC_LIMITS.statusPerClient,
+      jobsPerClient: SIM_PUBLIC_LIMITS.jobsPerClient,
+      randomizePerClient: SIM_PUBLIC_LIMITS.randomizePerClient,
+      randomizeGlobal: SIM_PUBLIC_LIMITS.randomizeGlobal,
+      grantsPerClient: SIM_PUBLIC_LIMITS.grantsPerClient,
+      grantsGlobal: SIM_PUBLIC_LIMITS.grantsGlobal,
+      myCodePerClient: SIM_PUBLIC_LIMITS.myCodePerClient,
+      grantsTotal: 500,
+      keptElections: 5,
+    });
   });
 
   it('POST /sim/approve-pending is gone: 404 not_found after the gate', async () => {
@@ -332,9 +368,17 @@ describe('public simulator limits', () => {
       });
       assert.equal(sameNet.statusCode, 429);
       assert.equal((await publicRequest(t, { path: '/sim/status', client: 2 })).statusCode, 200);
+      // The v4 route shares the same per-client limit.
+      expectError(
+        await publicRequest(t, { path: '/sim/status/v4', client: 1 }),
+        429,
+        'rate_limited',
+        'v4 over the limit',
+      );
       // The window ends.
       clock.advance(windowS * 1000);
       assert.equal((await publicRequest(t, { path: '/sim/status', client: 1 })).statusCode, 200);
+      assert.equal((await publicRequest(t, { path: '/sim/status/v4', client: 1 })).statusCode, 200);
     } finally {
       await t.close();
     }
@@ -345,7 +389,7 @@ describe('public simulator limits', () => {
     const t = await startTestSim({ mode: 'public', now: clock.now, visitorRateMultiplier: 3 });
     try {
       const status = SimStatusSchema.parse(
-        (await publicRequest(t, { path: '/sim/status', client: 5 })).json(),
+        (await publicRequest(t, { path: '/sim/status/v4', client: 5 })).json(),
       );
       assert.deepEqual(status.limits, {
         statusPerClient: { max: 3600, windowS: 600 },
@@ -355,6 +399,10 @@ describe('public simulator limits', () => {
         grantsPerClient: { max: 15, windowS: 3600 },
         grantsGlobal: SIM_PUBLIC_LIMITS.grantsGlobal,
         myCodePerClient: { max: 90, windowS: 600 },
+        votePerClient: { max: 12, windowS: 3600 },
+        voteGlobal: SIM_PUBLIC_LIMITS.voteGlobal,
+        closePerClient: { max: 12, windowS: 3600 },
+        closeGlobal: SIM_PUBLIC_LIMITS.closeGlobal,
         grantsTotal: 500,
         keptElections: 5,
       });
@@ -449,6 +497,49 @@ describe('public simulator limits', () => {
       await t.close();
     }
   });
+
+  for (const [path, perClient, global] of [
+    ['/sim/vote', 'votePerClient', 'voteGlobal'],
+    ['/sim/close', 'closePerClient', 'closeGlobal'],
+  ] as const) {
+    it(`${path}: 4 per hour per client and 12 per hour in total, counted only when a job starts`, async () => {
+      assert.deepEqual(SIM_PUBLIC_LIMITS[perClient], { max: 4, windowS: 3600 });
+      assert.deepEqual(SIM_PUBLIC_LIMITS[global], { max: 12, windowS: 3600 });
+      const clock = testClock(NOW);
+      // No tier, no bootstrap codes, no election: every job fails at once.
+      const t = await startTestSim({ mode: 'public', now: clock.now });
+      const start = (client: number, body: unknown = {}) =>
+        publicRequest(t, { method: 'POST', path, client, body });
+      const startAndFinish = async (client: number): Promise<void> => {
+        const res = await start(client);
+        assert.equal(res.statusCode, 202, `${path} client ${client}: ${res.body}`);
+        const view = SimJobViewSchema.parse(res.json());
+        assert.equal(view.kind, path === '/sim/vote' ? 'vote' : 'close');
+        assertGrant(res, path);
+        await t.sim.idle();
+      };
+      try {
+        // A bad body costs nothing.
+        for (let i = 0; i < 6; i++) expectError(await start(1, { x: 1 }), 400, 'bad_request', path);
+        for (let i = 0; i < 4; i++) await startAndFinish(1);
+        const denied = await start(1);
+        expectError(denied, 429, 'rate_limited', `${path} fifth`);
+        assert.equal(denied.headers['retry-after'], '3600');
+        assert.match(ErrorBodySchema.parse(denied.json()).message ?? '', /from your address/);
+        // The global limit: 4 + 4 + 4 = 12, then everybody waits.
+        for (let i = 0; i < 4; i++) await startAndFinish(2);
+        for (let i = 0; i < 4; i++) await startAndFinish(3);
+        const global = await start(4);
+        expectError(global, 429, 'rate_limited', `${path} global`);
+        assert.match(ErrorBodySchema.parse(global.json()).message ?? '', /shared demo/);
+        // An hour later it is allowed again.
+        clock.advance(3600 * 1000);
+        await startAndFinish(4);
+      } finally {
+        await t.close();
+      }
+    });
+  }
 
   it('POST /sim/my-code: 30 per 10 minutes per client, every attempt counted', async () => {
     const t = await startTestSim({ mode: 'public', now: () => NOW });

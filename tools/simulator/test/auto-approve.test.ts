@@ -400,7 +400,7 @@ describe('the automatic simulated registrar (stub counties)', () => {
         lastPass: null,
         totals: { passes: 0, approved: 0, codesIssued: 0 },
       });
-      assert.equal(status.format, 'vs-sim-status/v3');
+      assert.equal(status.format, 'vs-sim-status/v4');
     });
   });
 

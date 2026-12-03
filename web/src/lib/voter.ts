@@ -1,8 +1,9 @@
 // The signed-in voter's page (site restructure A5): the elections that are open, each one verified
 // in this browser the way /manage/election verifies it (federal's signed manifest and lifecycle
 // records against the federal key pinned in this site's build), with the voter's own county tier's
-// view of it. Federal's unsigned list only nominates candidates; an election is shown as open only
-// when its verified records say OPEN. Pure (no DOM, no Vite), so web/test covers it.
+// view of it, and a link to its ballot (Phase 4b). Federal's unsigned list only nominates
+// candidates; an election is shown as open only when its verified records say OPEN. Pure (no DOM,
+// no Vite), so web/test covers it.
 import type {
   ElectionDetail,
   ElectionList,
@@ -160,6 +161,5 @@ export function countyLine(e: OpenElection): string {
 }
 
 export const VOTE_BUTTON_LABEL = 'Vote in this election';
-export const VOTE_NOT_BUILT_NOTE =
-  'Casting a ballot is the next part being built. When it is ready, this button opens your ballot: ' +
-  'it is encrypted in this browser and sent to your county, state and federal servers at once.';
+export const VOTE_NOTE =
+  'Your ballot is encrypted in this browser and sent to your county, state and federal servers at once.';

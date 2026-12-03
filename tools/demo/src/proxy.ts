@@ -34,6 +34,7 @@ import {
   HOST_HEALTH_FORMAT,
   HOST_PATHS,
   listTiers,
+  redactLoggedUrl,
   type FrontProxyErrorCode,
   type HostHealth,
   type JurisdictionsConfig,
@@ -235,10 +236,17 @@ export function filterResponseHeaders(
 }
 
 /** A path as it may appear in a log line: no query, at most 120 characters, a safe alphabet. */
+/**
+ * The path of a request target as the proxy logs it: no query, every long base64url-like segment
+ * (a tracking code, an alias, a credential id) replaced exactly as the tiers' request logs do
+ * (redactLoggedUrl), at most 120 characters of a safe alphabet.
+ */
 export function logPath(target: string): string {
   const q = target.indexOf('?');
   const path = q === -1 ? target : target.slice(0, q);
-  return path.slice(0, 120).replace(/[^A-Za-z0-9/_.:-]/g, '?');
+  return redactLoggedUrl(path)
+    .slice(0, 120)
+    .replace(/[^A-Za-z0-9/_.:-]/g, '?');
 }
 
 const LOG_LINES_PER_MINUTE = 30;

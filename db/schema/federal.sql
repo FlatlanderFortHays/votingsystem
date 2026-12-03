@@ -58,6 +58,27 @@ BEGIN
 END;
 $function$;
 
+CREATE OR REPLACE FUNCTION vs_roster_keys_revoke_only()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+  IF OLD.status <> 'active' OR NEW.status <> 'revoked'
+     OR NEW.credential_id IS DISTINCT FROM OLD.credential_id
+     OR NEW.election_id IS DISTINCT FROM OLD.election_id
+     OR NEW.county_id IS DISTINCT FROM OLD.county_id
+     OR NEW.alias IS DISTINCT FROM OLD.alias
+     OR NEW.public_key IS DISTINCT FROM OLD.public_key
+     OR NEW.algorithm IS DISTINCT FROM OLD.algorithm
+     OR NEW.county_board_seq IS DISTINCT FROM OLD.county_board_seq
+     OR NEW.board_seq IS DISTINCT FROM OLD.board_seq
+     OR NEW.added_at IS DISTINCT FROM OLD.added_at THEN
+    RAISE EXCEPTION 'vs: a roster key can only be revoked, once' USING ERRCODE = 'VS001';
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+
 
 -- Table schema_migrations
 CREATE TABLE schema_migrations (
@@ -93,7 +114,7 @@ CREATE TABLE board_entries (
   CONSTRAINT board_entries_pkey PRIMARY KEY (seq),
   CONSTRAINT board_entries_entry_hash_key UNIQUE (entry_hash),
   CONSTRAINT board_entries_entry_hash_check CHECK (octet_length(entry_hash) = 32),
-  CONSTRAINT board_entries_entry_type_check CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text])),
+  CONSTRAINT board_entries_entry_type_check CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text])),
   CONSTRAINT board_entries_prev_hash_check CHECK (octet_length(prev_hash) = 32),
   CONSTRAINT board_entries_seq_check CHECK (seq >= 1),
   CONSTRAINT board_entries_sig_check CHECK (octet_length(sig) = 64)
@@ -328,6 +349,7 @@ CREATE TABLE webauthn_challenges (
   created_at timestamp with time zone NOT NULL,
   expires_at timestamp with time zone NOT NULL,
   used_at timestamp with time zone,
+  election_id text,
   CONSTRAINT webauthn_challenges_pkey PRIMARY KEY (id),
   CONSTRAINT webauthn_challenges_challenge_key UNIQUE (challenge),
   CONSTRAINT webauthn_challenges_enrollment_code_id_fkey FOREIGN KEY (enrollment_code_id) REFERENCES enrollment_codes(id),
@@ -335,8 +357,10 @@ CREATE TABLE webauthn_challenges (
   CONSTRAINT webauthn_challenges_session_id_fkey FOREIGN KEY (session_id) REFERENCES sessions(id),
   CONSTRAINT webauthn_challenges_challenge_check CHECK (octet_length(challenge) = 32),
   CONSTRAINT webauthn_challenges_check CHECK (flow = 'login'::text OR principal_id IS NOT NULL AND (enrollment_code_id IS NULL) <> (session_id IS NULL)),
-  CONSTRAINT webauthn_challenges_check1 CHECK (flow = 'register'::text OR principal_id IS NULL AND enrollment_code_id IS NULL AND session_id IS NULL),
-  CONSTRAINT webauthn_challenges_flow_check CHECK (flow = ANY (ARRAY['register'::text, 'login'::text]))
+  CONSTRAINT webauthn_challenges_check1 CHECK (flow <> 'login'::text OR principal_id IS NULL AND enrollment_code_id IS NULL AND session_id IS NULL),
+  CONSTRAINT webauthn_challenges_election_id_check CHECK (election_id ~ '^[a-z0-9][a-z0-9-]{0,63}$'::text),
+  CONSTRAINT webauthn_challenges_flow_check CHECK (flow = ANY (ARRAY['register'::text, 'login'::text, 'voting_key'::text])),
+  CONSTRAINT webauthn_challenges_voting_key_check CHECK ((flow = 'voting_key'::text) = (election_id IS NOT NULL) AND (flow <> 'voting_key'::text OR session_id IS NOT NULL AND enrollment_code_id IS NULL))
 );
 GRANT SELECT, INSERT, DELETE ON webauthn_challenges TO vote_app;
 GRANT UPDATE (used_at) ON webauthn_challenges TO vote_app;
@@ -389,6 +413,65 @@ CREATE TABLE election_manifests (
 CREATE TRIGGER election_manifests_append_only BEFORE DELETE OR UPDATE ON election_manifests FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
 CREATE TRIGGER election_manifests_no_truncate BEFORE TRUNCATE ON election_manifests FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
 GRANT SELECT, INSERT ON election_manifests TO vote_app;
+
+
+-- Table roster_keys
+CREATE TABLE roster_keys (
+  credential_id text NOT NULL,
+  election_id text NOT NULL,
+  county_id text NOT NULL,
+  alias text NOT NULL,
+  public_key bytea NOT NULL,
+  algorithm integer NOT NULL,
+  county_board_seq bigint NOT NULL,
+  board_seq bigint NOT NULL,
+  status text DEFAULT 'active'::text NOT NULL,
+  added_at timestamp with time zone NOT NULL,
+  revoked_at timestamp with time zone,
+  revoked_county_board_seq bigint,
+  revoke_board_seq bigint,
+  CONSTRAINT roster_keys_pkey PRIMARY KEY (credential_id),
+  CONSTRAINT roster_keys_board_seq_fkey FOREIGN KEY (board_seq) REFERENCES board_entries(seq),
+  CONSTRAINT roster_keys_election_id_fkey FOREIGN KEY (election_id) REFERENCES election_state(election_id),
+  CONSTRAINT roster_keys_revoke_board_seq_fkey FOREIGN KEY (revoke_board_seq) REFERENCES board_entries(seq),
+  CONSTRAINT roster_keys_algorithm_check CHECK (algorithm = ANY (ARRAY['-8'::integer, '-7'::integer, '-257'::integer])),
+  CONSTRAINT roster_keys_alias_check CHECK (alias ~ '^[A-Za-z0-9_-]{21}[AQgw]$'::text),
+  CONSTRAINT roster_keys_check CHECK ((status = 'active'::text) = (revoked_at IS NULL)),
+  CONSTRAINT roster_keys_check1 CHECK ((status = 'active'::text) = (revoked_county_board_seq IS NULL)),
+  CONSTRAINT roster_keys_check2 CHECK ((status = 'active'::text) = (revoke_board_seq IS NULL)),
+  CONSTRAINT roster_keys_county_board_seq_check CHECK (county_board_seq >= 1),
+  CONSTRAINT roster_keys_county_id_check CHECK (county_id ~ '^[a-z][a-z0-9-]{0,31}$'::text),
+  CONSTRAINT roster_keys_credential_id_check CHECK (credential_id ~ '^[A-Za-z0-9_-]+$'::text AND length(credential_id) >= 22 AND length(credential_id) <= 1366),
+  CONSTRAINT roster_keys_public_key_check CHECK (octet_length(public_key) >= 1 AND octet_length(public_key) <= 2048),
+  CONSTRAINT roster_keys_revoked_county_board_seq_check CHECK (revoked_county_board_seq >= 1),
+  CONSTRAINT roster_keys_status_check CHECK (status = ANY (ARRAY['active'::text, 'revoked'::text]))
+);
+CREATE INDEX roster_keys_by_alias ON roster_keys USING btree (election_id, county_id, alias);
+CREATE UNIQUE INDEX roster_keys_one_active ON roster_keys USING btree (election_id, alias) WHERE (status = 'active'::text);
+CREATE TRIGGER roster_keys_no_delete BEFORE DELETE ON roster_keys FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER roster_keys_no_truncate BEFORE TRUNCATE ON roster_keys FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER roster_keys_revoke_only BEFORE UPDATE ON roster_keys FOR EACH ROW EXECUTE FUNCTION vs_roster_keys_revoke_only();
+GRANT SELECT, INSERT ON roster_keys TO vote_app;
+GRANT UPDATE (status, revoked_at, revoked_county_board_seq, revoke_board_seq) ON roster_keys TO vote_app;
+
+
+-- Table spoiled_ballots
+CREATE TABLE spoiled_ballots (
+  tc bytea NOT NULL,
+  election_id text NOT NULL,
+  county_id text NOT NULL,
+  board_seq bigint NOT NULL,
+  spoiled_at timestamp with time zone NOT NULL,
+  CONSTRAINT spoiled_ballots_pkey PRIMARY KEY (tc),
+  CONSTRAINT spoiled_ballots_board_seq_key UNIQUE (board_seq),
+  CONSTRAINT spoiled_ballots_board_seq_fkey FOREIGN KEY (board_seq) REFERENCES board_entries(seq),
+  CONSTRAINT spoiled_ballots_election_id_fkey FOREIGN KEY (election_id) REFERENCES election_state(election_id),
+  CONSTRAINT spoiled_ballots_county_id_check CHECK (county_id ~ '^[a-z][a-z0-9-]{0,31}$'::text),
+  CONSTRAINT spoiled_ballots_tc_check CHECK (octet_length(tc) = 32)
+);
+CREATE TRIGGER spoiled_ballots_append_only BEFORE DELETE OR UPDATE ON spoiled_ballots FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER spoiled_ballots_no_truncate BEFORE TRUNCATE ON spoiled_ballots FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
+GRANT SELECT, INSERT ON spoiled_ballots TO vote_app;
 
 
 -- Table fingerprints

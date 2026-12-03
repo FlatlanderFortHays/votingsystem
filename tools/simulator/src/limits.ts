@@ -17,7 +17,12 @@ export type SimLimitName = keyof typeof SIM_PUBLIC_LIMITS;
 /** The key of the one shared bucket of a global limit. */
 const GLOBAL_KEY = 'global';
 /** Global limits share one bucket; the others are per client. */
-const GLOBAL_LIMITS: ReadonlySet<SimLimitName> = new Set(['randomizeGlobal', 'grantsGlobal']);
+const GLOBAL_LIMITS: ReadonlySet<SimLimitName> = new Set([
+  'randomizeGlobal',
+  'grantsGlobal',
+  'voteGlobal',
+  'closeGlobal',
+]);
 
 /** Readable texts for a 429 (the website shows its own text from the code and retry-after). */
 const LIMIT_TEXT: Record<SimLimitName, string> = {
@@ -28,6 +33,10 @@ const LIMIT_TEXT: Record<SimLimitName, string> = {
   grantsPerClient: 'too many registrar or admin accounts requested from your address',
   grantsGlobal: 'too many registrar or admin accounts requested on this shared demo',
   myCodePerClient: 'too many enrollment code requests from your address',
+  votePerClient: 'too many Simulate voting runs from your address',
+  voteGlobal: 'too many Simulate voting runs on this shared demo',
+  closePerClient: 'too many Close voting runs from your address',
+  closeGlobal: 'too many Close voting runs on this shared demo',
 };
 
 /**

@@ -1,6 +1,8 @@
 // Randomize election's draws (Phase 4a spec 7.4 step 2, 7.5): the optional-option draws come
 // first, one per optional option; the popularity draws follow in a fixed order; every share is in
-// bounds and each contest's shares sum to 100; a seeded random reproduces everything.
+// bounds and each contest's shares sum to 100; a seeded random reproduces everything. Simulate
+// voting's drawChoice (Phase 4b spec 6.2): one draw, cumulative over the given option order, its
+// distribution follows the shares, and a seeded random reproduces it.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
@@ -12,6 +14,7 @@ import {
   type JurisdictionsConfig,
 } from '@vs/shared';
 import {
+  drawChoice,
   drawIncludeOptional,
   drawPopularity,
   LEADER_SHARE,
@@ -226,5 +229,83 @@ describe('simElectionId', () => {
   it("is 'sim-YYYYMMDD-HHMMSS' in UTC", () => {
     assert.equal(simElectionId(new Date('2026-12-01T09:05:07.123Z')), 'sim-20261201-090507');
     assert.equal(simElectionId(new Date('2027-01-31T23:59:59.999Z')), 'sim-20270131-235959');
+  });
+});
+
+describe('drawChoice', () => {
+  const shares = [
+    { optionId: 'team-a', share: 48 },
+    { optionId: 'team-b', share: 47 },
+    { optionId: 'team-c', share: 5 },
+  ];
+
+  it('is cumulative over the given order, with exactly one draw', () => {
+    const at = (u: number): string => {
+      let draws = 0;
+      const pick = drawChoice(shares, () => {
+        draws += 1;
+        return u;
+      });
+      assert.equal(draws, 1);
+      return pick;
+    };
+    assert.equal(at(0), 'team-a');
+    assert.equal(at(0.4799), 'team-a');
+    assert.equal(at(0.48), 'team-b');
+    assert.equal(at(0.9499), 'team-b');
+    assert.equal(at(0.95), 'team-c');
+    assert.equal(at(0.999999999), 'team-c');
+    // Order matters: the same u picks by position.
+    assert.equal(
+      drawChoice([...shares].reverse(), () => 0),
+      'team-c',
+    );
+  });
+
+  it('skips zero, negative and non-finite shares; all zero is uniform by position', () => {
+    const odd = [
+      { optionId: 'x', share: 0 },
+      { optionId: 'y', share: -5 },
+      { optionId: 'z', share: Number.NaN },
+      { optionId: 'w', share: 10 },
+    ];
+    for (const u of [0, 0.3, 0.99])
+      assert.equal(
+        drawChoice(odd, () => u),
+        'w',
+      );
+    const zero = [
+      { optionId: 'x', share: 0 },
+      { optionId: 'y', share: 0 },
+    ];
+    assert.equal(
+      drawChoice(zero, () => 0.1),
+      'x',
+    );
+    assert.equal(
+      drawChoice(zero, () => 0.9),
+      'y',
+    );
+    assert.throws(() => drawChoice([], () => 0.5), RangeError);
+  });
+
+  it('follows the shares over many draws and is reproducible with a seeded random', () => {
+    const counts = new Map<string, number>();
+    const random = seeded(42);
+    const n = 20_000;
+    for (let i = 0; i < n; i++) {
+      const pick = drawChoice(shares, random);
+      counts.set(pick, (counts.get(pick) ?? 0) + 1);
+    }
+    for (const { optionId, share } of shares) {
+      const got = ((counts.get(optionId) ?? 0) / n) * 100;
+      assert.ok(Math.abs(got - share) < 1.5, `${optionId}: ${got.toFixed(2)}% vs ${share}%`);
+    }
+    const run = (seed: number): string[] => {
+      const r = seeded(seed);
+      return Array.from({ length: 50 }, () => drawChoice(shares, r));
+    };
+    assert.deepEqual(run(7), run(7));
+    assert.notDeepEqual(run(7), run(8));
   });
 });

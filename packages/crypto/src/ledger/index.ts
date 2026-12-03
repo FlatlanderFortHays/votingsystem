@@ -47,6 +47,15 @@ export type {
 } from './board.js';
 export { computeTrackingCode, formatTrackingCode, parseTrackingCode } from './tracking.js';
 export {
+  CAST_CHALLENGE_TAG,
+  computeCastChallenge,
+  computeSpoilChallenge,
+  SPOIL_CHALLENGE_TAG,
+  confirmationPayload,
+  verifyConfirmationSignature,
+} from './cast.js';
+export type { ConfirmationFields } from './cast.js';
+export {
   sortBallotRefs,
   selectActiveRefs,
   computeSubmissionSetHash,

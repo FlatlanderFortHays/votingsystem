@@ -1,7 +1,7 @@
 // Vote -> Already registered (site restructure A5): passkey sign-in (no username), then the voter's
 // page. It lists the elections that are open, each verified in this browser against the federal key
-// pinned in the site's build (lib/voter.ts), with a Vote button that stays disabled until ballot
-// casting (Phase 4b) is built. The registration and passkeys stay available, collapsed. Arriving
+// pinned in the site's build (lib/voter.ts), each with a "Vote in this election" link to its ballot
+// page (Phase 4b). The registration and passkeys stay available, collapsed. Arriving
 // from Register to vote with `?notice=already-registered` repeats "It looks like you are already
 // registered" (that one fact, nothing about any application).
 import { useCallback, useEffect, useId, useState } from 'react';
@@ -29,6 +29,8 @@ import {
 import { fixedDelay } from '../lib/polling.js';
 import { ALREADY_REGISTERED_TEXT } from '../lib/register-flow.js';
 import {
+  ballotPath,
+  checkVotePath,
   electionStatusPath,
   hasAlreadyRegisteredNotice,
   PAGE_PATHS,
@@ -41,7 +43,7 @@ import {
   loadOpenElections,
   OPEN_ELECTIONS_POLL_MS,
   VOTE_BUTTON_LABEL,
-  VOTE_NOT_BUILT_NOTE,
+  VOTE_NOTE,
   type OpenElectionsResult,
 } from '../lib/voter.js';
 import { createPasskey, passkeysSupported } from '../lib/webauthn.js';
@@ -385,13 +387,18 @@ function OpenElections({ countyId }: { countyId: string }) {
                     </p>
                     <p>{countyLine(e)}</p>
                     <div className="actions">
-                      <button type="button" disabled aria-describedby={noteId}>
+                      <Link
+                        to={ballotPath(countyId, e.electionId)}
+                        className="button"
+                        aria-describedby={noteId}
+                      >
                         {VOTE_BUTTON_LABEL}
-                      </button>
+                      </Link>
                       <Link to={electionStatusPath(e.electionId)}>Election status</Link>
+                      <Link to={checkVotePath(countyId)}>Check my vote</Link>
                     </div>
                     <p id={noteId} className="hint">
-                      {VOTE_NOT_BUILT_NOTE}
+                      {VOTE_NOTE}
                     </p>
                   </li>
                 );

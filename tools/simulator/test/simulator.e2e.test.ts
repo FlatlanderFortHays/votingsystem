@@ -20,8 +20,10 @@ import {
   listTiers,
   listTrustees,
   SimJobViewSchema,
+  SIM_PATHS,
   SimMyCodeResponseSchema,
   SimStatusSchema,
+  SimStatusV3Schema,
   TierCountsSchema,
   TierElectionStatusSchema,
   TrusteePublicKeySchema,
@@ -131,8 +133,10 @@ const errorOf = (a: RawAnswer): string | undefined => (a.body as { error?: strin
 const corsHeaders = (a: RawAnswer): string[] =>
   Object.keys(a.headers).filter((h) => h.toLowerCase().startsWith('access-control-'));
 
+// Phase 4b: the current site reads /sim/status/v4; /sim/status stays the frozen v3 document for
+// sites built before it (checked in the request-gate test below).
 async function simStatus(): Promise<SimStatus> {
-  return SimStatusSchema.parse(await (await fetch(`${base}/sim/status`)).json());
+  return SimStatusSchema.parse(await (await fetch(`${base}${SIM_PATHS.statusV4}`)).json());
 }
 
 async function startJob(path: string, body: unknown): Promise<SimJobView> {
@@ -416,8 +420,11 @@ describe(
         manualCodes.push(entry.code);
 
         // The status shows how many codes wait, never a code.
-        const statusText = await (await fetch(`${base}/sim/status`)).text();
+        const statusText = await (await fetch(`${base}${SIM_PATHS.statusV4}`)).text();
         const status = SimStatusSchema.parse(JSON.parse(statusText));
+        const v3Text = await (await fetch(`${base}${SIM_PATHS.status}`)).text();
+        assert.equal(SimStatusV3Schema.parse(JSON.parse(v3Text)).codesWaiting, 1);
+        assert.equal(ENROLLMENT_CODE_RE.test(v3Text), false);
         assert.equal(status.codesWaiting, 1);
         assert.equal(status.autoApprove.totals.approved, 1);
         assert.equal(ENROLLMENT_CODE_RE.test(statusText), false);
@@ -543,7 +550,10 @@ describe(
 
       const plainGet = await raw('GET', '/sim/status', { host: HOST() });
       assert.equal(plainGet.status, 200);
-      SimStatusSchema.parse(plainGet.body);
+      SimStatusV3Schema.parse(plainGet.body); // the old site's route keeps the v3 document
+      const plainV4 = await raw('GET', SIM_PATHS.statusV4, { host: HOST() });
+      assert.equal(plainV4.status, 200);
+      SimStatusSchema.parse(plainV4.body);
       assert.equal(plainGet.headers['cache-control'], 'no-store');
       assert.equal(plainGet.headers['x-content-type-options'], 'nosniff');
 
