@@ -1,7 +1,7 @@
 // "Simulate cheating" (DESIGN 11.4, 20; Phase 5b spec 9.3): a county stuffs or tosses ballots, or a
 // state edits stored ballots, straight in the database, as a dishonest insider would. A confirm
 // dialog first; the simulator's job does the writing (POST /sim/cheat). The list shows what was
-// done in this election; the cheating checks above and the count below show what caught it. Team
+// done in this election; the cheating checks below it and the Count step show what caught it. Team
 // names are untrusted text, rendered as text only.
 import { useId, useState, type FormEvent } from 'react';
 import { listCounties, SIM_CHEAT, type SimCheatMethod, type SimCheatView } from '@vs/shared';
@@ -50,7 +50,6 @@ export function CheatPanel({
   const job = sim.status?.job ?? null;
   const jobHere =
     job !== null && job.kind === 'cheat' && job.electionId === electionId ? job : null;
-  const labels = new Map(teams.map((t) => [t.optionId, t.label]));
   const target = cheatTargetName(cfg, form);
   // A team chosen before the verified names arrived stays valid; pick the first one otherwise.
   const optionId =
@@ -98,8 +97,8 @@ export function CheatPanel({
       <p>
         Change this election's stored ballots before the count, as a dishonest insider with database
         rights (and the tier's signing key) would. The simulator writes straight into one tier's
-        database; then watch the cheating checks above and the count below catch it: the count takes
-        each county's result only from the two databases that still agree.
+        database; then watch the cheating checks below flag it and the Count step catch it: the
+        count takes each county's result only from the two databases that still agree.
       </p>
       {section.note !== null && <p className="hint">{section.note}</p>}
       <form onSubmit={onSubmit} noValidate aria-labelledby={`${id}-title`}>
@@ -210,16 +209,7 @@ export function CheatPanel({
         )}
       </div>
       {jobHere !== null && <SimJobView job={jobHere} />}
-      <h3>Cheating done in this election</h3>
-      {cheats.length === 0 ? (
-        <p className="hint">None yet.</p>
-      ) : (
-        <ul className="plain-list count-list">
-          {cheats.map((c, i) => (
-            <li key={`${c.at}-${i}`}>{cheatEntryText(cfg, c, labels)}</li>
-          ))}
-        </ul>
-      )}
+      <CheatsDone cheats={cheats} teams={teams} />
       <ConfirmDialog
         open={confirming}
         title={`Write into ${target}'s database?`}
@@ -233,5 +223,33 @@ export function CheatPanel({
         <p>{cheatConfirmText(target)}</p>
       </ConfirmDialog>
     </section>
+  );
+}
+
+/** The cheats the simulator did in this election (its status; team names as text only). */
+export function CheatsDone({
+  cheats,
+  teams,
+  emptyText = 'None yet.',
+}: {
+  cheats: readonly SimCheatView[];
+  teams: readonly { optionId: string; label: string }[];
+  emptyText?: string;
+}) {
+  const { cfg } = useApp();
+  const labels = new Map(teams.map((t) => [t.optionId, t.label]));
+  return (
+    <>
+      <h3>Cheating done in this election</h3>
+      {cheats.length === 0 ? (
+        <p className="hint">{emptyText}</p>
+      ) : (
+        <ul className="plain-list count-list">
+          {cheats.map((c, i) => (
+            <li key={`${c.at}-${i}`}>{cheatEntryText(cfg, c, labels)}</li>
+          ))}
+        </ul>
+      )}
+    </>
   );
 }

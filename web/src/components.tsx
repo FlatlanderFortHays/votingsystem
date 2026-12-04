@@ -57,10 +57,21 @@ export function CountySelect({
 }
 
 /** h1 that receives focus when the page opens, so screen readers announce the new page. */
-export function PageTitle({ children }: { children: string }) {
+export function PageTitle({
+  children,
+  documentTitle,
+}: {
+  children: string;
+  /** The tab's title when it differs from the h1 (the election wizard adds the step's name). */
+  documentTitle?: string;
+}) {
   const ref = useRef<HTMLHeadingElement>(null);
+  // The title first, then the focus (as before the split), so the new title is in place when the
+  // h1 is announced; the h1 is focused only when its own text changes.
   useEffect(() => {
-    document.title = `${children} · VotingSystem`;
+    document.title = `${documentTitle ?? children} · VotingSystem`;
+  }, [children, documentTitle]);
+  useEffect(() => {
     ref.current?.focus();
   }, [children]);
   return (

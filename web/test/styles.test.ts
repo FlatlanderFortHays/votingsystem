@@ -5,7 +5,8 @@
 // skip link) is not hidden under the fixed SIMULATION banner (WCAG 2.4.11). Phase 5b: the cheating
 // flag's outline (or its halo) stands out at 3:1 on every fill in both themes, the team, tie
 // and withheld fills stand out from the configured counties' edge and from each other, and the
-// election list's Winner column is shown at phone width.
+// election list's Winner column is shown at phone width. The election wizard (2026-12-04): its
+// bar marks the step shown by a thick underline bar, not by colour alone.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
@@ -147,5 +148,16 @@ describe('styles.css', () => {
   it('keeps #fragment targets clear of the fixed SIMULATION banner', () => {
     assert.match(css, /html\s*\{[^}]*scroll-padding-top:\s*var\(--banner-h\)/);
     assert.match(css, /\.sim-banner\s*\{[^}]*position:\s*fixed/);
+  });
+
+  it('marks the shown step of the election wizard by a bar, not colour alone', () => {
+    assert.match(
+      css,
+      /\.step-bar-nav \.progress-step\[aria-current='step'\]\s*\{[^}]*border-bottom-color:\s*var\(--accent\)/,
+    );
+    assert.match(
+      css,
+      /\.step-bar-nav \.progress-step\s*\{[^}]*border-bottom:\s*3px solid transparent/,
+    );
   });
 });

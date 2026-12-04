@@ -4,6 +4,7 @@
 // redirect target and every in-app link built here is a fixed path from this module plus a query
 // string built with encodeURIComponent: no target ever comes from the URL, so no open redirect is
 // possible.
+import type { ElectionStepId } from './election-wizard.js';
 
 export type PageId =
   | 'home'
@@ -220,9 +221,12 @@ export function electionStatusPath(electionId: string): string {
   return pathWithQuery(PAGE_PATHS['manage-election'], { election: electionId });
 }
 
-/** The election wizard's page of one election (Phase 5a). */
-export function electionPagePath(electionId: string): string {
-  return pathWithQuery(PAGE_PATHS.election, { election: electionId });
+/** The election wizard's page of one election (Phase 5a), optionally on one step (`&step=`). */
+export function electionPagePath(electionId: string, step?: ElectionStepId): string {
+  return pathWithQuery(
+    PAGE_PATHS.election,
+    step === undefined ? { election: electionId } : { election: electionId, step },
+  );
 }
 
 /** The ballot of one election at one county: the voting wizard with both chosen (Phase 5a). */

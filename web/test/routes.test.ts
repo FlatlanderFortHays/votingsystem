@@ -234,6 +234,10 @@ describe('election, ballot and Check my vote paths', () => {
   it('links an election page and its status page by id, encoded', () => {
     assert.equal(electionPagePath('sim-20261201-1'), '/elections/view?election=sim-20261201-1');
     assert.equal(electionPagePath('a&b c'), '/elections/view?election=a%26b%20c');
+    assert.equal(
+      electionPagePath('sim-20261201-1', 'vote'),
+      '/elections/view?election=sim-20261201-1&step=vote',
+    );
     assert.equal(electionStatusPath('sim-1'), '/manage/election?election=sim-1');
     assert.deepEqual(matchRoute('/elections/view', '?election=x'), {
       kind: 'page',

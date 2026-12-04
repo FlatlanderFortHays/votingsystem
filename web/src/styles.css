@@ -1458,6 +1458,45 @@ fieldset.choice legend {
   margin: 0;
 }
 
+/* The election wizard's navigable step bar (2026-12-04): reachable steps are links; the step
+   shown below the bar (aria-current="step") is marked by a thick underline bar and bold text, not
+   by colour alone. The "in progress" mark is where the election is, not the step shown, so it
+   loses the Vote wizard's underline here. */
+.step-bar-nav .progress-step {
+  border-bottom: 3px solid transparent;
+  padding-bottom: 0.1rem;
+}
+
+.step-bar-nav .progress-step[aria-current='step'] {
+  border-bottom-color: var(--accent);
+}
+
+.step-bar-nav .progress-step[aria-current='step'] .progress-body strong {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.step-bar-nav .mark-current .progress-body strong {
+  text-decoration: none;
+}
+
+.step-bar-nav a {
+  display: inline-block;
+  padding: 0.15rem 0;
+}
+
+.wizard-nav {
+  margin: 1.5rem 0 1rem;
+}
+
+.wizard-nav .actions {
+  margin-top: 0.5rem;
+}
+
+.wizard-next-reason {
+  margin: 0.35rem 0 0;
+}
+
 /* A button that reads like a link, inside running text. */
 .link-button {
   display: inline;

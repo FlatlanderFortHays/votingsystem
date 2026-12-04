@@ -74,6 +74,10 @@ Phase 4b (voting), Phase 5a (two wizards, per-year registration, editable electi
   - the two **cheating flags** on the map, computed in the browser from public data (§11.4);
   - the simulator status is `vs-sim-status/v6` at `/sim/status/v6`; v5, v4 and v3 stay frozen
     (§20).
+- Built 2026-12-04 after Phase 5b, website only: Simulated elections is a **step-by-step
+  wizard**, one step at a time like the voting wizard, with eight steps: Create, Setup, Register
+  voters, Vote, Cheat (optional), Close voting, Count and Results. Each step's mark comes from what
+  the browser verified (§15).
 - Not built yet (after Phase 5b): the attack scenarios marked Must in THREAT_MODEL as one
   `npm run scorecard`, the scorecard against mail-in, and the How it's secured page.
 
@@ -1979,8 +1983,8 @@ are real places, so the site must never look like official election infrastructu
 | `/vote/enroll` | voter | a code a registrar gave you (an enrollment or a recovery code) → passkey, then sign in (built) |
 | `/vote/check?county=` | anyone with a receipt or a tracking code | Check my vote: the 3-line status from `tc`, no sign-in (§10.5; built in Phase 4b, below) |
 | `/elections` | anyone | the **election wizard's list** (Phase 5a, below): the demo year with Start next year, New election, and the simulator's elections (built) |
-| `/elections/new` | anyone | the **New election** form (Phase 5a, below) (built) |
-| `/elections/view?election=` | anyone | **one election's page** (Phase 5a, below): setup steps, simulated registration and voting, Vote yourself, the turnout map, Close voting, Behind the scenes (built); since Phase 5b also Cheating checks, Simulate cheating, Count and Totals (built) |
+| `/elections/new` | anyone | the **New election** form (Phase 5a, below); since 2026-12-04 step 1 (Create) of the election wizard, with the same step bar (built) |
+| `/elections/view?election=&step=` | anyone | **one election, one step at a time** (Phase 5a; a step-by-step wizard since 2026-12-04, below): `&step=create\|setup\|register\|vote\|cheat\|close\|count\|results`; no step = the default step. Old links without `step` keep working (built) |
 | `/manage` | anyone | **Behind the scenes** (Phase 5a; before, Manage Election): the staff pages as cards, reached from each election's page rather than the main menu. Every page under it has a sub-navigation (Election status, Election admin, County registrar, Staff roles) (built) |
 | `/manage/dev` | anyone | **Staff roles** (Phase 5a; before, Dev options with the test controls): Become a registrar, Become election admin, the simulated registrar's status and the limits (below) |
 | `/manage/admin` | election admin | passkey sign-in at federal; create, start the key ceremony, upload trustee `.pub.json` files (checked in the browser first), finalize with the voting window, open, close behind a confirm dialog (built). Since Phase 5b, next to the key ceremony: at CLOSED **Start the count…** behind a confirm dialog ("Start the count?": "Federal takes a fresh look at every county's three databases, signs the count basis and moves the election to Tallying at every tier. This cannot be undone.", with the hint to wait until Election status shows every tier Closed); at TALLYING the basis per county, "Decryption shares: N of 4" with each trustee's state and any refused upload, **Upload decryption shares (.shares.json)** (at most 1 MiB, checked in the browser first: a secret `.share.json` is refused without sending anything, then the schema, the election, the basis hash and every proof), and **Certify** with federal's 409 texts; at CERTIFIED a "Certified" notice (built) |
@@ -1988,8 +1992,8 @@ are real places, so the site must never look like official election infrastructu
 | `/manage/election` | public | the election at every tier: state, manifest hash, last record, Match / Catching up / Mismatch. The browser verifies federal's manifest and records against the pinned key and re-checks each tier's record itself. Built for all 19 tiers: the map coloured by each county's sync status, plus a list grouped by state. Since Phase 5b, from TALLYING on, each tier's row has a **Results** cell from its `/results` (polled with the page, every 5 s), every entry verified in the browser: "3 of 3 published ✓", "basis refused (<reason>)", "waiting for shares (2 of 4)", "did not answer" or "–" |
 | `/manage/enroll` | registrar, election admin | staff enrollment: a county's code (any role) or, with "Federal election office", an election admin's code → passkey, then the registrar or admin page (built) |
 | old URLs | anyone | ten redirects (`OLD_PATH_REDIRECTS`): `/register` and `/login` → `/vote`; `/enroll` → `/manage/enroll`; `/registrar` → `/manage/registrar`; `/election` → `/manage/election`; `/admin` → `/manage/admin`; (Phase 4b) `/check` → `/vote/check`; and (Phase 5a) `/vote/register`, `/vote/sign-in` and `/vote/ballot`, now steps of the voting wizard, → `/vote`. Each keeps the query string, so `/vote/ballot?county=&election=` opens the wizard on that election. Each target is a fixed page path in `web/src/lib/routes.ts`, never taken from the URL, so there is no open redirect and no redirect chain. Any other path shows "Page not found" |
-| `/dashboard` | public | folded into each election's page: the map's table lists every county's ballot counts **at all 3 tiers side by side** and registered voters, and the Cheating checks section the flags with their evidence (§11.4) |
-| `/results` | public | folded into each election's page (Phase 5b): the Totals section with the map coloured by county winner and county / state / federal results side by side. There is no separate page |
+| `/dashboard` | public | folded into each election's page: the map's table lists every county's ballot counts **at all 3 tiers side by side** and registered voters, and the Cheating checks panel (on the Vote, Cheat and Results steps) the flags with their evidence (§11.4) |
+| `/results` | public | folded into each election's page (Phase 5b): the totals (the Results step since 2026-12-04) with the map coloured by county winner and county / state / federal results side by side. There is no separate page |
 | `/secured` | public | **How it's secured** (after Phase 5b): one plain-language section per part of the system, each tagged with its course concept (confidentiality, integrity, availability, authentication, access control, privacy, separation of duties, auditing) and linked to the test button that demonstrates it |
 | `/outbox` | dev | simulated email: vote notices, enrollment letters (Should) |
 
@@ -2201,8 +2205,9 @@ tiers (§10.5) and shows one line each: "Recorded ✓ (current, board #N)", "Rep
 ballot", "Spoiled (audited, never counted)", "Not found", "Invalid signature ✗" (red) or "Did not
 answer". No sign-in and no polling, and it works after close.
 
-**The election wizard** (Simulated elections, Phase 5a, 2026-12-03). Its logic is in
-`web/src/lib/elections.ts` (node tests). It talks to the simulator (`/sim/status/v5` and the job
+**The election wizard** (Simulated elections, Phase 5a, 2026-12-03; one step at a time since
+2026-12-04). Its logic is in `web/src/lib/elections.ts` and, for the steps, the pure
+`web/src/lib/election-wizard.ts` (node tests for both). It talks to the simulator (`/sim/status/v5` and the job
 routes, §20; since Phase 5b `/sim/status/v6`, and the site never reads v5 any more) and checks
 everything federal signs in the browser. Election and team names are
 untrusted free text: rendered only as text, never in a URL or an interpreted attribute.
@@ -2234,72 +2239,195 @@ untrusted free text: rendered only as text, never in a URL or an interpreted att
   simulator (`electionFormIssues` in `@vs/shared`): the name and team names within their bounds (§7),
   team names unique, percents whole numbers of at least 1, "Total: N%" exactly 100. Each error sits
   next to its field (`aria-describedby`). **Create** posts `POST /sim/elections`, shows the job's
-  progress and opens the election's page as soon as the job knows its id.
-- **`/elections/view?election=<id>`, one election.** An id that isn't valid shows "This election
-  link is not valid". Sections:
-  1. the name, year and teams, from the manifest verified in the browser once there is one, else
-     from the simulator's entry;
-  2. **Setup**, each step checked off **only from data verified in this browser** against the
-     pinned federal key, never from the job's text (shown below as a live note): Election created
-     (record 1), Key ceremony started (record 2), Trustee keys and proofs: N of 4 (each proof of
-     knowledge checked in the browser), Signed manifest (verified, with its name, year and teams),
-     Every state and county follows: N of M (each tier's own signed record from
-     `/election-status`), Voting open (record 3, with how many follow);
-  3. **Simulated voters registered for <year>: N of T** (v5 `voters`) and **Simulate
-     registration**;
-  4. while OPEN: **Simulate voting** (`{electionId}`), **Vote yourself** (the voting wizard with
-     `?election=`), **this election's turnout map** (`MapView` with `/counts?election=`), and **Close
-     voting** behind a confirm dialog ("Close <id>? Every database stops accepting ballots and each
-     county deletes which alias belongs to which voter.");
-  5. Phase 5b replaced the greyed-out "After voting closes … Coming in the next phase" section
-     with four sections, each shown by the state verified in this browser (`electionSections` in
-     `lib/checks.ts`):
-     - **Cheating checks** (from OPEN on): the two flags of §11.4, computed in the browser: each
-       flagged county with "Flag 1: more votes than registered" and its reasons, "Flag 2: the
-       databases don't match" with the odd tier and the evidence list, then "Differ right now"
-       (while open, a difference still inside the grace) and "Not fully checked"; the note
-       "Computed in your browser from public data: each database's ballot and roster counts and
-       its reconcile snapshot". The turnout map above carries the flags' outlines;
-     - **Simulate cheating** (OPEN or CLOSED, before the count; off with a note when the simulator
-       has no cheat callback, the election already has 10 cheats, or a job runs): a radio group of
-       the three methods (A county stuffs ballots, A county tosses ballots, A state edits stored
-       ballots), each with what it does and what should catch it; the county grouped by state
-       ("Whose ballots (the state's copy is changed)" for an edit); the team (stuff and edit, the
-       verified team names); "How many ballots (1–50)"; errors next to their fields. **Simulate
-       cheating…** opens a confirm dialog, "Write into <tier>'s database?", with "This writes
-       straight into <tier>'s database, as a dishonest insider would. Only a demo reset undoes
-       it.", then posts `POST /sim/cheat` (§20). Below, "Cheating done in this election" (from the
-       v6 status, for example "12:03 · Dallas County stuffed 12 ballots for Blue Herons (12
-       written)") and the running job;
-     - **Count** (from CLOSED on): at CLOSED "A trustee lies in the count" (None, or a trustee by
-       name) and **Count**, which posts `POST /sim/count` (§20), with a note on what it does. From
-       TALLYING on, checked-off steps, each **from data verified in this browser**: Count started
-       (record 5); "Count basis: <a> agreed, <t> two of three, <w> withheld (signed by federal,
-       checked here)" with each county's line ("all three databases agree"; "two of three agree;
-       <tier>'s database is the odd one (12 ballots there, 9 in the two that agree)", both ballot
-       counts always shown, or why the odd one wasn't observed; "withheld — no two databases
-       agree" and the other reasons); "Trustees' decryption shares: N of 4 (every proof checked
-       here)" with any refused upload ("The Team A observer's first upload was refused: the share
-       for Dallas County, President, Blue Herons has no valid proof. Nothing of it was stored.");
-       "Results published: N of 19 (signatures checked here)" with every tier's results grouped
-       Federal and by state; and Certified (record 6);
-     - **Totals** (from TALLYING on, once at least one county is counted; before that "Totals
-       appear once the databases' results are verified (N of 19 so far)"): the popular vote with
-       each team's votes and the headline (§12 step 7: "Leading: <team>" until record 6 is
-       verified and every county is counted or withheld, then "Winner: <team>" or "Tie"; "No
-       county could be counted: every county was withheld (<reasons>)." when none could be), the
-       counties left out and why, **State winners**, **County results side by side** (county,
-       state and federal cells, each with its numbers and a mark: identical ✓, disputed, differs
-       ✗, withheld or not yet), the map coloured by winner with the flags on top, and the line
-       compared with the simulator: "Counted <c> ballots: <s> chosen by simulated voters, <u> cast
-       by simulated voters whose choice the simulator did not record, and <p> cast by people on
-       this site." (a negative remainder says "… fewer than the simulator cast: see the cheating
-       checks"), or "The simulator's own tally appears after its Count job." Only these aggregate
-       numbers are compared, never a per-team split. At phone width the side-by-side and state
-       tables stack as cards, one labelled line per cell;
+  progress and opens the election's page (`/elections/view?election=<id>`, no step, so it lands
+  on its default step, Setup) as soon as the job knows its id. Since 2026-12-04 this page is the
+  wizard's **step 1**: above the form, the same step bar as an election's page, with Create in
+  progress, the other seven pending and none of them a link; the form's heading is "Step 1 of 8:
+  Create" and the tab's title "Create · New election · VotingSystem".
+- **`/elections/view?election=<id>&step=<step>`, one election, one step at a time** (since
+  2026-12-04; before, one long page whose sections appeared by state). An id that isn't valid
+  shows "This election link is not valid". The page is keyed by the election only, so moving
+  between steps never remounts it: its polls and state stay. From top to bottom, on every step:
+  1. the **header**: the election's name as the h1, then its id, year, teams and the **state**
+     badge from federal's signed records checked in the browser ("not verified yet" before), with
+     the note that the name and teams are the simulator's until federal's signed manifest is
+     verified here; the not-deployed notice and the load-error alert sit below it;
+  2. the **step bar**: `ProgressSteps` in compact mode with its `nav` option (aria-label "Election
+     steps"), the eight steps in order. Each mark is a glyph and a word, never colour alone, with
+     the step's detail for screen readers only. A reachable step is a real link (the site's router,
+     so it pushes history and the browser's Back works); an unreachable one is plain text. The step
+     **shown** below carries `aria-current="step"`, a thick underline bar (`--accent`) and bold
+     text, and is not a link; it is marked separately from the marks, so a done step being viewed
+     still reads as done (in this bar "In progress" means where the election is, and loses the
+     voting wizard's underline). The bar wraps at phone width (390 px, no sideways scroll);
+  3. the **step**: its h2 "Step N of 8: <name>" (`tabindex="-1"`), a lead paragraph and its
+     content (below). Until the step can be chosen it shows "Reading this election's signed
+     records…";
+  4. one polite live region for the simulator's starts (below);
+  5. the **footer**: the ready note, **Back** and **Next** (below);
   6. **Behind the scenes**: Election status (for this election), Election admin, County registrar,
      and Become a registrar or election admin (Staff roles).
 
+  **The eight steps** and what each holds (the panels are unchanged from Phase 5b; the sections
+  that `electionSections` in `lib/checks.ts` shows by verified state are now spread over the
+  steps):
+  1. **Create**: done on every election's page ("The election exists.") and never a link there
+     (a link would start another election); shown, it says the election has been created and
+     links New election.
+  2. **Setup**: the setup checklist, each step checked off **only from data verified in this
+     browser** against the pinned federal key, never from the job's text: Election created
+     (record 1), Key ceremony started (record 2), Trustee keys and proofs: N of 4 (each proof of
+     knowledge checked in the browser), Signed manifest (verified, with its name, year and teams),
+     Every state and county follows: N of M (each tier's own signed record from
+     `/election-status`), Voting open (record 3, with how many follow); then the manifest check
+     text and the running setup job as a live note.
+  3. **Register voters**: "Simulated voters registered for <year>: N of T" (the v6 status's
+     `voters`, which count only the demo's current year; for an election of another year a note
+     says these voters are registered for the current year), **Simulate registration** with its
+     **Scale**, and the running job.
+  4. **Vote**: while OPEN, **Simulate voting** (`{electionId}`) and **Vote yourself** (the voting
+     wizard with `?election=`); once closed, "Voting has closed."; before OPEN, a note that both
+     start once voting is open. Then, from OPEN on, **this election's turnout map** (`MapView`
+     with `/counts?election=`, the flags' dashed outlines on top) and the **Cheating checks**
+     panel.
+  5. **Cheat (optional)**: never required. While OPEN or CLOSED before the count, **Simulate
+     cheating** (`CheatPanel`, below); once the count has started (record 5), read-only: "The
+     count has started, so the stored ballots can no longer be changed here." with "Cheating done
+     in this election" from the v6 status ("No cheating was simulated in this election." when
+     the list is empty), or, when the simulator's status does not list the election (or does not
+     answer), "The simulator's list of the cheats done in this election is not available here.
+     The cheating checks below come from the databases themselves." (never "no cheating"). Then
+     the **Cheating checks** panel, so a flag appears where the cheat was done.
+  6. **Close voting**: while OPEN, **Close voting** behind a confirm dialog ("Close <id>? Every
+     database stops accepting ballots and each county deletes which alias belongs to which
+     voter.", "This cannot be undone."); without the simulator, a note that the election admin
+     can close it on the Election admin page. From CLOSED on: "Voting has closed" with "Federal's
+     signed record 4 (Closed) is verified in this browser."
+  7. **Count**: from CLOSED on, `CountPanel` (below); before, "The count is possible once voting
+     has closed."
+  8. **Results**: from TALLYING on (or record 5), `TotalsPanel` (below) with its Leading / Winner
+     rules, then the **Cheating checks** panel; before, "The totals appear once the count has
+     started."
+
+  Cheat, Count and Results also show, below their content, the running simulator job that blocks
+  them (another election's, or this election's vote); each election's own count and cheat jobs
+  stay inside `CountPanel` and `CheatPanel`. Setup, Register voters, Vote and Close voting show
+  the running job in their own panel.
+
+  The panels the steps hold:
+  - **Cheating checks** (from OPEN on): the two flags of §11.4, computed in the browser: each
+    flagged county with "Flag 1: more votes than registered" and its reasons, "Flag 2: the
+    databases don't match" with the odd tier and the evidence list, then "Differ right now"
+    (while open, a difference still inside the grace) and "Not fully checked"; the note
+    "Computed in your browser from public data: each database's ballot and roster counts and its
+    reconcile snapshot". The turnout map on the Vote step carries the flags' outlines;
+  - **Simulate cheating** (OPEN or CLOSED, before the count; off with a note when the simulator
+    has no cheat callback, the election already has 10 cheats, or a job runs): its intro ends
+    "then watch the cheating checks below flag it and the Count step catch it"; a radio group of
+    the three methods (A county stuffs ballots, A county tosses ballots, A state edits stored
+    ballots), each with what it does and what should catch it; the county grouped by state
+    ("Whose ballots (the state's copy is changed)" for an edit); the team (stuff and edit, the
+    verified team names); "How many ballots (1–50)"; errors next to their fields. **Simulate
+    cheating…** opens a confirm dialog, "Write into <tier>'s database?", with "This writes
+    straight into <tier>'s database, as a dishonest insider would. Only a demo reset undoes it.",
+    then posts `POST /sim/cheat` (§20). Below, "Cheating done in this election" (from the v6
+    status, for example "12:03 · Dallas County stuffed 12 ballots for Blue Herons (12 written)")
+    and the running job;
+  - **Count** (`CountPanel`, from CLOSED on): at CLOSED "A trustee lies in the count" (None, or a
+    trustee by name) and **Count**, which posts `POST /sim/count` (§20), with a note on what it
+    does. From TALLYING on, checked-off steps, each **from data verified in this browser**: Count
+    started (record 5); "Count basis: <a> agreed, <t> two of three, <w> withheld (signed by
+    federal, checked here)" with each county's line ("all three databases agree"; "two of three
+    agree; <tier>'s database is the odd one (12 ballots there, 9 in the two that agree)", both
+    ballot counts always shown, or why the odd one wasn't observed; "withheld — no two databases
+    agree" and the other reasons); "Trustees' decryption shares: N of 4 (every proof checked
+    here)" with any refused upload ("The Team A observer's first upload was refused: the share for
+    Dallas County, President, Blue Herons has no valid proof. Nothing of it was stored.");
+    "Results published: N of 19 (signatures checked here)" with every tier's results grouped
+    Federal and by state; and Certified (record 6);
+  - **Totals** (`TotalsPanel`, from TALLYING on, once at least one county is counted; before that
+    "Totals appear once the databases' results are verified (N of 19 so far)"): the popular vote
+    with each team's votes and the headline (§12 step 7: "Leading: <team>" until record 6 is
+    verified and every county is counted or withheld, then "Winner: <team>" or "Tie"; "No county
+    could be counted: every county was withheld (<reasons>)." when none could be), the counties
+    left out and why, **State winners**, **County results side by side** (county, state and
+    federal cells, each with its numbers and a mark: identical ✓, disputed, differs ✗, withheld
+    or not yet), the map coloured by winner with the flags on top, and the line compared with the
+    simulator: "Counted <c> ballots: <s> chosen by simulated voters, <u> cast by simulated voters
+    whose choice the simulator did not record, and <p> cast by people on this site." (a negative
+    remainder says "… fewer than the simulator cast: see the cheating checks"), or "The
+    simulator's own tally appears after its Count job." Only these aggregate numbers are compared,
+    never a per-team split. At phone width the side-by-side and state tables stack as cards, one
+    labelled line per cell.
+
+  **Marks, details and reachability** (`electionWizardSteps` in `lib/election-wizard.ts`). Every
+  input is what this browser verified (federal's records and manifest against the pinned key, the
+  follower rows, record 5), plus the simulator's v6 status for two things only: the registered
+  count and the cheats list (§20).
+
+  | Step | Reachable (a link, a Next target) | Done when | Detail |
+  |---|---|---|---|
+  | Create | never on an election's page | always | "The election exists." |
+  | Setup | always | every setup step is done (verified OPEN and every follower follows) | "A setup check failed in this browser" / "Every setup check verified in this browser" / "N of M setup checks verified" |
+  | Register voters | once Setup is done, and stays so once Setup was seen done on this page | the election's year has at least one registered simulated voter, or the election is CLOSED or later | "N simulated voters registered for <year>" / "Voting has closed" / "No simulated voters registered for <year> yet" / "Simulated voters: not known" |
+  | Vote | from OPEN on | from CLOSED on | "Voting has closed" / "Voting is open" / "Opens after setup" |
+  | Cheat (optional) | from OPEN on | a cheat was done, or the count started | "N cheats" / "skipped" (count started, none done) / "Closed; the cheats done are not known here" (count started, the simulator's list unknown) / "Optional" / "Optional, once voting is open" |
+  | Close voting | from OPEN on | from CLOSED on | "Voting closed (federal's record 4 verified)" / "Voting is open" / "After voting opens" |
+  | Count | from CLOSED on | CERTIFIED (record 6) | "Certified (record 6 verified)" / "Counting (record 5 verified)" / "Ready to count" / "After voting closes" |
+  | Results | from TALLYING on (or record 5) | CERTIFIED | "Final: certified" / "Not final yet" / "After the count starts" |
+
+  The marks, in order: a failed step is **Failed** and no step after it is in progress (as in
+  the setup checklist); a done step is **Done**; the first step not done is **In progress**,
+  except Cheat, which is optional and never the step the election is at; every other step is
+  **Pending**. **Held** is never used here. The Register latch (`setupSeenDone`) keeps Register
+  voters reachable when one state or county misses a poll; Setup's own mark stays live.
+
+  **Which step is shown.** The URL carries it as `&step=` (`electionPagePath(id, step)`), with
+  the ids `create`, `setup`, `register`, `vote`, `cheat`, `close`, `count` and `results`.
+  - A valid step in the URL is shown when it is reachable, or when it is the step already on
+    screen. An absent, unknown or unreachable one becomes the **default**, written into the URL
+    with history replace (so `?step=count` on an OPEN election becomes `&step=vote`).
+  - The default: unverified, DRAFT or KEY_CEREMONY → Setup; OPEN → Register voters when the
+    year has no registered simulated voters (Setup when Register voters isn't reachable yet), else
+    Vote; CLOSED and TALLYING → Count; CERTIFIED → Results. The list's links and Create carry no
+    step, so they open the default.
+  - The default is chosen only once the page knows enough (`defaultSettled`): at once when the
+    federal tier is not deployed in this build; else after a verified federal detail, or after 3
+    failed federal polls in a row (one failure is not enough). For OPEN it also waits for the
+    simulator's status (or its failure, or a build without the simulator), and, while Register
+    voters is not reachable, for one more federal poll, so one follower missing the first poll
+    doesn't make the default Setup.
+  - **No auto-jump.** Only the user moves the wizard: a reachable step in the bar, Back, Next or a
+    "Go to" button, each pushing history. A verified change that makes a later step possible
+    (setup done, voting closed, the count started, certified) enables Next and shows a **ready
+    note** in a polite live region (remounted per step, so only a change while viewing is
+    announced), and the page stays where it is. Each note says only what is true now: on Setup
+    "Setup is complete: every check is verified in this browser."; on Register voters, Vote, Cheat
+    and Close voting "Voting has closed: federal's record 4 is verified in this browser, so the
+    count can start." at CLOSED, "The count has started: federal's record 5 is verified in this
+    browser." once it has, and "The election is certified: federal's record 6 is verified in this
+    browser." at CERTIFIED; on Count the certified note. When the note's step isn't Next's, it
+    adds a **Go to <step>** button (for example Go to Results).
+  - **Back** ("Back: <step>") goes to the nearest reachable earlier step; there is none on Create
+    or Setup (Create is never reachable). **Next** ("Next: <step>") goes to the following step; on
+    Cheat it reads "Skip cheating" until a cheat was done, then "Next: Close voting"; there is none
+    on Create or Results. While the next step isn't reachable, Next is disabled with its reason
+    below it (`aria-describedby`): "Register voters opens once every setup check is verified in
+    this browser."; for Vote, Cheat and Close voting "Available once voting is open: federal's
+    signed record 3, verified in this browser."; for Count "… once voting has closed: federal's
+    signed record 4 …"; for Results "… once the count has started: federal's signed record 5 …".
+  - **Focus and title.** When the shown step changes from one step to another, focus moves to the
+    step's h2 (the `h2[tabindex="-1"]:focus` rule); never when the first step appears, since the
+    page's h1 already has focus. The tab's title is "<step> · <election> · VotingSystem" (the h1
+    stays the election's name).
+
+  **The simulator's starts** (Simulate registration, Simulate voting, Close voting) live at page
+  level, so a start that fails after the user moved to another step still reports it. Their errors
+  are named by action ("Simulate registration did not start: …", and a bad Scale) in one polite
+  live region below the step.
+
+  Every poll stays at page level (`useSimStatus`, `useElectionChecks`, `useCountData` and the
+  detail poll), so every mark stays live whichever step is shown, and the wizard adds no polling.
   The page polls, while visible, the election's detail every 5 s; the cheating checks (every
   tier's `/counts` and `/reconcile/summary`, which also feed the turnout map) every 10 s while
   voting is open and every 30 s after, plus the flagged counties' `/alerts`; and while TALLYING,
@@ -2338,7 +2466,7 @@ grey for context, drawn as inline SVG from US Census Bureau county shapes (publi
 shapes are converted once by a script and committed as a generated file, so the site loads nothing
 from other origins and the CSP stays as it is. Since Phase 5a the map is on **each election's
 page**, coloured by that election's **turnout** (built in Phase 4b, then on the home page for the
-newest election), because per-team counts stay sealed until the count; in the Totals section the
+newest election), because per-team counts stay sealed until the count; on the Results step the
 same map is coloured by the winning team (Phase 5b, below). Each county is keyboard-focusable and
 labelled, and a table lists the same numbers for screen readers.
 
@@ -2475,12 +2603,13 @@ web/                             the SPA (Phase 5a): Vote, the voting wizard (Vo
                                  lib/vote-wizard.ts, reusing register-flow.ts and the BallotFlow of
                                  BallotPage.tsx), code enrollment and Check my vote; Simulated
                                  elections, the election wizard (ElectionsPage, NewElectionPage,
-                                 ElectionWizardPage, lib/elections.ts); lib/demo-year.ts (the year
+                                 ElectionWizardPage, lib/elections.ts; one step at a time since
+                                 2026-12-04: lib/election-wizard.ts); lib/demo-year.ts (the year
                                  verified in the browser); Behind the scenes (admin, registrar,
                                  election status, Staff roles, staff enrollment); the county map
                                  (generated SVG shapes); Phase 5b: lib/flags.ts, lib/count.ts,
                                  lib/totals.ts, lib/cheat.ts, lib/checks.ts and the CheatingChecks,
-                                 CheatPanel, CountPanel and TotalsPanel sections
+                                 CheatPanel, CountPanel and TotalsPanel panels
 db/                              plan.ts + bootstrap.ts: emit bootstrap SQL (roles, databases, grants);
                                  schema/: the generated schema of each tier type (county, state, federal)
 tools/keys/                      keys:generate (tier keys and K_states)
@@ -2933,7 +3062,8 @@ Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at th
 ## 19. Testing
 
 `npm test` runs every workspace's tests with `node --test`, plus `web/test` and `tools/e2e`. After
-Phase 5b (2026-12-04) there are 2493 tests, 2490 passing (2232 after Phase 5a, 1881 after Phase 4b,
+the step-by-step election wizard (2026-12-04) there are 2528 tests, 2525 passing (2493 after
+Phase 5b, 2232 after Phase 5a, 1881 after Phase 4b,
 1557 after the site restructure, 1447 after the hosting phase, 1270 after Phase 4a); 3 are skipped
 on Windows (POSIX file-mode checks for key, share and sim-data files). Tests never depend on the real
 calendar year: they pin the clock (the e2e harness's `startAt`) or derive the year from it. Every test runs against the six-tier fixture (§3); only a few config tests
@@ -3268,6 +3398,15 @@ load the 19-tier default on purpose.
     `cheat.test.ts`, `checks.test.ts`, and additions to the simulator client (v6), elections (the
     Winner texts), map (`withFlags`), API, election status and styles tests (flag and winner
     contrast in both themes, no inline style, the Winner column at phone width).
+- **The election wizard, one step at a time (2026-12-04), website only:** `election-wizard.test.ts`
+  (every state's marks, details and reachability, a failed setup check, a version-1 election with
+  no simulator entry and another year, cheats done versus skipped versus not known, the Register
+  latch, `registeredForYear` counting the current year only, step-parameter resolution waiting
+  until settled and never moving away from the step on screen, `defaultSettled` for each branch,
+  the headings and tab titles, Back / Next labels and their reasons, the ready notes at CLOSED,
+  TALLYING and CERTIFIED, the New election bar, and no inline style or HTML injection in the
+  wizard pages); a routes assertion (`electionPagePath` with a step); and a styles test (the shown
+  step is marked by a bar, not colour alone).
 - **Still to come:** all attack scenarios produce their expected outcome in one
   `npm run scorecard`, which exits non-zero on any regression.
 - **Manual:**
@@ -3304,6 +3443,25 @@ load the 19-tier default on purpose.
     stuffing ballots and its flag appearing on the map and in Cheating checks, Close voting, Count
     with a lying trustee (its upload refused, then the count certified), and Totals with the
     popular vote, the side-by-side results and the map coloured by winner;
+  - the election wizard walkthrough (2026-12-04): a local demo driven in headless Edge with a
+    virtual WebAuthn authenticator, using only the wizard's own buttons. New election showed the
+    bar with Create in progress and the other seven pending, no links, and "Step 1 of 8: Create".
+    Create opened the new election on Setup, which checked itself off; the ready note appeared and
+    Next: Register voters became enabled while the page stayed on Setup (no auto-jump). Then
+    Simulate registration at scale 0.05, Simulate voting (39 ballots, the turnout map, no flags);
+    `?step=count` and `?step=bogus` on the OPEN election were replaced with `&step=vote`, and the
+    list's link opened its default, Vote. Cheat read "Skip cheating" before any cheat; a county
+    stuffing 10 ballots through the confirm dialog was flagged in Cheating checks on the Cheat step
+    about 45 s later, and Next became "Next: Close voting". On Close voting, Next: Count was
+    disabled with the record-4 reason until the confirmed close, then enabled with the note, the
+    page staying put. Count with a lying trustee (one false share refused, the county counted two
+    of three, certified) showed the certified note without moving; Results showed the winner, the
+    state winners, the side-by-side table and the map. On the certified election the list opened
+    Results, a click on Vote in the bar moved focus to its h2 and the tab title, the note was the
+    certified one, Cheat was read-only with the cheats done, the browser's Back went back step by
+    step, and `?step=create` became Results. Vote, Cheat, Count and Results were checked at 390 px
+    in light and dark and at 1280 px in dark: the bar wraps and nothing scrolls sideways. It found
+    the Simulate cheating panel's "checks above, count below" wording, fixed;
   - `npm run host` on the server, then the same sequence on the public site (runbook checks in
     `docs/OPS.local.md`);
   - real passkeys on a phone and a laptop, including QR cross-device sign-in;
@@ -3330,6 +3488,10 @@ check-in**, **Start next year**, Simulate registration renewing for the current 
 format `vs-sim-status/v5` at `/sim/status/v5`; v3 and v4 are frozen projections of it. Built in
 Phase 5b (2026-12-04): **Count** and **Simulate cheating** (below), and status format
 `vs-sim-status/v6` at `/sim/status/v6`; v5 became a frozen projection of it, as v4 did in 5a.
+Since the election wizard went step by step (2026-12-04, §15), the v6 status feeds its step marks
+for two things only: the registered-voter count (the demo's current year only; another year's is
+not known) and the cheats list (not known when the status does not list the election). Every
+other mark comes from what the browser verified.
 
 **It has no back door.** After first-run setup it only uses the same public HTTP APIs real users
 use, so every simulated registration and ballot passes the full checks, and the cheating checks are
@@ -3622,8 +3784,8 @@ federal admin.
 | Simulate voting | Built in Phase 4b (`tools/simulator/src/vote.ts`). It needs no simulator account: each voter signs in with their own login passkey. The target is the election named in the request (Phase 5a; it must be one of the simulator's), else the newest simulator election, and its federal records must verify against the pinned key and end in OPEN; otherwise the job fails with `no_open_election`. Since Phase 5a only voters registered for the election's year (`manifestYear` of the verified manifest) with a login passkey are eligible, since the county gives no one else an alias. Per county, the turnout is drawn once (55–85%) and kept in the votes file (§9), and the target is `round(eligible voters × turnout)`; a re-press selects more random voters until the target is met, so it tops up after new registrations. Every selected voter not yet voted, failed ones included, runs `@vs/voting-client`'s `runVote`, at most 8 at once: the same functions the ballot page calls, in the same order (load and verify, complete a ballot one tier lacks, the voting passkey, encrypt, sign, cast to all three tiers in parallel, check all three confirmations). A voting passkey lives in its own software authenticator, is saved before anything is cast, and is reused on a later press. Each choice is drawn from the county's popularity, so Team A usually wins but not always; it is never sent anywhere but encrypted, and only the tally counts are kept. A voter found already voted at all three tiers counts as voted, and as `untallied`. Each failure is recorded with its code (a tier's code, or `ballot_conflict` and `resend_failed` from the catch-up). The result lists per county the enrolled, turnout, target, voted and failed counts, plus `castThisRun` and `skipped`, every selected voter who had already voted. The job fails with `voting_failed` only when every voter it processed failed, and with `manifest_refused` at once if a ballot doesn't verify |
 | Close voting | Built in Phase 4b (`tools/simulator/src/close.ts`). As the federal admin, it closes the same target election (the one named in the request since Phase 5a, else the newest OPEN simulator election) through the admin API (§7, sent once), then asks every state and county for `/election-status` until all follow or the follow timeout runs out. A follower counts as closed only when it reports CLOSED or later with a federal record that verifies against the pinned key. A timeout is not a failure: the result says how many of the followers closed. Each county deletes its alias links as it applies CLOSED (§10.1) |
 | Start next year | Phase 5a (`tools/simulator/src/next-year.ts`), `POST /sim/next-year {year, confirm: true}`. As the federal admin: re-read and verify the demo year (federal's `DEMO_YEAR_ENABLED` off fails the job with `demo_year_disabled`; a year other than current + 1 with `demo_year_not_next`); close every election federal lists as OPEN, each detail verified first; ask federal once to sign the record (`POST /demo-year`, §7; federal's 409s fail the job with the same codes: `election_open`, `demo_year_not_next`, `demo_year_limit`, `demo_year_disabled`); then wait until every state and county reports the new year with that record verifying under the pinned key, at most the follow timeout (a timeout is not a failure: the result says how many followers reached it). Then it re-reads the year. Every earlier registration stops counting; the next Simulate registration renews the simulated voters. Logs carry years and counts only |
-| Count (Phase 5b) | `tools/simulator/src/count.ts`, `POST /sim/count`, the election page's Count section. The simulator acts as the federal election admin and the four trustees and runs the whole count of a closed simulator election, checking each step as the browser does. Nine steps: (1) sign in as the federal admin; (2) read federal's election and verify its manifest and records against the pinned key (OPEN or earlier fails `not_closed`, "close voting first"); (3) at CLOSED, wait until every state and county reports CLOSED with a verified record, or the follow timeout (not a failure); (4) at CLOSED, Start the count (sent once; 409 `followers_closing` is retried every poll interval for up to 90 s; 409 `invalid_state` means someone else started it), then require a verified record 5; (5) verify the basis with `checkCountBasis` (`basis_refused` with its reason) and poll every state's and county's `/results` until every tier the basis counts on has accepted that basis hash ("N of M states and counties re-checked it"): a tier holding another basis fails `basis_equivocation`, an agreeing tier refusing it `basis_refused`, a timeout `count_unconfirmed`; a refusing odd tier is only a warning; (6) for each trustee, `trustee:decrypt`'s own code makes `<trustee>.shares.json` in the election's trustee folder (exit 2 is `basis_refused`, anything else `trustee_decrypt_failed`; its output lines are never logged); a file that is unreadable or for another basis, left by an earlier stop, is deleted and made again once. With a **lying trustee**, before that trustee's honest upload it uploads the same file with one random target's share moved by k·G (k 1–9, the proof unchanged): federal must refuse it with `invalid_share`, and accepting it fails the job with `lie_accepted`. Then each honest file is uploaded as the admin (409 `shares_exist` means it is already there); (7) wait until every tier has, for every county of its scope, a result that verifies under its pinned key and the basis hash, or the timeout (not a failure; "N of 19 tiers"); (8) at TALLYING, Certify, retrying 409 `results_missing` every poll interval until the follow timeout (then `results_missing` with federal's message), failing at once on `results_mismatch`, `basis_refused` or `shares_missing`, then require a verified record 6; (9) resolve every county from the verified results and compare with the simulator's own tally: counted = simulated choices + untallied + votes cast by people on the site (aggregates only), write `counts/<id>.json` and answer the result: each county's outcome and odd tier or reason, federal's refused uploads, results published N of M tiers, certified, and the comparison. Pressing it again resumes from wherever the election is (CLOSED, TALLYING or CERTIFIED). Logs carry ids, counts and codes only |
-| Simulate cheating (Phase 5b) | `tools/simulator/src/cheat.ts`, `POST /sim/cheat`, the election page's Simulate cheating section. Plays a dishonest insider by writing straight into one tier's database, the attack the checks exist for, through the demo's cheat callback (§17). Four steps: (1) federal's records verified against the pinned key; anything after CLOSED fails `cheat_too_late` ("the count has started; cheating is possible only before it"); (2) "Writing into <tier>'s database as a dishonest insider": the callback's codes become `cheat_failed` with a fixed text ("the count has started at that tier", "that database holds no ballots of this county to change", "the database was busy; try again", else "the database write failed"), never the callback's message; (3) record it in `cheats/<id>.json`; (4) the result: method, tier, county, team, requested and affected. The three methods: **stuff** (the county's database): N fake ballots for the chosen team under made-up aliases, each a valid encryption with valid proofs but a WebAuthn signature nobody made and a voting key nobody holds, with a `roster_entry` and a `ballot_cast` entry signed by the county, the roster, totals and counters updated as N first ballots, and nothing pushed to the state or federal; **toss** (the county's database): N random voters' aliases deleted with all their ballots, the append-only trigger disabled for that one transaction, and their active ballots subtracted from the totals (the board keeps their entries); **edit** (the county's **state** database): N of the county's active ballots rewritten into a fresh valid encryption for the chosen team under the same alias, the `tc` column and the stored `tc` and signature left alone, the trigger disabled for that transaction, and the state's totals adjusted. What catches each one is in THREAT_MODEL S01–S03 and §11.4: the reconcilers report extra, missing or `stored_ballot_invalid` and `totals_mismatch`, the flags show it, and the two-of-three basis ignores the odd database, so the result stays honest. Logs carry ids, counts and the client tag; never an election or team name |
+| Count (Phase 5b) | `tools/simulator/src/count.ts`, `POST /sim/count`, the election wizard's Count step. The simulator acts as the federal election admin and the four trustees and runs the whole count of a closed simulator election, checking each step as the browser does. Nine steps: (1) sign in as the federal admin; (2) read federal's election and verify its manifest and records against the pinned key (OPEN or earlier fails `not_closed`, "close voting first"); (3) at CLOSED, wait until every state and county reports CLOSED with a verified record, or the follow timeout (not a failure); (4) at CLOSED, Start the count (sent once; 409 `followers_closing` is retried every poll interval for up to 90 s; 409 `invalid_state` means someone else started it), then require a verified record 5; (5) verify the basis with `checkCountBasis` (`basis_refused` with its reason) and poll every state's and county's `/results` until every tier the basis counts on has accepted that basis hash ("N of M states and counties re-checked it"): a tier holding another basis fails `basis_equivocation`, an agreeing tier refusing it `basis_refused`, a timeout `count_unconfirmed`; a refusing odd tier is only a warning; (6) for each trustee, `trustee:decrypt`'s own code makes `<trustee>.shares.json` in the election's trustee folder (exit 2 is `basis_refused`, anything else `trustee_decrypt_failed`; its output lines are never logged); a file that is unreadable or for another basis, left by an earlier stop, is deleted and made again once. With a **lying trustee**, before that trustee's honest upload it uploads the same file with one random target's share moved by k·G (k 1–9, the proof unchanged): federal must refuse it with `invalid_share`, and accepting it fails the job with `lie_accepted`. Then each honest file is uploaded as the admin (409 `shares_exist` means it is already there); (7) wait until every tier has, for every county of its scope, a result that verifies under its pinned key and the basis hash, or the timeout (not a failure; "N of 19 tiers"); (8) at TALLYING, Certify, retrying 409 `results_missing` every poll interval until the follow timeout (then `results_missing` with federal's message), failing at once on `results_mismatch`, `basis_refused` or `shares_missing`, then require a verified record 6; (9) resolve every county from the verified results and compare with the simulator's own tally: counted = simulated choices + untallied + votes cast by people on the site (aggregates only), write `counts/<id>.json` and answer the result: each county's outcome and odd tier or reason, federal's refused uploads, results published N of M tiers, certified, and the comparison. Pressing it again resumes from wherever the election is (CLOSED, TALLYING or CERTIFIED). Logs carry ids, counts and codes only |
+| Simulate cheating (Phase 5b) | `tools/simulator/src/cheat.ts`, `POST /sim/cheat`, the election wizard's Cheat (optional) step. Plays a dishonest insider by writing straight into one tier's database, the attack the checks exist for, through the demo's cheat callback (§17). Four steps: (1) federal's records verified against the pinned key; anything after CLOSED fails `cheat_too_late` ("the count has started; cheating is possible only before it"); (2) "Writing into <tier>'s database as a dishonest insider": the callback's codes become `cheat_failed` with a fixed text ("the count has started at that tier", "that database holds no ballots of this county to change", "the database was busy; try again", else "the database write failed"), never the callback's message; (3) record it in `cheats/<id>.json`; (4) the result: method, tier, county, team, requested and affected. The three methods: **stuff** (the county's database): N fake ballots for the chosen team under made-up aliases, each a valid encryption with valid proofs but a WebAuthn signature nobody made and a voting key nobody holds, with a `roster_entry` and a `ballot_cast` entry signed by the county, the roster, totals and counters updated as N first ballots, and nothing pushed to the state or federal; **toss** (the county's database): N random voters' aliases deleted with all their ballots, the append-only trigger disabled for that one transaction, and their active ballots subtracted from the totals (the board keeps their entries); **edit** (the county's **state** database): N of the county's active ballots rewritten into a fresh valid encryption for the chosen team under the same alias, the `tc` column and the stored `tc` and signature left alone, the trigger disabled for that transaction, and the state's totals adjusted. What catches each one is in THREAT_MODEL S01–S03 and §11.4: the reconcilers report extra, missing or `stored_ballot_invalid` and `totals_mismatch`, the flags show it, and the two-of-three basis ignores the odd database, so the result stays honest. Logs carry ids, counts and the client tag; never an election or team name |
 
 Patrick, or anyone on the public site, can also register and vote in the voting wizard (Vote, or
 Vote yourself on an election's page, §15) at any point while the election is open, alongside the

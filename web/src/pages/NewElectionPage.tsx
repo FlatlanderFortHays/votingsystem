@@ -5,13 +5,17 @@
 // you type. Create sends the form to the simulator (POST /sim/elections), which creates the
 // election at federal with these names, runs the key ceremony with the four trustees, checks the
 // signed manifest and opens it; this page then opens the election's own page. The percentages stay
-// in the simulator: no tier ever sees them. Names are untrusted text and rendered as text.
+// in the simulator: no tier ever sees them. Names are untrusted text and rendered as text. Since
+// 2026-12-04 the page is the wizard's step 1 (Create): the same step bar as an election's page,
+// with Create in progress and nothing linked yet.
 import { useEffect, useId, useState } from 'react';
 import { calendarYear } from '@vs/shared';
 import { useApp } from '../app-context.js';
 import { Alert, NotDeployedNotice, PageTitle } from '../components.js';
+import { ProgressSteps } from '../components/ProgressSteps.js';
 import { PausedNote, SimJobView, SimStatusNotice } from '../components/SimJob.js';
 import { demoYearText } from '../lib/demo-year.js';
+import { newElectionBar, stepDocumentTitle, stepHeading } from '../lib/election-wizard.js';
 import {
   drawForm,
   formIssues,
@@ -84,10 +88,20 @@ export function NewElectionPage() {
 
   return (
     <>
-      <PageTitle>New election</PageTitle>
+      <PageTitle documentTitle={stepDocumentTitle('create', 'New election')}>
+        New election
+      </PageTitle>
       <p>
         <Link to={PAGE_PATHS.elections}>Back to Simulated elections</Link>
       </p>
+      <div className="wizard-bar">
+        <ProgressSteps
+          steps={newElectionBar()}
+          ariaLabel="Election steps"
+          compact
+          nav={{ shownId: 'create', linkFor: () => null }}
+        />
+      </div>
       <p className="lead">
         A presidential election for the whole demo. The form starts from a random draw: change the
         name, rename the teams, choose whether Team C runs and set each team's share of the national
@@ -177,7 +191,7 @@ function ElectionForm({
       }}
       aria-labelledby={`${id}-title`}
     >
-      <h2 id={`${id}-title`}>The election</h2>
+      <h2 id={`${id}-title`}>{stepHeading('create')}</h2>
       <div className="field">
         <label htmlFor={`${id}-name`}>Election name</label>
         <input

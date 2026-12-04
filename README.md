@@ -46,23 +46,30 @@ home page shows them as two cards with a short "How it works":
   - **New election**: a pre-filled form you can edit (the election's name, the team names, an
     optional Team C and each team's share of the vote), with Re-roll. The names go into the
     election's federal-signed manifest; the percentages stay with the simulator;
-  - each election's page: its setup steps checked off as your browser verifies them (the four
-    trustees' keys and proofs, the signed manifest, every state and county following, voting
-    open), Simulate registration, Simulate voting, **Vote yourself**, this election's turnout map
-    and Close voting (after a confirmation). Then:
-    - **Cheating checks**: two flags per county, computed in your browser from public data, with a
-      dashed outline on the map: "more votes than registered" and "the databases don't match"
-      (naming the odd one out of the county's, the state's and federal's databases, with the
-      reconcilers' findings in plain words);
-    - **Simulate cheating** (while voting is open or closed, before the count): a county stuffs
-      ballots, a county tosses ballots, or a state edits stored ballots, written straight into that
-      database as a dishonest insider would. Only a demo reset undoes it;
-    - **Count**: federal starts the count, the four trustees decrypt (optionally with one of them
-      lying, which federal refuses), every database publishes its signed results, and federal
-      certifies; each step is checked off in your browser;
-    - **Totals**: the national popular vote and the winner, each state's winner, every county's
-      county, state and federal results side by side, the map coloured by the winning team, and
-      how the count compares with what the simulated voters chose;
+  - each election is a **wizard you step through**, one step at a time, with a step bar whose
+    marks come only from what your browser verified. **New election** is step 1, and each
+    election's page opens on the step it has reached. You move on with Next (or a step in the
+    bar); the wizard never moves by itself, and the browser's Back works:
+    1. **Create**: the New election form above;
+    2. **Setup**: checked off as your browser verifies it (the four trustees' keys and proofs, the
+       signed manifest, every state and county following, voting open);
+    3. **Register voters**: Simulate registration for the election's year;
+    4. **Vote**: Simulate voting, **Vote yourself**, this election's turnout map and the
+       **Cheating checks**: two flags per county, computed in your browser from public data, with
+       a dashed outline on the map: "more votes than registered" and "the databases don't match"
+       (naming the odd one out of the county's, the state's and federal's databases, with the
+       reconcilers' findings in plain words);
+    5. **Cheat (optional)**, while voting is open or closed, before the count: a county stuffs
+       ballots, a county tosses ballots, or a state edits stored ballots, written straight into
+       that database as a dishonest insider would, with the cheating checks right below. Only a
+       demo reset undoes it. "Skip cheating" moves on for an honest election;
+    6. **Close voting** (after a confirmation);
+    7. **Count**: federal starts the count, the four trustees decrypt (optionally with one of them
+       lying, which federal refuses), every database publishes its signed results, and federal
+       certifies; each step is checked off in your browser;
+    8. **Results**: the national popular vote and the winner, each state's winner, every county's
+       county, state and federal results side by side, the map coloured by the winning team, and
+       how the count compares with what the simulated voters chose;
   - **Behind the scenes**: the election status at every tier, the election admin console, the
     county registrar console, and Staff roles (become a registrar or the election admin).
 
@@ -174,6 +181,10 @@ Phase 5b is built (2026-12-04):
 - the simulator status `vs-sim-status/v6` at `/sim/status/v6` (v5, v4 and v3 stay for older
   sites).
 
+After Phase 5b (2026-12-04), each simulated election became a step-by-step wizard: Create, Setup,
+Register voters, Vote, Cheat (optional), Close voting, Count and Results, one step at a time. The
+winner map uses US election colours: Team A blue, Team B red, Team C gold, ties purple.
+
 Next comes the scorecard against mail-in voting (with every attack scenario in one run) and the
 "How it's secured" page.
 
@@ -187,15 +198,19 @@ npm run demo           # local PostgreSQL + all 19 tiers + the simulator + the w
 ```
 
 Open http://localhost:5173. Vote is the voting wizard; Simulated elections has the test controls
-(create an election there first). A full election story, all on the election's page:
-1. **New election**, then **Simulate registration** and **Simulate voting**; **Vote yourself** if
-   you like (Vote, with a sample identity);
-2. **Simulate cheating**, for example a county stuffing 20 ballots for one team; within about a
-   minute **Cheating checks** flags that county on the map, names it as the odd database and says
-   what the state and federal found;
-3. **Close voting**, then **Count** (pick a lying trustee to see federal refuse a false share);
-   the steps are checked off as the databases publish and federal certifies;
-4. **Totals**: the winner, the state winners, the three databases' results side by side (the
+(create an election there first). A full election story, step by step through the election
+wizard (Next moves on once a step is possible):
+1. **Create**: New election, then Create;
+2. **Setup**: watch it check itself off as your browser verifies each record;
+3. **Register voters**: Simulate registration;
+4. **Vote**: Simulate voting; **Vote yourself** if you like (with a sample identity);
+5. **Cheat (optional)**: for example a county stuffing 20 ballots for one team; within about a
+   minute **Cheating checks** flags that county, names it as the odd database and says what the
+   state and federal found (or press Skip cheating);
+6. **Close voting**;
+7. **Count** (pick a lying trustee to see federal refuse a false share): the steps are checked
+   off as the databases publish and federal certifies;
+8. **Results**: the winner, the state winners, the three databases' results side by side (the
    cheating county's own result says "disputed") and the map coloured by winner.
 
 The first run
