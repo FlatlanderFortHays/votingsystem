@@ -10,42 +10,63 @@
 // site restructure spec B), which replaced the Approve pending registrations job. Phase 4b adds
 // Simulate voting (vote.ts) and Close voting (close.ts), and serves the status twice: v4 at
 // /sim/status/v4, and the frozen v3 projection (status-v3.ts) at /sim/status for older sites.
+// Phase 5a: New election with the form's values (create.ts; Randomize is New with a random draw),
+// Start next year (next-year.ts), the simulated DMV check-in and "Lost your passkey?"
+// (check-in.ts), registration per year with renewals (register.ts), the demo year (demo-year.ts)
+// and the v5 status at /sim/status/v5; v4 and v3 are frozen projections of it (status-v4.ts).
 import type { AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import {
+  drawElectionForm,
+  electionFormIssues,
   listCounties,
   SIM_GRANTS_TOTAL,
   SIM_PUBLIC_KEPT_ELECTIONS,
-  SIM_STATUS_FORMAT,
+  SIM_STATUS_MAX_ELECTIONS,
+  SIM_STATUS_V5_FORMAT,
   SIM_VOTE,
+  SimCreateElectionRequestSchema,
   simVoterTarget,
   type JurisdictionsConfig,
   type SimAutoApprovePass,
-  type SimJobKind,
+  type SimElectionForm,
+  type SimElectionView,
+  type SimJobKindV5,
   type SimJobView,
-  type SimLimits as SimLimitsView,
+  type SimJobViewV5,
+  type SimLimitsV5,
   type SimMode,
   type SimStatus,
-  type SimVotingSummary,
+  type SimStatusV5,
 } from '@vs/shared';
 import { runVote, SIMULATOR_RETRY, type RetrySchedule } from '@vs/voting-client';
 import { AccessGranter } from './access.js';
 import { pruneManualCodes } from './approve.js';
 import { AutoApprover } from './auto-approve.js';
+import { checkInsWaiting, recordCheckIn, recoveryCheckIn } from './check-in.js';
 import { runClose } from './close.js';
-import type { AccessGrants, BootstrapCodes, RunVoteFn, SimContext } from './context.js';
+import {
+  SIM_VOTES_CACHED_AT_START,
+  type AccessGrants,
+  type BootstrapCodes,
+  type RunVoteFn,
+  type SimContext,
+} from './context.js';
+import { runCreate } from './create.js';
+import { calendarYearView, refreshYear, refreshYearAtStartup } from './demo-year.js';
 import { JobRunner, type JobFn } from './jobs.js';
 import { SimLimits, type SimLimitName } from './limits.js';
 import { consoleSimLog, type SimLog } from './log.js';
 import { releaseMyCode } from './mycode.js';
+import { runNextYear } from './next-year.js';
 import type { Random } from './popularity.js';
-import { runRandomize } from './randomize.js';
-import { runRegister } from './register.js';
-import { buildSimServer, type SimRequestInfo } from './server.js';
+import { registeredFor, runRegister } from './register.js';
+import { buildSimServer, parseBody, SimHttpError, type SimRequestInfo } from './server.js';
 import { runSetup, setupReady } from './setup.js';
 import { toStatusV3 } from './status-v3.js';
+import { toJobViewV4, toStatusV4 } from './status-v4.js';
 import { SimDataError, SimStore, type SimVotesFile } from './store.js';
-import { createTierClient } from './tiers.js';
+import { createTierClient, TierError } from './tiers.js';
 import { runSimulateVoting } from './vote.js';
 
 export interface SimulatorOptions {
@@ -95,7 +116,10 @@ export interface SimulatorOptions {
 
 export interface Simulator {
   readonly app: FastifyInstance; // the /sim routes (inject() in tests)
+  /** The frozen v4 document (GET /sim/status/v4), projected from statusV5(). */
   status(): SimStatus;
+  /** The v5 document (GET /sim/status/v5; Phase 5a). */
+  statusV5(): SimStatusV5;
   /** Runs first-run setup as a job and waits for it (the demo calls this before listen). */
   setup(): Promise<SimJobView>;
   /** Resolves once no job is running. */
@@ -112,7 +136,7 @@ export interface Simulator {
   close(): Promise<void>;
 }
 
-/** The newest election's votes files (counts read by the status), when there are any. */
+/** One election's votes files (counts read by the status), when there are any. */
 async function loadVotes(sim: SimContext, electionId: string): Promise<void> {
   const files = new Map<string, SimVotesFile>();
   for (const county of listCounties(sim.cfg)) {
@@ -134,14 +158,9 @@ async function loadCaches(sim: SimContext): Promise<void> {
       const file = await sim.store.readVoters(county.id);
       if (file !== null) sim.voters.set(county.id, file.voters);
     }
-    const newest = (await sim.store.listElections())[0];
-    if (newest !== undefined) {
-      sim.election = {
-        electionId: newest.electionId,
-        includeOptional: newest.includeOptional,
-        createdAt: newest.createdAt,
-      };
-      await loadVotes(sim, newest.electionId);
+    sim.elections = await sim.store.loadIndex();
+    for (const entry of sim.elections.slice(0, SIM_VOTES_CACHED_AT_START)) {
+      await loadVotes(sim, entry.electionId);
     }
   } catch (error) {
     if (!(error instanceof SimDataError)) throw error;
@@ -173,7 +192,7 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
       return `http://127.0.0.1:${port}`;
     });
 
-  const store = new SimStore(options.dataDir);
+  const store = new SimStore(options.dataDir, cfg.ballotTemplate);
   await store.ensureDirs();
   const tierFetch = options.fetch ?? fetch;
 
@@ -215,10 +234,14 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
     manualCodes: new Map(),
     codeRequests: new Map(),
     nudgeApprover: () => undefined,
-    election: null,
+    elections: [],
     votes: new Map(),
+    year: calendarYearView(now()),
+    checkIns: new Map(),
+    recoveryVehicles: new Map(),
   };
   await loadCaches(sim);
+  await refreshYearAtStartup(sim);
 
   const autoApprove = options.autoApprove ?? false;
   const approver = new AutoApprover(sim, {
@@ -234,7 +257,7 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
       : null;
   const granter = new AccessGranter({ cfg, access, store, log, limits });
   await granter.load();
-  const limitsView: SimLimitsView | null =
+  const limitsView: SimLimitsV5 | null =
     limits !== null
       ? {
           ...structuredClone(limits.rules),
@@ -252,26 +275,52 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
   /** Peek the limits, start the job (409 job_running), then count it (hosting spec 4.5). */
   const startJob = (
     req: SimRequestInfo,
-    kind: SimJobKind,
+    kind: SimJobKindV5,
     extra: readonly SimLimitName[],
     fn: JobFn,
-  ): SimJobView => {
+  ): SimJobViewV5 => {
     const names: SimLimitName[] = ['jobsPerClient', ...extra];
     if (limits !== null && req.client !== null) limits.peek(req.client, names);
     const view = jobs.start(kind, fn).view;
     if (limits !== null && req.client !== null) limits.hit(req.client, names);
     return view;
   };
+  /** A v4 job view for the routes the deployed site calls (never null for those kinds). */
+  const v4 = (view: SimJobViewV5): SimJobView => {
+    const out = toJobViewV4(view);
+    if (out === null) throw new Error(`no v4 view for a ${view.kind} job`);
+    return out;
+  };
   const clientTag = (req: SimRequestInfo): string =>
     limits !== null && req.client !== null ? limits.tag(req.client) : 'local';
+  /** The demo year at a job's start where the job does not read it itself (failure: logged). */
+  const refreshQuietly = async (signal: AbortSignal): Promise<void> => {
+    try {
+      await refreshYear(sim, signal, { maxTries: 1, timeoutMs: 5_000 });
+    } catch (error) {
+      if (!(error instanceof TierError)) throw error;
+      sim.log('warn', 'demo year not read', { code: error.errorCode ?? error.code });
+    }
+  };
+  /** 400 unknown_election: a vote or close request naming an election the simulator did not make. */
+  const knownElection = (electionId: string | undefined): void => {
+    if (electionId !== undefined && !sim.elections.some((e) => e.electionId === electionId)) {
+      throw new SimHttpError(400, 'unknown_election', `${electionId} is not a simulator election`);
+    }
+  };
+  const startCreate = (
+    req: SimRequestInfo,
+    form: SimElectionForm | ((year: number) => SimElectionForm),
+  ): SimJobViewV5 =>
+    startJob(req, 'create', ['randomizePerClient', 'randomizeGlobal'], (control) =>
+      runCreate(sim, control, form),
+    );
 
-  /** Simulate voting's progress for the newest election: counts from its votes files. */
-  const votingSummary = (): SimVotingSummary | null => {
-    if (sim.election === null) return null;
-    const files = sim.votes.get(sim.election.electionId);
+  /** One election's Simulate voting progress: counts from its cached votes files, else null. */
+  const votingOf = (electionId: string): SimElectionView['voting'] => {
+    const files = sim.votes.get(electionId);
     if (files === undefined || files.size === 0) return null;
     return {
-      electionId: sim.election.electionId,
       counties: listCounties(cfg)
         .filter((c) => files.has(c.id))
         .map((c) => {
@@ -285,11 +334,13 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
     };
   };
 
-  const status = (): SimStatus => {
+  const statusV5 = (): SimStatusV5 => {
     pruneManualCodes(sim);
     const counties = listCounties(cfg);
+    const current = sim.year.current;
     return {
-      format: SIM_STATUS_FORMAT,
+      format: SIM_STATUS_V5_FORMAT,
+      mode,
       ready: setupReady(sim),
       setup: {
         admin: sim.admin?.loggedIn === true,
@@ -298,25 +349,38 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
           ready: sim.registrars.get(c.id)?.loggedIn === true,
         })),
       },
-      election: sim.election === null ? null : structuredClone(sim.election),
+      year: structuredClone(sim.year),
+      elections: sim.elections.slice(0, SIM_STATUS_MAX_ELECTIONS).map((e) => ({
+        electionId: e.electionId,
+        title: e.title,
+        year: e.year,
+        createdAt: e.createdAt,
+        teams: structuredClone(e.teams),
+        voting: votingOf(e.electionId),
+      })),
       voters: counties.map((c) => {
         const list = sim.voters.get(c.id) ?? [];
         return {
           countyId: c.id,
           defaultTarget: simVoterTarget(c.population),
           simulated: list.length,
-          enrolled: list.filter((v) => v.status === 'enrolled').length,
+          enrolled: list.filter((v) => v.credential !== null).length,
+          registered: list.filter((v) => registeredFor(v, current, false)).length,
         };
       }),
       job: jobs.view(),
-      mode,
       // Only the count: each code goes to its applicant's own browser (POST /sim/my-code).
       codesWaiting: sim.manualCodes.size,
+      checkInsWaiting: checkInsWaiting(sim),
       autoApprove: approver.view(),
       access: granter.summary(),
       limits: limitsView === null ? null : structuredClone(limitsView),
-      voting: votingSummary(),
     };
+  };
+  const status = (): SimStatus => toStatusV4(statusV5(), sim.elections[0] ?? null);
+  const countStatus = (req: SimRequestInfo): void => {
+    // Every status version shares statusPerClient.
+    if (limits !== null && req.client !== null) limits.consume(req.client, ['statusPerClient']);
   };
 
   const app = buildSimServer({
@@ -324,32 +388,53 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
     origin: web.origin,
     boundPort: () => boundPort,
     routes: {
-      // Both status routes share statusPerClient.
       status: (req) => {
-        if (limits !== null && req.client !== null) {
-          limits.consume(req.client, ['statusPerClient']);
-        }
+        countStatus(req);
         return toStatusV3(status());
       },
       statusV4: (req) => {
-        if (limits !== null && req.client !== null) {
-          limits.consume(req.client, ['statusPerClient']);
-        }
+        countStatus(req);
         return status();
       },
-      randomize: (req) =>
-        startJob(req, 'randomize', ['randomizePerClient', 'randomizeGlobal'], (control) =>
-          runRandomize(sim, control),
-        ),
+      statusV5: (req) => {
+        countStatus(req);
+        return statusV5();
+      },
+      // Randomize is New election with a random draw (the year read in the job's step 2).
+      randomize: (req) => v4(startCreate(req, (year) => drawElectionForm(cfg, year, sim.random))),
+      createElection: (body, req) => {
+        // Checked before any limit: a refused form costs the visitor nothing.
+        const form = parseBody(SimCreateElectionRequestSchema, body);
+        const issues = electionFormIssues(cfg, form);
+        if (issues.length > 0) {
+          const message = issues.map((i) => `${i.field}: ${i.message}`).join('; ');
+          throw new SimHttpError(400, 'bad_request', message.slice(0, 500));
+        }
+        return startCreate(req, form);
+      },
       register: (body, req) =>
-        startJob(req, 'register', [], (control) => runRegister(sim, control, body)),
-      vote: (req) =>
-        startJob(req, 'vote', ['votePerClient', 'voteGlobal'], (control) =>
-          runSimulateVoting(sim, control),
-        ),
-      close: (req) =>
-        startJob(req, 'close', ['closePerClient', 'closeGlobal'], (control) =>
-          runClose(sim, control),
+        v4(startJob(req, 'register', [], (control) => runRegister(sim, control, body))),
+      vote: (body, req) => {
+        knownElection(body.electionId);
+        return v4(
+          startJob(req, 'vote', ['votePerClient', 'voteGlobal'], async (control) => {
+            await refreshQuietly(control.signal);
+            return runSimulateVoting(sim, control, body);
+          }),
+        );
+      },
+      close: (body, req) => {
+        knownElection(body.electionId);
+        return v4(
+          startJob(req, 'close', ['closePerClient', 'closeGlobal'], async (control) => {
+            await refreshQuietly(control.signal);
+            return runClose(sim, control, body);
+          }),
+        );
+      },
+      nextYear: (body, req) =>
+        startJob(req, 'next_year', ['nextYearPerClient', 'nextYearGlobal'], (control) =>
+          runNextYear(sim, control, body),
         ),
       myCode: (body, req) => {
         // Counted on every attempt, a wrong token or a bad body included.
@@ -357,6 +442,18 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
           limits.consume(req.client, ['myCodePerClient']);
         }
         return releaseMyCode(sim, body, lifetime.signal, req.clientIp);
+      },
+      checkIn: (body, req) => {
+        if (limits !== null && req.client !== null) {
+          limits.consume(req.client, ['checkInPerClient']);
+        }
+        return recordCheckIn(sim, body, lifetime.signal, req.clientIp, clientTag(req));
+      },
+      recoveryCheckIn: (body, req) => {
+        if (limits !== null && req.client !== null) {
+          limits.consume(req.client, ['recoveryPerClient']);
+        }
+        return recoveryCheckIn(sim, body, lifetime.signal, req.clientIp, clientTag(req));
       },
       becomeRegistrar: (body, req) => granter.becomeRegistrar(body, req.client, clientTag(req)),
       becomeAdmin: (body, req) => granter.becomeAdmin(body, req.client, clientTag(req)),
@@ -369,9 +466,10 @@ export async function createSimulator(options: SimulatorOptions): Promise<Simula
   return {
     app,
     status,
+    statusV5,
     async setup() {
       await jobs.idle();
-      return jobs.start('setup', (control) => runSetup(sim, control)).finished;
+      return v4(await jobs.start('setup', (control) => runSetup(sim, control)).finished);
     },
     idle: () => jobs.idle(),
     runApprovalPass() {

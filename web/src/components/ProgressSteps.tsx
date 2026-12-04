@@ -1,6 +1,7 @@
-// The Register to vote flow's progress view (site restructure A4.7): one row per real check, its
-// mark shown as a glyph and a word (never by colour alone) and named for screen readers.
-import { MARK_TEXT, type ProgressMark, type ProgressStep } from '../lib/register-flow.js';
+// A list of steps with their marks (site restructure A4.7; Phase 5a: also the voting wizard's step
+// bar and an election's setup steps). Each mark is shown as a glyph and a word (never by colour
+// alone) and named for screen readers.
+import { MARK_TEXT, type ProgressMark } from '../lib/register-flow.js';
 
 const MARK_GLYPH: Record<ProgressMark, string> = {
   done: '✓',
@@ -10,9 +11,25 @@ const MARK_GLYPH: Record<ProgressMark, string> = {
   held: '!',
 };
 
-export function ProgressSteps({ steps }: { steps: readonly ProgressStep[] }) {
+export interface StepRow {
+  id: string;
+  label: string;
+  detail: string;
+  mark: ProgressMark;
+}
+
+export function ProgressSteps({
+  steps,
+  ariaLabel = 'Registration checks',
+  compact = false,
+}: {
+  steps: readonly StepRow[];
+  ariaLabel?: string;
+  /** The step bar: short rows, the detail only for screen readers. */
+  compact?: boolean;
+}) {
   return (
-    <ol className="progress-steps" aria-label="Registration checks">
+    <ol className={compact ? 'progress-steps step-bar' : 'progress-steps'} aria-label={ariaLabel}>
       {steps.map((s) => (
         <li
           key={s.id}
@@ -28,7 +45,9 @@ export function ProgressSteps({ steps }: { steps: readonly ProgressStep[] }) {
             <span className="progress-state" aria-hidden="true">
               {MARK_TEXT[s.mark]}
             </span>
-            <span className="hint progress-detail">{s.detail}</span>
+            <span className={compact ? 'visually-hidden' : 'hint progress-detail'}>
+              {compact ? `: ${s.detail}` : s.detail}
+            </span>
           </span>
         </li>
       ))}

@@ -71,6 +71,11 @@ export interface ServerEnv {
   /** County only: the roster push retry loop (voting keys not yet stored at state or federal). */
   rosterPushEnabled: boolean;
   rosterPushIntervalMs: number;
+  /** Phase 5a: accept federal's signed "Start next year" records (DEMO_YEAR_ENABLED, default
+   *  false). Off: a tier ignores every stored record (its current year is the calendar year),
+   *  followers apply none, and federal refuses POST /demo-year. `npm run demo` and `npm run host`
+   *  force it on; never set it in a real deployment. */
+  demoYearEnabled: boolean;
 }
 
 // Tiers are only ever reached through the local tunnel end or a reverse proxy on the same host,
@@ -207,6 +212,7 @@ export function parseServerEnv(env: NodeJS.ProcessEnv): ServerEnv {
     ballotSeqLimit: optionalLimit('BALLOT_SEQ_LIMIT', 1_000_000),
     rosterPushEnabled: bool('ROSTER_PUSH_ENABLED', true),
     rosterPushIntervalMs: int('ROSTER_PUSH_INTERVAL_MS', 5_000, 100, MAX_TIMER_MS),
+    demoYearEnabled: bool('DEMO_YEAR_ENABLED', false),
   };
   for (const [visitorName, visitor, totalName, total] of [
     ['VISITOR_ELECTION_LIMIT', result.visitorElectionLimit, 'ELECTION_LIMIT', result.electionLimit],

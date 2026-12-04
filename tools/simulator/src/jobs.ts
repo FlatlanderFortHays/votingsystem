@@ -1,8 +1,10 @@
 // The job runner (Phase 4a spec 7.1): one job at a time, setup included. A job reports progress
 // (step text, done/total) and checks its AbortSignal between steps; close() aborts it, and it ends
 // failed with 'interrupted'. Job kinds form a registry (Phase 4b/5 add vote, close, count, cheat).
+// Phase 5a: views are the v5 shape (kinds create and next_year, and the election a job acts on);
+// status-v4.ts projects them for the frozen v4 and v3 documents.
 import { randomUUID } from 'node:crypto';
-import type { SimError, SimJobKind, SimJobResult, SimJobView } from '@vs/shared';
+import type { SimError, SimJobKindV5, SimJobResultV5, SimJobViewV5 } from '@vs/shared';
 import { SimJobError } from './errors.js';
 import type { SimLog } from './log.js';
 import { SimDataError } from './store.js';
@@ -12,9 +14,11 @@ export interface JobControl {
   readonly signal: AbortSignal;
   /** Updates the progress view: `step` is human text without PII, codes or tokens. */
   progress(update: { step?: string; done?: number; total?: number }): void;
+  /** Records the election this job acts on (shown as the view's electionId from then on). */
+  election(electionId: string): void;
 }
 
-export type JobFn = (control: JobControl) => Promise<SimJobResult>;
+export type JobFn = (control: JobControl) => Promise<SimJobResultV5>;
 
 /** 409 job_running: another job is still running. */
 export class JobRunningError extends Error {
@@ -46,7 +50,7 @@ export function simErrorOf(error: unknown): SimError {
 }
 
 interface RunningJob {
-  view: SimJobView;
+  view: SimJobViewV5;
   controller: AbortController;
   promise: Promise<void>;
 }
@@ -55,7 +59,7 @@ export class JobRunner {
   readonly #now: () => Date;
   readonly #log: SimLog;
   #current: RunningJob | null = null;
-  #last: SimJobView | null = null;
+  #last: SimJobViewV5 | null = null;
   #closed = false;
 
   constructor(options: { now: () => Date; log: SimLog }) {
@@ -64,7 +68,7 @@ export class JobRunner {
   }
 
   /** The running job, else the last finished one since start (a copy). */
-  view(): SimJobView | null {
+  view(): SimJobViewV5 | null {
     const v = this.#current?.view ?? this.#last;
     return v === null ? null : structuredClone(v);
   }
@@ -77,10 +81,10 @@ export class JobRunner {
    * Starts `fn` as a job of `kind`; throws JobRunningError when one runs (or the runner is
    * closed). Returns the running job's view and a promise of its final view.
    */
-  start(kind: SimJobKind, fn: JobFn): { view: SimJobView; finished: Promise<SimJobView> } {
+  start(kind: SimJobKindV5, fn: JobFn): { view: SimJobViewV5; finished: Promise<SimJobViewV5> } {
     if (this.#current !== null || this.#closed) throw new JobRunningError();
     const controller = new AbortController();
-    const view: SimJobView = {
+    const view: SimJobViewV5 = {
       jobId: randomUUID(),
       kind,
       state: 'running',
@@ -91,6 +95,7 @@ export class JobRunner {
       total: 0,
       error: null,
       result: null,
+      electionId: null,
     };
     const control: JobControl = {
       signal: controller.signal,
@@ -100,10 +105,13 @@ export class JobRunner {
         if (u.done !== undefined) view.done = Math.max(0, Math.floor(u.done));
         if (view.done > view.total) view.total = view.done;
       },
+      election: (electionId) => {
+        view.electionId = electionId;
+      },
     };
     this.#log('info', 'job started', { kind, jobId: view.jobId });
-    let resolveFinished: (v: SimJobView) => void = () => undefined;
-    const finished = new Promise<SimJobView>((r) => {
+    let resolveFinished: (v: SimJobViewV5) => void = () => undefined;
+    const finished = new Promise<SimJobViewV5>((r) => {
       resolveFinished = r;
     });
     const promise = (async () => {

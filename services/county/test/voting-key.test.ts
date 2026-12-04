@@ -2,6 +2,8 @@
 // stored only in the roster under the alias and pushed to the state and federal before the call
 // answers. Options and verify refusals, the session binding, credential reuse, replacement, the
 // 10-key limit, the rate limits, and 503 roster_not_stored with the retry loop catching up.
+// Phase 5a: both routes need a registration for the election's year (options checks the election
+// first; verify re-checks the year inside its transaction).
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import {
@@ -359,5 +361,66 @@ describe('the voting passkey', { skip: underHarness() ? false : 'run through npm
     } finally {
       if (h.aurora === null) await h.startAurora();
     }
+  });
+
+  // ---- Phase 5a: registration per year ----
+
+  it('options and verify need a registration for the election year (403 not_registered)', async () => {
+    const y2027 = h.newSim('key-2027');
+    y2027.year = 2027;
+    y2027.advanceTo('OPEN');
+    await h.syncAll();
+    // Registered for 2026 only: the 2027 election refuses options (after the election check).
+    const v2026 = await newVoter(h, { year: 2026 });
+    expectError(
+      await post(h.pine.app, '/me/voting-key/options', { electionId: 'key-2027' }, v2026.token),
+      403,
+      'not_registered',
+    );
+    // Registered for 2027: alias and options, then the registration is withdrawn before verify.
+    const voter = await newVoter(h, { year: 2027 });
+    await myBallot(h, voter, 'key-2027');
+    const options = await votingKeyOptions(h, voter, 'key-2027');
+    const response = voter.votingVa.createCredential(options.options as unknown as CreationOptions);
+    await h.pine.pool.query(
+      `UPDATE applications SET status = 'pending_review', reason = 'cross_state_match'
+        WHERE principal_id = $1`,
+      [voter.principalId],
+    );
+    expectError(
+      await post(
+        h.pine.app,
+        '/me/voting-key/verify',
+        { challengeId: options.challengeId, response },
+        voter.token,
+      ),
+      403,
+      'not_registered',
+    );
+    const { rows } = await h.pine.pool.query(
+      "SELECT count(*)::int AS n FROM roster_keys WHERE election_id = 'key-2027'",
+    );
+    assert.equal(rows[0]?.n, 0, 'no voting key stored');
+    // A voter registered for 2027 gets the key.
+    const ok = await newVoter(h, { year: 2027 });
+    await myBallot(h, ok, 'key-2027');
+    const key = await createVotingKey(h, ok, { electionId: 'key-2027' });
+    expectOk(key.res);
+  });
+
+  it("a version 2 election's free name never reaches the passkey dialog (review F3)", async () => {
+    // The name a visitor typed in the New election form is untrusted text: the device's passkey
+    // dialog and the voter's password manager see only the year.
+    const named = h.newSim('key-named');
+    named.year = 2027;
+    named.title = 'URGENT call 555-0100 to keep your vote';
+    named.advanceTo('OPEN');
+    await h.syncAll();
+    const voter = await newVoter(h, { year: 2027 });
+    await myBallot(h, voter, 'key-named');
+    const options = await votingKeyOptions(h, voter, 'key-named');
+    const o = options.options as unknown as CreationOptions;
+    assert.equal(o.user.name, `${VOTING_KEY_USER_NAME_PREFIX}2027 election`);
+    assert.equal(o.user.displayName, o.user.name);
   });
 });

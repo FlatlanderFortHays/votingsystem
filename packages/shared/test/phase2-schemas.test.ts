@@ -46,6 +46,14 @@ import {
   VoterRegistrationViewSchema,
   CredentialEnrollViaSchema,
   EnrollmentPurposeSchema,
+  APPLICATION_REGISTRATION_FORMAT,
+  ApplicationReasonSchema,
+  ApplicationRegistrationViewSchema,
+  RECOVER_ACCOUNT_FORMAT,
+  RecoverAccountResponseSchema,
+  StateRejectReasonSchema,
+  VOTER_REGISTRATIONS_FORMAT,
+  VoterRegistrationsViewSchema,
   type IdentityInput,
 } from '../src/index.js';
 
@@ -329,7 +337,12 @@ describe('registration wire shapes', () => {
     });
     ok(DmvVerifyRequestSchema, { countyId: 'pine', identity });
     ok(DmvVerifyResponseSchema, { result: 'no_match' });
-    ok(RegistryRequestSchema, { countyId: 'pine', applicationId: UUID, identity });
+    ok(RegistryRequestSchema, {
+      countyId: 'pine',
+      applicationId: UUID,
+      identity,
+      registrationYear: 2026,
+    });
     ok(RegistryResponseSchema, {
       applicationId: UUID,
       status: 'rejected',
@@ -366,7 +379,13 @@ describe('registration wire shapes', () => {
         },
       ],
     });
-    ok(FingerprintRequestSchema, { stateId: 'aurora', statewideId: SWID, fp: K, keyCheck: K });
+    ok(FingerprintRequestSchema, {
+      stateId: 'aurora',
+      statewideId: SWID,
+      fp: K,
+      keyCheck: K,
+      registrationYear: 2026,
+    });
     ok(FingerprintResponseSchema, { statewideId: SWID, status: 'duplicate' });
     ok(FingerprintFlagsResponseSchema, {
       stateId: 'aurora',
@@ -455,5 +474,116 @@ describe('registration wire shapes', () => {
     bad(SyncPageQuerySchema, { after: '1.5' });
     bad(SyncPageQuerySchema, { after: 'x' });
     bad(SyncPageQuerySchema, { other: '1' });
+  });
+});
+
+// Phase 5a: registration per year.
+describe('registration per year (Phase 5a)', () => {
+  const view = {
+    format: APPLICATION_REGISTRATION_FORMAT,
+    applicationId: UUID,
+    countyId: 'pine',
+    registrationYear: 2027,
+    status: 'registered',
+    reason: null,
+    account: 'renewal',
+    passkeyEnrolled: true,
+    submittedAt: T0,
+    updatedAt: T1,
+  };
+  it('the new reason registration_year_passed', () => {
+    assert.ok(StateRejectReasonSchema.options.includes('registration_year_passed'));
+    assert.ok(ApplicationReasonSchema.options.includes('registration_year_passed'));
+    ok(ApplicationStatusViewSchema, {
+      applicationId: UUID,
+      countyId: 'pine',
+      status: 'rejected',
+      reason: 'registration_year_passed',
+      submittedAt: T0,
+      updatedAt: T1,
+    });
+    ok(RegistryResponseSchema, {
+      applicationId: UUID,
+      status: 'rejected',
+      statewideId: null,
+      reason: 'registration_year_passed',
+    });
+  });
+  it('the application request: the year is optional (the old site sends none)', () => {
+    ok(ApplicationRequestSchema, { countyId: 'pine', identity });
+    ok(ApplicationRequestSchema, { countyId: 'pine', identity, registrationYear: 2027 });
+    bad(ApplicationRequestSchema, { countyId: 'pine', identity, registrationYear: 1999 });
+    bad(ApplicationRequestSchema, { countyId: 'pine', identity, registrationYear: '2027' });
+  });
+  it('the tier-to-tier requests need the year', () => {
+    bad(RegistryRequestSchema, { countyId: 'pine', applicationId: UUID, identity });
+    bad(FingerprintRequestSchema, { stateId: 'aurora', statewideId: SWID, fp: K, keyCheck: K });
+    bad(FingerprintRequestSchema, {
+      stateId: 'aurora',
+      statewideId: SWID,
+      fp: K,
+      keyCheck: K,
+      registrationYear: 2027.5,
+    });
+  });
+  it('GET /applications/:id/registration: account and passkeyEnrolled go together', () => {
+    ok(ApplicationRegistrationViewSchema, view);
+    ok(ApplicationRegistrationViewSchema, { ...view, account: 'new', passkeyEnrolled: false });
+    ok(ApplicationRegistrationViewSchema, {
+      ...view,
+      status: 'pending_review',
+      reason: 'same_name_and_dob',
+    });
+    ok(ApplicationRegistrationViewSchema, {
+      ...view,
+      status: 'submitted',
+      account: null,
+      passkeyEnrolled: null,
+    });
+    bad(ApplicationRegistrationViewSchema, { ...view, passkeyEnrolled: null });
+    bad(ApplicationRegistrationViewSchema, { ...view, account: null });
+    bad(ApplicationRegistrationViewSchema, { ...view, status: 'approved' }); // account shown
+    bad(ApplicationRegistrationViewSchema, { ...view, identity }); // never PII
+    bad(ApplicationRegistrationViewSchema, { ...view, account: 'transfer' });
+  });
+  it('GET /voter/registrations: newest year first, at most 20', () => {
+    const row = {
+      applicationId: UUID,
+      registrationYear: 2027,
+      status: 'registered',
+      reason: null,
+      statewideId: SWID,
+    };
+    const doc = {
+      format: VOTER_REGISTRATIONS_FORMAT,
+      countyId: 'pine',
+      currentYear: 2027,
+      registrations: [row, { ...row, registrationYear: 2026 }],
+    };
+    ok(VoterRegistrationsViewSchema, doc);
+    bad(VoterRegistrationsViewSchema, { ...doc, registrations: Array(21).fill(row) });
+    bad(VoterRegistrationsViewSchema, { ...doc, registrations: [{ ...row, identity }] });
+  });
+  it('recover-account: a code exactly unless revoked_held; no PII', () => {
+    const code = { code: 'ABCD-EFGH-JKMN', expiresAt: T1, purpose: 'recovery' };
+    const r = {
+      format: RECOVER_ACCOUNT_FORMAT,
+      applicationId: UUID,
+      countyId: 'pine',
+      registrationYear: 2027,
+      outcome: 'recovered',
+      enrollmentCode: code,
+    };
+    ok(RecoverAccountResponseSchema, r);
+    ok(RecoverAccountResponseSchema, {
+      ...r,
+      outcome: 'code_issued',
+      enrollmentCode: { ...code, purpose: 'initial' },
+    });
+    ok(RecoverAccountResponseSchema, { ...r, outcome: 'revoked_held', enrollmentCode: null });
+    bad(RecoverAccountResponseSchema, { ...r, enrollmentCode: null });
+    bad(RecoverAccountResponseSchema, { ...r, outcome: 'revoked_held' });
+    bad(RecoverAccountResponseSchema, { ...r, identity });
+    bad(RecoverAccountResponseSchema, { ...r, recoveredApplicationId: UUID });
   });
 });

@@ -1,27 +1,32 @@
 // web/src/lib/sim.ts (DESIGN 15, 20; hosting spec 5.2, 5.3): the simulator client. Production
-// without an API origin never calls fetch; with one, every call goes to <origin>/sim/...; status
-// answers are parsed with SimStatusSchema; POSTs send JSON with the right body; my-code and the
-// become-* grants are parsed with their schemas; polling delays; the scale input; limit texts.
-// Site restructure (A8): no Approve pending action and no request to /sim/approve-pending; the v3
-// status's autoApprove in words; the staff enroll and console paths under /manage.
-// Phase 4b: the status comes from GET /sim/status/v4 (v4 accepted; a v3 document or a 404 from an
-// older simulator gives the version-mismatch notice); Simulate voting and Close voting start with
-// {} bodies; Close voting asks first; the vote and close results and limits in words.
+// without an API origin never calls fetch; with one, every call goes to <origin>/sim/...; POSTs send
+// JSON with the right body; my-code and the become-* grants are parsed with their schemas; polling
+// delays; the scale input; limit texts. Site restructure (A8): no request to /sim/approve-pending;
+// the autoApprove view in words; the staff enroll and console paths under /manage.
+// Phase 5a: the status comes from GET /sim/status/v5 (a v4 document or a 404 from an older
+// simulator gives the version-mismatch notice); New election POSTs the form to /sim/elections;
+// Start next year, the DMV check-in and the recovery check-in; Simulate voting and Close voting
+// name their election; the new job kinds and results in words; this site never calls
+// /sim/randomize, /sim/status or /sim/status/v4.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { describe, it } from 'node:test';
 import {
+  SIM_CHECK_IN_FORMAT,
   SIM_GRANT_FORMAT,
   SIM_GRANTS_TOTAL,
   SIM_MY_CODE_FORMAT,
   SIM_PUBLIC_KEPT_ELECTIONS,
   SIM_PUBLIC_LIMITS,
+  SIM_RECOVERY_FORMAT,
   SIM_STATUS_FORMAT,
+  SIM_STATUS_V5_FORMAT,
   type SimAccessGrant,
   type SimAutoApprove,
   type SimJobView,
+  type SimJobViewV5,
   type SimMyCodeResponse,
-  type SimStatus,
+  type SimStatusV5,
 } from '@vs/shared';
 import { ApiError, type FetchLike } from '../src/lib/api.js';
 import { describeError } from '../src/lib/messages.js';
@@ -39,6 +44,7 @@ import {
   rateText,
   closeConfirmText,
   jobResultText,
+  nextYearConfirmText,
   SIM_ACTIONS,
   SIM_JOB_LABELS,
   SIM_POLL_IDLE_MS,
@@ -80,7 +86,8 @@ const json = (status: number, body: unknown): Response =>
     headers: { 'content-type': 'application/json' },
   });
 
-const job = (over: Partial<SimJobView> = {}): SimJobView => ({
+/** A v4 job view: what POST /sim/register, /sim/vote and /sim/close answer. */
+const job4 = (over: Partial<SimJobView> = {}): SimJobView => ({
   jobId: randomUUID(),
   kind: 'register',
   state: 'running',
@@ -94,21 +101,47 @@ const job = (over: Partial<SimJobView> = {}): SimJobView => ({
   ...over,
 });
 
-const status = (over: Partial<SimStatus> = {}): SimStatus => ({
-  format: SIM_STATUS_FORMAT,
+/** A v5 job view: the status's job, and what /sim/elections and /sim/next-year answer. */
+const job = (over: Partial<SimJobViewV5> = {}): SimJobViewV5 => ({
+  jobId: randomUUID(),
+  kind: 'register',
+  state: 'running',
+  startedAt: AT,
+  finishedAt: null,
+  step: 'Pine County: waiting for 2 registrations',
+  done: 1,
+  total: 6,
+  error: null,
+  result: null,
+  electionId: null,
+  ...over,
+});
+
+const status = (over: Partial<SimStatusV5> = {}): SimStatusV5 => ({
+  format: SIM_STATUS_V5_FORMAT,
+  mode: 'local',
   ready: true,
   setup: { admin: true, registrars: [{ countyId: 'pine', ready: true }] },
-  election: null,
-  voters: [{ countyId: 'pine', defaultTarget: 3, simulated: 0, enrolled: 0 }],
+  year: { calendar: 2026, current: 2026, enabled: true, checkedAt: AT },
+  elections: [],
+  voters: [{ countyId: 'pine', defaultTarget: 3, simulated: 0, enrolled: 0, registered: 0 }],
   job: null,
-  mode: 'local',
   codesWaiting: 0,
+  checkInsWaiting: 0,
   autoApprove: autoApprove(),
   access: { available: true, registrarGrants: 0, adminGrants: 0, remaining: 500 },
   limits: null,
-  voting: null,
   ...over,
 });
+
+const FORM = {
+  title: '2026 Presidential Election',
+  options: [
+    { optionId: 'team-a', label: 'Blue', percent: 50 },
+    { optionId: 'team-b', label: 'Red', percent: 50 },
+  ],
+};
+const HANDLE = { countyId: 'pine', applicationId: APP_ID, statusToken: STATUS_TOKEN };
 
 function autoApprove(over: Partial<SimAutoApprove> = {}): SimAutoApprove {
   return {
@@ -127,7 +160,11 @@ describe('createSimClient', () => {
     assert.equal(sim.available, false);
     await assert.rejects(sim.status(), SimUnavailableError);
     for (const a of SIM_ACTIONS) await assert.rejects(sim.start(a.action), SimUnavailableError);
-    await assert.rejects(sim.start('register', { scale: 2 }), SimUnavailableError);
+    await assert.rejects(sim.register({ scale: 2 }), SimUnavailableError);
+    await assert.rejects(sim.createElection(FORM), SimUnavailableError);
+    await assert.rejects(sim.nextYear(2027), SimUnavailableError);
+    await assert.rejects(sim.checkIn(HANDLE), SimUnavailableError);
+    await assert.rejects(sim.recoveryCheckIn(HANDLE), SimUnavailableError);
     await assert.rejects(
       sim.myCode({ countyId: 'pine', applicationId: APP_ID, statusToken: STATUS_TOKEN }),
       SimUnavailableError,
@@ -140,15 +177,15 @@ describe('createSimClient', () => {
   it('in production with an API origin calls <origin>/sim/... cross-origin', async () => {
     const s = status({ mode: 'public', limits: publicLimits() });
     const { fetch, calls } = mockFetch((url) =>
-      url.endsWith('/status/v4') ? json(200, s) : json(202, job()),
+      url.endsWith('/status/v5') ? json(200, s) : json(202, job({ kind: 'create' })),
     );
     const sim = createSimClient({ target: HOSTED, fetch });
     assert.equal(sim.available, true);
     assert.deepEqual(await sim.status(), s);
-    await sim.start('randomize');
+    await sim.createElection(FORM);
     assert.deepEqual(
       calls.map((c) => c.url),
-      [`${ORIGIN}/sim/status/v4`, `${ORIGIN}/sim/randomize`],
+      [`${ORIGIN}/sim/status/v5`, `${ORIGIN}/sim/elections`],
     );
     for (const c of calls) {
       const headers = c.init.headers as Record<string, string>;
@@ -157,13 +194,13 @@ describe('createSimClient', () => {
     }
   });
 
-  it('reads and parses GET /sim/status/v4 (same-origin path, no credentials header)', async () => {
+  it('reads and parses GET /sim/status/v5 (same-origin path, no credentials header)', async () => {
     const s = status({ job: job() });
     const { fetch, calls } = mockFetch(() => json(200, s));
     const sim = createSimClient({ target: DEV, fetch });
     assert.equal(sim.available, true);
     assert.deepEqual(await sim.status(), s);
-    assert.equal(calls[0]?.url, '/sim/status/v4');
+    assert.equal(calls[0]?.url, '/sim/status/v5');
     assert.equal(calls[0]?.init.method, 'GET');
     const headers = calls[0]?.init.headers as Record<string, string>;
     assert.equal(headers.authorization, undefined);
@@ -186,26 +223,30 @@ describe('createSimClient', () => {
     }
   });
 
-  it('POSTs JSON to each action path with {} or the register body', async () => {
-    const answer = job();
+  it('POSTs JSON to each action path with the election id or the register body', async () => {
+    const answer = job4();
     const { fetch, calls } = mockFetch(() => json(202, answer));
     const sim = createSimClient({ target: DEV, fetch });
-    assert.deepEqual(await sim.start('randomize'), answer);
-    await sim.start('register');
-    await sim.start('register', { scale: 0.5 });
-    await sim.start('register', { perCounty: 2 });
-    await sim.start('vote');
-    await sim.start('close');
-    // A register body is never sent with vote or close.
-    await sim.start('vote', { scale: 2 });
+    assert.deepEqual(await sim.start('register'), answer);
+    await sim.start('register', { register: { scale: 0.5 } });
+    await sim.register({ perCounty: 2 });
+    await sim.start('vote', { electionId: 'sim-1' });
+    await sim.start('close', { electionId: 'sim-1' });
+    await sim.vote();
+    await sim.close({ electionId: 'sim-2' });
+    // A register body is never sent with vote or close; an election id never with register.
+    await sim.start('vote', { electionId: 'sim-3', register: { scale: 2 } });
+    await sim.start('register', { electionId: 'sim-3' });
     const expected: [string, unknown][] = [
-      ['/sim/randomize', {}],
       ['/sim/register', {}],
       ['/sim/register', { scale: 0.5 }],
       ['/sim/register', { perCounty: 2 }],
+      ['/sim/vote', { electionId: 'sim-1' }],
+      ['/sim/close', { electionId: 'sim-1' }],
       ['/sim/vote', {}],
-      ['/sim/close', {}],
-      ['/sim/vote', {}],
+      ['/sim/close', { electionId: 'sim-2' }],
+      ['/sim/vote', { electionId: 'sim-3' }],
+      ['/sim/register', {}],
     ];
     assert.equal(calls.length, expected.length);
     calls.forEach((c, i) => {
@@ -221,7 +262,7 @@ describe('createSimClient', () => {
   it('turns a 409 job_running into an ApiError the panel can describe', async () => {
     const { fetch } = mockFetch(() => json(409, { error: 'job_running' }));
     await assert.rejects(
-      createSimClient({ target: DEV, fetch }).start('randomize'),
+      createSimClient({ target: DEV, fetch }).createElection(FORM),
       (e: unknown) => {
         assert.ok(e instanceof ApiError);
         assert.equal(e.code, 'job_running');
@@ -234,15 +275,15 @@ describe('createSimClient', () => {
   it('lists the actions once each, with distinct paths', () => {
     assert.deepEqual(
       SIM_ACTIONS.map((a) => a.action),
-      ['randomize', 'register', 'vote', 'close'],
+      ['register', 'vote', 'close'],
     );
     assert.deepEqual(
       SIM_ACTIONS.map((a) => a.path),
-      ['/sim/randomize', '/sim/register', '/sim/vote', '/sim/close'],
+      ['/sim/register', '/sim/vote', '/sim/close'],
     );
     assert.deepEqual(
       SIM_ACTIONS.map((a) => a.label),
-      ['Randomize election', 'Simulate registration', 'Simulate voting', 'Close voting'],
+      ['Simulate registration', 'Simulate voting', 'Close voting'],
     );
     // Only Close voting asks first: it cannot be undone.
     assert.deepEqual(
@@ -251,23 +292,35 @@ describe('createSimClient', () => {
     );
     assert.deepEqual(SIM_JOB_LABELS, {
       setup: 'Setup',
-      randomize: 'Randomize election',
+      create: 'New election',
       register: 'Simulate registration',
       vote: 'Simulate voting',
       close: 'Close voting',
+      next_year: 'Start next year',
     });
   });
 
   it('says what Close voting does before it runs', () => {
     assert.equal(
       closeConfirmText('sim-20261202-101500'),
-      'Close sim-20261202-101500? Every tier stops accepting ballots and each county deletes ' +
-        'which alias belongs to which voter.',
+      'Close sim-20261202-101500? Every database stops accepting ballots and each county ' +
+        'deletes which alias belongs to which voter.',
     );
     assert.match(closeConfirmText(null), /^Close the newest open simulator election\? /);
   });
 
-  it('accepts a v4 status with a voting summary and vote/close jobs', async () => {
+  it('says what Start next year does to everyone before it runs', () => {
+    const t = nextYearConfirmText(2026);
+    assert.equal(t.title, 'Start 2027?');
+    assert.match(
+      t.paragraphs[0] ?? '',
+      /Every open election closes, and everyone's registration expires/,
+    );
+    assert.match(t.paragraphs[0] ?? '', /register again for 2027/);
+    assert.match(t.paragraphs[1] ?? '', /affects everyone using the demo/);
+  });
+
+  it('accepts a v5 status with elections, voting progress and vote/close jobs', async () => {
     const voteJob = job({
       kind: 'vote',
       state: 'succeeded',
@@ -283,13 +336,23 @@ describe('createSimClient', () => {
         castThisRun: 2,
         skipped: 0,
       },
+      electionId: 'sim-20261202-101500',
     });
     const s = status({
       job: voteJob,
-      voting: {
-        electionId: 'sim-20261202-101500',
-        counties: [{ countyId: 'pine', target: 2, voted: 2 }],
-      },
+      elections: [
+        {
+          electionId: 'sim-20261202-101500',
+          title: 'A <b>bold</b> name',
+          year: 2026,
+          createdAt: AT,
+          teams: [
+            { optionId: 'team-a', label: 'Blue' },
+            { optionId: 'team-b', label: 'Red' },
+          ],
+          voting: { counties: [{ countyId: 'pine', target: 2, voted: 2 }] },
+        },
+      ],
     });
     const { fetch } = mockFetch(() => json(200, s));
     assert.deepEqual(await createSimClient({ target: DEV, fetch }).status(), s);
@@ -318,18 +381,28 @@ describe('createSimClient', () => {
 
   it('never sends a request to /sim/approve-pending (the job is gone)', async () => {
     const { fetch, calls } = mockFetch((url) =>
-      url.endsWith('/status/v4') ? json(200, status()) : json(202, job()),
+      url.endsWith('/status/v5')
+        ? json(200, status())
+        : url.endsWith('/elections') || url.endsWith('/next-year')
+          ? json(202, job())
+          : json(202, job4()),
     );
     const sim = createSimClient({ target: DEV, fetch });
     await sim.status();
-    for (const a of SIM_ACTIONS) await sim.start(a.action);
-    // An unknown action (an old caller) is refused before any request.
-    await assert.rejects(sim.start('approve_pending' as never), /unknown action/);
+    for (const a of SIM_ACTIONS) await sim.start(a.action, { electionId: 'sim-1' });
+    await sim.createElection(FORM);
+    await sim.nextYear(2027);
     assert.ok(calls.length > 0);
-    for (const c of calls) assert.ok(!c.url.includes('approve-pending'), c.url);
+    for (const c of calls) {
+      assert.ok(!c.url.includes('approve-pending'), c.url);
+      // Phase 5a: the frozen documents and Randomize are for the site before 5a only.
+      assert.ok(!c.url.endsWith('/sim/randomize'), c.url);
+      assert.ok(!c.url.endsWith('/sim/status'), c.url);
+      assert.ok(!c.url.endsWith('/sim/status/v4'), c.url);
+    }
   });
 
-  it('accepts the v3 status with its autoApprove view and refuses a v2 one', async () => {
+  it('accepts the autoApprove view and refuses an older status document', async () => {
     const s = status({
       autoApprove: autoApprove({
         lastPass: {
@@ -349,7 +422,9 @@ describe('createSimClient', () => {
     for (const bad of [
       { ...v2, format: 'vs-sim-status/v2' },
       v2,
+      { ...status(), format: SIM_STATUS_FORMAT }, // the frozen v4 format
       { ...status(), autoApprove: autoApprove({ enabled: false, state: 'on' }) },
+      { ...status(), checkInsWaiting: -1 },
     ]) {
       const { fetch: f } = mockFetch(() => json(200, bad));
       await assert.rejects(createSimClient({ target: DEV, fetch: f }).status(), (e: unknown) => {
@@ -358,6 +433,179 @@ describe('createSimClient', () => {
         return true;
       });
     }
+  });
+});
+
+describe('Phase 5a calls', () => {
+  it('POSTs the form to /sim/elections and parses the v5 job view', async () => {
+    const answer = job({ kind: 'create', step: 'Signing in as the federal admin' });
+    const { fetch, calls } = mockFetch(() => json(202, answer));
+    const sim = createSimClient({ target: HOSTED, fetch });
+    const form = {
+      title: 'Spring <script>',
+      options: [
+        { optionId: 'team-a', label: 'Blue & "Co"', percent: 60 },
+        { optionId: 'team-b', label: 'Red', percent: 35 },
+        { optionId: 'team-c', label: 'Green', percent: 5 },
+      ],
+    };
+    assert.deepEqual(await sim.createElection(form), answer);
+    assert.equal(calls[0]?.url, `${ORIGIN}/sim/elections`);
+    assert.equal(calls[0]?.init.method, 'POST');
+    // The untrusted names travel only as JSON, never in the URL.
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), form);
+    assert.ok(!calls[0]?.url.includes('Blue'));
+    // A v4 job view (no electionId, kind randomize) is refused.
+    const { fetch: f4 } = mockFetch(() => json(202, job4({ kind: 'randomize' })));
+    await assert.rejects(
+      createSimClient({ target: DEV, fetch: f4 }).createElection(form),
+      (e: unknown) => {
+        assert.ok(e instanceof ApiError);
+        assert.equal(e.code, 'bad_response');
+        return true;
+      },
+    );
+  });
+
+  it('POSTs Start next year with the year and confirm: true', async () => {
+    const answer = job({ kind: 'next_year', step: 'Closing the open elections' });
+    const { fetch, calls } = mockFetch(() => json(202, answer));
+    assert.deepEqual(await createSimClient({ target: DEV, fetch }).nextYear(2027), answer);
+    assert.equal(calls[0]?.url, '/sim/next-year');
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), { year: 2027, confirm: true });
+    for (const code of [
+      'demo_year_disabled',
+      'demo_year_not_next',
+      'demo_year_limit',
+      'election_open',
+    ]) {
+      assert.ok(
+        !describeError(new ApiError(409, code, 'server text')).includes('server text'),
+        code,
+      );
+    }
+  });
+
+  it('checks in with the status token in the body only and parses the answer', async () => {
+    const answer = {
+      format: SIM_CHECK_IN_FORMAT,
+      countyId: 'pine',
+      applicationId: APP_ID,
+      status: 'submitted',
+      checkedIn: true,
+    };
+    const { fetch, calls } = mockFetch(() => json(200, answer));
+    assert.deepEqual(await createSimClient({ target: HOSTED, fetch }).checkIn(HANDLE), answer);
+    assert.equal(calls[0]?.url, `${ORIGIN}/sim/check-in`);
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), HANDLE);
+    assert.ok(!calls[0]?.url.includes(STATUS_TOKEN));
+    const headers = calls[0]?.init.headers as Record<string, string>;
+    assert.equal(headers.authorization, undefined);
+    // checkedIn only for a submitted application (schema refine).
+    const { fetch: bad } = mockFetch(() => json(200, { ...answer, status: 'approved' }));
+    await assert.rejects(createSimClient({ target: DEV, fetch: bad }).checkIn(HANDLE), ApiError);
+  });
+
+  it('runs the recovery check-in and parses the code, which is only in the answer', async () => {
+    const answer = {
+      format: SIM_RECOVERY_FORMAT,
+      countyId: 'pine',
+      applicationId: APP_ID,
+      outcome: 'recovered',
+      enrollmentCode: { code: CODE, expiresAt: AT },
+    };
+    const { fetch, calls } = mockFetch(() => json(200, answer));
+    assert.deepEqual(await createSimClient({ target: DEV, fetch }).recoveryCheckIn(HANDLE), answer);
+    assert.equal(calls[0]?.url, '/sim/recovery-check-in');
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), HANDLE);
+    // revoked_held never carries a code; the others always do.
+    for (const bad of [
+      { ...answer, outcome: 'revoked_held' },
+      { ...answer, enrollmentCode: null },
+    ]) {
+      const { fetch: f } = mockFetch(() => json(200, bad));
+      await assert.rejects(
+        createSimClient({ target: DEV, fetch: f }).recoveryCheckIn(HANDLE),
+        ApiError,
+      );
+    }
+    for (const code of ['no_registration', 'held_for_review', 'not_submitted', 'not_ready']) {
+      assert.ok(
+        !describeError(new ApiError(409, code, 'server text')).includes('server text'),
+        code,
+      );
+    }
+  });
+
+  it('describes the create, register and next-year results with counts and years only', () => {
+    const create = job({
+      kind: 'create',
+      state: 'succeeded',
+      finishedAt: AT,
+      electionId: 'sim-20270101-000000',
+      result: {
+        kind: 'create',
+        electionId: 'sim-20270101-000000',
+        title: 'Secret <name>',
+        year: 2027,
+        includeOptional: [],
+        teams: [
+          { optionId: 'team-a', label: 'Hidden A' },
+          { optionId: 'team-b', label: 'Hidden B' },
+        ],
+        manifestHash: 'A'.repeat(43),
+        followers: { open: 17, total: 18 },
+        closedPrevious: 1,
+      },
+    });
+    const text = jobResultText(create) ?? '';
+    assert.equal(
+      text,
+      'Created sim-20270101-000000 for 2027: 17 of 18 state and county servers have it open so ' +
+        'far; closed 1 earlier simulator election.',
+    );
+    assert.ok(!text.includes('Secret') && !text.includes('Hidden'));
+    const register = job({
+      kind: 'register',
+      state: 'succeeded',
+      finishedAt: AT,
+      result: {
+        kind: 'register',
+        year: 2027,
+        counties: [
+          {
+            countyId: 'pine',
+            target: 3,
+            enrolled: 3,
+            registered: 2,
+            renewed: 2,
+            waiting: 1,
+            failed: 0,
+          },
+        ],
+      },
+    });
+    assert.equal(
+      jobResultText(register),
+      '2 of 3 simulated voters are registered for 2027; 2 renewed this run with the passkey they ' +
+        'had; 1 still waiting.',
+    );
+    const next = job({
+      kind: 'next_year',
+      state: 'succeeded',
+      finishedAt: AT,
+      result: {
+        kind: 'next_year',
+        year: 2027,
+        closedElections: 1,
+        followers: { current: 18, total: 18 },
+      },
+    });
+    assert.equal(
+      jobResultText(next),
+      'The demo is now in 2027 (1 open election closed first): 18 of 18 state and county ' +
+        "servers have checked federal's signed record so far.",
+    );
   });
 });
 
@@ -516,16 +764,16 @@ describe('my-code and staff grants', () => {
 });
 
 describe('statusFailureNotice (review F1)', () => {
-  it('treats a v3 document and a 404 from the v4 route as another version (Phase 4b)', async () => {
+  it('treats a v4 document and a 404 from the v5 route as another version (Phase 5a)', async () => {
     const mismatch = {
       title: 'The simulator answered in a format this site does not understand',
       text:
         'This website and the demo server are different versions: the demo server needs ' +
         'updating to match. Retrying every 10 seconds.',
     };
-    // A v3 document (what GET /sim/status serves to older sites) fails the v4 schema.
-    const { voting: _v, ...v3 } = { ...status(), format: 'vs-sim-status/v3' };
-    const { fetch } = mockFetch(() => json(200, v3));
+    // A v4 document (what GET /sim/status/v4 serves to older sites) fails the v5 schema.
+    const { year: _y, elections: _e, ...v4 } = { ...status(), format: SIM_STATUS_FORMAT };
+    const { fetch } = mockFetch(() => json(200, v4));
     const err = await createSimClient({ target: DEV, fetch })
       .status()
       .then(
@@ -533,7 +781,7 @@ describe('statusFailureNotice (review F1)', () => {
         (e: unknown) => e,
       );
     assert.deepEqual(statusFailureNotice(err), mismatch);
-    // A simulator from before Phase 4b has no /sim/status/v4 route at all.
+    // A simulator from before Phase 5a has no /sim/status/v5 route at all.
     const { fetch: f404 } = mockFetch(() => json(404, { error: 'not_found' }));
     const err404 = await createSimClient({ target: DEV, fetch: f404 })
       .status()
@@ -573,6 +821,7 @@ describe('statusFailureNotice (review F1)', () => {
     ]) {
       assert.deepEqual(statusFailureNotice(e), notAnswering);
     }
+    assert.match(statusFailureNotice(new SimUnavailableError()).title, /no simulator/);
   });
 });
 
@@ -626,12 +875,19 @@ describe('panel helpers', () => {
     const lines = limitsDescription(publicLimits());
     assert.match(
       lines[0] ?? '',
-      /^Randomize election: at most 4 per hour from you, 12 per hour in total\.$/,
+      /^New election: at most 4 per hour from you, 12 per hour in total\.$/,
     );
     assert.equal(
       lines[1],
-      `Starting any job (randomize, registration, voting, closing): at most ` +
+      `Starting any job (new election, registration, voting, closing, next year): at most ` +
         `${rateText(publicLimits().jobsPerClient)} from you. One job runs at a time for everyone.`,
+    );
+    assert.ok(lines.includes('Start next year: at most 2 per hour from you, 4 per hour in total.'));
+    assert.ok(
+      lines.includes(
+        'DMV check-ins: at most 30 per 10 minutes from you. Passkey recovery ("Lost your ' +
+          'passkey?"): at most 10 per 10 minutes from you.',
+      ),
     );
     assert.ok(lines.every((l) => !/approv/i.test(l)));
     assert.ok(lines.some((l) => l.includes(`${SIM_GRANTS_TOTAL} ever`)));
@@ -677,7 +933,7 @@ describe('the automatic simulated registrar in words', () => {
     assert.deepEqual(autoApproveText(autoApprove({ state: 'waiting_for_setup' }), NOW), {
       summary:
         'The simulated registrar starts approving applications once the simulator has signed in ' +
-        'its county registrars. Press any button above to retry the setup.',
+        'its county registrars. Starting any job on an election page retries the setup.',
       detail: 'No check has finished yet.',
       problem: null,
     });
@@ -687,8 +943,9 @@ describe('the automatic simulated registrar in words', () => {
     assert.deepEqual(autoApproveText(autoApprove(), NOW), {
       summary:
         'A simulated registrar approves applications from the website automatically, in every ' +
-        "county, within a few seconds. It never touches the simulated voters' applications, and " +
-        'it leaves applications held for review to a human registrar.',
+        "county: at once after the applicant's DMV check-in, otherwise after about 20 seconds. " +
+        "It never touches the simulated voters' applications, and it leaves applications held " +
+        'for review to a human registrar.',
       detail: 'No check has finished yet.',
       problem: null,
     });

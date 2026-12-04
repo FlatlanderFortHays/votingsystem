@@ -20,6 +20,8 @@ export const FORCED_TIER_ENV: Readonly<Record<string, string>> = {
   VS_WEB_MODE: 'dev',
   VS_PEER_MODE: 'dev',
   RATE_LIMIT_MULTIPLIER: '1000',
+  // Phase 5a: "Start next year" (federal's signed demo-year record) is a demo-only feature.
+  DEMO_YEAR_ENABLED: 'true',
 };
 
 export const DEFAULT_TIER_ENV: Readonly<Record<string, string>> = {
@@ -107,6 +109,8 @@ export const HOSTED_FORCED_TIER_ENV: Readonly<Record<string, string>> = {
   // Phase 4b: at most 20 ballots per alias (19 re-votes); the same value at every tier, or a
   // re-vote could be stored at some tiers only.
   BALLOT_SEQ_LIMIT: '20',
+  // Phase 5a: "Start next year" works on the public demo (rate-limited; a reset undoes it).
+  DEMO_YEAR_ENABLED: 'true',
 };
 
 export const HOSTED_DEFAULT_TIER_ENV: Readonly<Record<string, string>> = {

@@ -5,3 +5,4 @@ export * from './signer.js';
 export * from './hashes.js';
 export * from './manifest.js';
 export * from './record.js';
+export * from './demo-year.js';

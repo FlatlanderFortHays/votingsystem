@@ -1,14 +1,23 @@
 // SQL for applications, application_events and sync_cursors. Applications hold PII: nothing here
 // logs a row, and only the registrar view (identityOf) ever turns PII back into a wire object.
+// Phase 5a: every application belongs to one registration year; one voter account (principal)
+// spans years (at most one application per account and year), and the app role can never change
+// an application's year.
 import { bytesToB64u, concatBytes, lpUtf8, sha256 } from '@vs/crypto/ledger';
 import type { PoolClient, PrincipalSummary, Queryable } from '@vs/server-core';
-import type {
-  ApplicationReason,
-  ApplicationStatus,
-  ApplicationStatusView,
-  IdentityInput,
-  RegistrarApplication,
-  VoterRegistrationView,
+import {
+  APPLICATION_REGISTRATION_FORMAT,
+  MAX_VOTER_REGISTRATIONS,
+  VOTER_REGISTRATIONS_FORMAT,
+  type AccountKind,
+  type ApplicationReason,
+  type ApplicationRegistrationView,
+  type ApplicationStatus,
+  type ApplicationStatusView,
+  type IdentityInput,
+  type RegistrarApplication,
+  type VoterRegistrationsView,
+  type VoterRegistrationView,
 } from '@vs/shared';
 
 export const STATUS_TOKEN_TAG = 'vs/status-token/v1';
@@ -33,6 +42,7 @@ export interface ApplicationRow {
   decidedBy: string | null;
   statewideId: string | null;
   principalId: string | null;
+  registrationYear: number;
 }
 
 interface DbRow {
@@ -54,12 +64,13 @@ interface DbRow {
   decided_by: string | null;
   statewide_id: string | null;
   principal_id: string | null;
+  registration_year: number;
 }
 
 // date_of_birth::text: pg would otherwise build a local-time Date and could shift the day.
 const COLUMNS = `id, county_id, status, reason, given_name, family_name,
   date_of_birth::text AS date_of_birth, address_line1, city, postal_code, licence_number, ssn4,
-  submitted_at, updated_at, decided_at, decided_by, statewide_id, principal_id`;
+  submitted_at, updated_at, decided_at, decided_by, statewide_id, principal_id, registration_year`;
 
 function toRow(r: DbRow): ApplicationRow {
   return {
@@ -83,6 +94,7 @@ function toRow(r: DbRow): ApplicationRow {
     decidedBy: r.decided_by,
     statewideId: r.statewide_id,
     principalId: r.principal_id,
+    registrationYear: r.registration_year,
   };
 }
 
@@ -94,14 +106,15 @@ export async function insertApplication(
     identity: IdentityInput;
     statusTokenHash: Uint8Array;
     at: Date;
+    registrationYear: number;
   },
 ): Promise<void> {
   const i = input.identity;
   await client.query(
     `INSERT INTO applications (id, county_id, status, given_name, family_name, date_of_birth,
        address_line1, city, postal_code, licence_number, ssn4, status_token_hash, submitted_at,
-       updated_at)
-     VALUES ($1, $2, 'submitted', $3, $4, $5::date, $6, $7, $8, $9, $10, $11, $12, $12)`,
+       updated_at, registration_year)
+     VALUES ($1, $2, 'submitted', $3, $4, $5::date, $6, $7, $8, $9, $10, $11, $12, $12, $13)`,
     [
       input.id,
       input.countyId,
@@ -115,6 +128,7 @@ export async function insertApplication(
       i.ssn4,
       Buffer.from(input.statusTokenHash),
       input.at,
+      input.registrationYear,
     ],
   );
 }
@@ -171,15 +185,74 @@ export async function loadApplicationByStatusToken(
   return rows[0] === undefined ? null : toRow(rows[0]);
 }
 
+/** The account's newest application (newest registration year). */
 export async function loadApplicationByPrincipal(
   q: Queryable,
   principalId: string,
 ): Promise<ApplicationRow | null> {
   const { rows } = await q.query<DbRow>(
-    `SELECT ${COLUMNS} FROM applications WHERE principal_id = $1`,
+    `SELECT ${COLUMNS} FROM applications WHERE principal_id = $1
+     ORDER BY registration_year DESC, submitted_at DESC LIMIT 1`,
     [principalId],
   );
   return rows[0] === undefined ? null : toRow(rows[0]);
+}
+
+/** Every application of the account, newest year first (at most MAX_VOTER_REGISTRATIONS). */
+export async function listApplicationsByPrincipal(
+  q: Queryable,
+  principalId: string,
+): Promise<ApplicationRow[]> {
+  const { rows } = await q.query<DbRow>(
+    `SELECT ${COLUMNS} FROM applications WHERE principal_id = $1
+     ORDER BY registration_year DESC, submitted_at DESC LIMIT $2`,
+    [principalId, MAX_VOTER_REGISTRATIONS],
+  );
+  return rows.map(toRow);
+}
+
+/**
+ * Renewal (Phase 5a): the voter account of an earlier year's application with the same licence
+ * number in this county, newest year first. The match never leaves this county's database.
+ */
+export async function findRenewalPrincipal(
+  q: Queryable,
+  input: { countyId: string; licenceNumber: string; beforeYear: number },
+): Promise<string | null> {
+  const { rows } = await q.query<{ principal_id: string }>(
+    `SELECT principal_id FROM applications
+      WHERE county_id = $1 AND licence_number = $2 AND registration_year < $3
+        AND principal_id IS NOT NULL
+      ORDER BY registration_year DESC, submitted_at DESC, id LIMIT 1`,
+    [input.countyId, input.licenceNumber, input.beforeYear],
+  );
+  return rows[0]?.principal_id ?? null;
+}
+
+/** Whether the account already holds an application of `year`. */
+export async function principalHoldsYear(
+  q: Queryable,
+  principalId: string,
+  year: number,
+): Promise<boolean> {
+  const { rowCount } = await q.query(
+    'SELECT 1 FROM applications WHERE principal_id = $1 AND registration_year = $2',
+    [principalId, year],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/** Whether the account holds an application of a year before `year` (a renewal, not new). */
+export async function principalHoldsEarlierYear(
+  q: Queryable,
+  principalId: string,
+  year: number,
+): Promise<boolean> {
+  const { rowCount } = await q.query(
+    'SELECT 1 FROM applications WHERE principal_id = $1 AND registration_year < $2 LIMIT 1',
+    [principalId, year],
+  );
+  return (rowCount ?? 0) > 0;
 }
 
 export async function listQueue(
@@ -285,6 +358,57 @@ export function toVoterView(row: ApplicationRow): VoterRegistrationView {
 }
 
 const NO_PRINCIPAL: PrincipalSummary = { activePasskeys: 0, activeCodeExpiresAt: null };
+
+/**
+ * GET /applications/:id/registration (Phase 5a; no PII). `account` is shown only once the
+ * application is registered or pending_review: 'renewal' when its account holds an earlier year's
+ * application (same principal, same passkeys), else 'new'. `renewal` is computed by the caller
+ * (principalHoldsEarlierYear); `summary` is the account's (null: no account yet).
+ */
+export function toRegistrationView(
+  row: ApplicationRow,
+  o: { renewal: boolean; summary: PrincipalSummary | null },
+): ApplicationRegistrationView {
+  const shown = row.status === 'registered' || row.status === 'pending_review';
+  const account: AccountKind | null = shown
+    ? row.principalId !== null && o.renewal
+      ? 'renewal'
+      : 'new'
+    : null;
+  return {
+    format: APPLICATION_REGISTRATION_FORMAT,
+    applicationId: row.id,
+    countyId: row.countyId,
+    registrationYear: row.registrationYear,
+    status: row.status,
+    reason: row.reason,
+    account,
+    passkeyEnrolled:
+      account === null ? null : row.principalId !== null && (o.summary?.activePasskeys ?? 0) > 0,
+    submittedAt: row.submittedAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+/** GET /voter/registrations: every application of the account (rows newest year first). */
+export function toVoterRegistrationsView(
+  countyId: string,
+  currentYear: number,
+  rows: readonly ApplicationRow[],
+): VoterRegistrationsView {
+  return {
+    format: VOTER_REGISTRATIONS_FORMAT,
+    countyId,
+    currentYear,
+    registrations: rows.slice(0, MAX_VOTER_REGISTRATIONS).map((r) => ({
+      applicationId: r.id,
+      registrationYear: r.registrationYear,
+      status: r.status,
+      reason: r.reason,
+      statewideId: r.statewideId,
+    })),
+  };
+}
 
 export function toRegistrarView(
   row: ApplicationRow,

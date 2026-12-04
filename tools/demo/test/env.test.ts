@@ -56,6 +56,12 @@ describe('demo tier environment', () => {
     assert.equal(merged.VS_WEB_MODE, 'dev');
     assert.equal(merged.VS_PEER_MODE, 'dev');
     assert.equal(merged.RATE_LIMIT_MULTIPLIER, '1000');
+    // Phase 5a: Start next year is on in the demo, whatever the shell says.
+    assert.equal(merged.DEMO_YEAR_ENABLED, 'true');
+    assert.equal(
+      mergedTierEnv({ ...shell, DEMO_YEAR_ENABLED: 'false' }, urls).DEMO_YEAR_ENABLED,
+      'true',
+    );
     assert.equal(merged.LOG_LEVEL, 'debug'); // the shell may override a default
     assert.equal(
       merged.REGISTRATION_SYNC_INTERVAL_MS,
@@ -139,6 +145,7 @@ describe('hosted tier environment (hosting spec 2.4)', () => {
       VISITOR_ELECTION_LIMIT: '20',
       VISITOR_APPLICATION_LIMIT: '1800',
       BALLOT_SEQ_LIMIT: '20',
+      DEMO_YEAR_ENABLED: 'true',
     });
     // Visitors never fill what the simulator needs (review F1): its voters per county, and most
     // of the elections for Randomize.
@@ -164,8 +171,10 @@ describe('hosted tier environment (hosting spec 2.4)', () => {
       APPLICATION_LIMIT: '10000000',
       RATE_LIMIT_MULTIPLIER: '100000',
       ELECTION_SYNC_INTERVAL_MS: '7000',
+      DEMO_YEAR_ENABLED: 'false',
     };
     const env = hostedTierEnv(hostile, urls, { visitorRateMultiplier: 3 });
+    assert.equal(env.DEMO_YEAR_ENABLED, 'true', 'Phase 5a: forced on in hosted mode');
     for (const [k, v] of Object.entries(HOSTED_FORCED_TIER_ENV)) assert.equal(env[k], v, k);
     assert.equal(env.RATE_LIMIT_MULTIPLIER, '3', 'the flag, never the shell');
     assert.equal(hostedTierEnv({}, urls, { visitorRateMultiplier: 1 }).RATE_LIMIT_MULTIPLIER, '1');

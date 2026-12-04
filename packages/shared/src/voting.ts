@@ -11,7 +11,7 @@ import {
 import { CastRequestSchema, EncryptedBallotSchema, WebAuthnAssertionSchema } from './ballot.js';
 import { RosterEntryWireSchema } from './board.js';
 import { SignedConfirmationSchema } from './confirmation.js';
-import { SignedManifestSchema } from './manifest.js';
+import { SignedManifestSchema, type ElectionManifest } from './manifest.js';
 import {
   AliasSchema,
   B64u32Schema,
@@ -31,8 +31,23 @@ export const RECEIPT_FORMAT = 'vs-receipt/v1';
 /** Voting keys one alias may ever have, revoked ones included. */
 export const MAX_VOTING_KEYS_PER_ALIAS = 10;
 export const VOTING_KEY_USER_NAME_PREFIX = 'Vote key · ';
-/** Characters of the election title kept in the voting passkey's user.name. */
+/** Characters (code points) of the election title kept in the voting passkey's user.name. */
 export const VOTING_KEY_TITLE_MAX = 48;
+
+/**
+ * The voting passkey's user.name and user.displayName, shown in the device's passkey dialog and
+ * kept in the voter's password manager. Built only from fixed or checked data, never from text a
+ * visitor typed: a version 1 manifest's title is the config template's (fixed), a version 2
+ * manifest's title is the free election name chosen in the New election form, so it names only
+ * the year ("Vote key · 2027 election"). Cut by code points, never inside a surrogate pair.
+ */
+export function votingKeyUserName(manifest: ElectionManifest): string {
+  const subject =
+    manifest.version === 2
+      ? `${manifest.year} election`
+      : [...manifest.title].slice(0, VOTING_KEY_TITLE_MAX).join('');
+  return VOTING_KEY_USER_NAME_PREFIX + subject;
+}
 export const NextSeqSchema = z.int().min(1).max(1_000_001);
 /** formatTrackingCode output: Crockford base32, 13 groups of 4. */
 export const TrackingCodeDisplaySchema = z

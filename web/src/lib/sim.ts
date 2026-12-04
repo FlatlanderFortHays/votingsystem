@@ -1,26 +1,38 @@
-// Client for the simulator's /sim routes (DESIGN 20; hosting spec 4, 5.2; Phase 4b: the v4 status
-// at /sim/status/v4, Simulate voting and Close voting), used by the test-controls panel (Manage
-// Election, Dev options) and the Register to vote flow. Dev: same-origin /sim through the Vite
-// proxy to the simulator `npm run demo` starts. Production with an API origin (VITE_VS_API_ORIGIN): the hosted
-// demo's public simulator at <apiOrigin>/sim, cross-origin. Production without one: this client
-// never calls fetch and the panel stays hidden. Pure: no DOM, no Vite, so web/test covers it.
-// Nothing here logs or stores anything: an enrollment or bootstrap code is shown once and dropped.
+// Client for the simulator's /sim routes (DESIGN 20; hosting spec 4, 5.2; Phase 5a: the v5 status
+// at /sim/status/v5, New election with the form's values, Start next year, the DMV check-in and
+// the recovery check-in, and Simulate voting / Close voting for one election), used by the election
+// wizard, the voting wizard and the staff roles page. Dev: same-origin /sim through the Vite proxy
+// to the simulator `npm run demo` starts. Production with an API origin (VITE_VS_API_ORIGIN): the
+// hosted demo's public simulator at <apiOrigin>/sim, cross-origin. Production without one: this
+// client never calls fetch and the panels stay hidden. Pure: no DOM, no Vite, so web/test covers
+// it. Nothing here logs or stores anything: an enrollment, recovery or bootstrap code is shown once
+// and dropped. GET /sim/status (v3) and /sim/status/v4 stay frozen for the site before 5a; this
+// site never reads them, and never calls POST /sim/randomize (New election replaces it).
 import {
   SIM_PATHS,
   SimAccessGrantSchema,
+  SimCheckInResponseSchema,
   SimJobViewSchema,
+  SimJobViewV5Schema,
   SimMyCodeResponseSchema,
-  SimStatusSchema,
+  SimRecoveryResponseSchema,
+  SimStatusV5Schema,
   type SimAccessGrant,
   type SimAutoApprove,
-  type SimJobKind,
+  type SimCheckInRequest,
+  type SimCheckInResponse,
+  type SimElectionForm,
+  type SimJobKindV5,
   type SimJobView,
-  type SimLimits,
+  type SimJobViewV5,
+  type SimLimitsV5,
   type SimMyCodeRequest,
   type SimMyCodeResponse,
   type SimRate,
+  type SimRecoveryCheckInRequest,
+  type SimRecoveryResponse,
   type SimRegisterRequest,
-  type SimStatus,
+  type SimStatusV5,
 } from '@vs/shared';
 import { ApiError, sendJson, type CallOptions, type FetchLike, type Schema } from './api.js';
 import { federalEnrollPath, PAGE_PATHS, registrarPath, staffEnrollPath } from './routes.js';
@@ -44,12 +56,12 @@ export interface SimClientOptions {
   fetch?: FetchLike;
 }
 
-/** The job-starting actions; the panel's buttons are this list (Phase 5 appends count, ...). */
-export type SimAction = 'randomize' | 'register' | 'vote' | 'close';
+/** The job-starting buttons of an election's page (New election and Start next year have their own). */
+export type SimAction = 'register' | 'vote' | 'close';
 
 export interface SimActionInfo {
   action: SimAction;
-  kind: SimJobKind;
+  kind: SimJobKindV5;
   /** A SIM_PATHS value (it includes the /sim prefix). */
   path: string;
   label: string;
@@ -60,23 +72,15 @@ export interface SimActionInfo {
 
 export const SIM_ACTIONS: readonly SimActionInfo[] = [
   {
-    action: 'randomize',
-    kind: 'randomize',
-    path: SIM_PATHS.randomize,
-    label: 'Randomize election',
-    description:
-      'Creates a new election (Team C runs about one time in three), runs the key ceremony with ' +
-      'the four trustees, checks the signed manifest and opens it.',
-    confirm: false,
-  },
-  {
     action: 'register',
     kind: 'register',
     path: SIM_PATHS.register,
     label: 'Simulate registration',
     description:
-      'Simulated voters apply at their county, the registrar approves them, the state and ' +
-      'federal checks run, and each voter creates a passkey. Pressing again tops up and resumes.',
+      'Simulated voters register for this year at their county: they check in, the registrar ' +
+      'approves them, the state DMV and federal duplicate checks run, and each new voter creates ' +
+      'a passkey. Voters registered in an earlier year renew with the passkey they already have. ' +
+      'Pressing again tops up and resumes.',
     confirm: false,
   },
   {
@@ -85,7 +89,7 @@ export const SIM_ACTIONS: readonly SimActionInfo[] = [
     path: SIM_PATHS.vote,
     label: 'Simulate voting',
     description:
-      "In the newest open simulator election, 55 to 85% of each county's simulated voters sign " +
+      "In this election, 55 to 85% of each county's simulated voters registered for its year sign " +
       'in, create a voting passkey and cast one encrypted ballot to the county, state and federal ' +
       'at once, checking all three signed confirmations exactly as this website does. Voters who ' +
       'already voted are skipped, so pressing again only tops up.',
@@ -97,8 +101,8 @@ export const SIM_ACTIONS: readonly SimActionInfo[] = [
     path: SIM_PATHS.close,
     label: 'Close voting',
     description:
-      'Closes the newest open simulator election through the federal election admin. Every tier ' +
-      'then stops accepting ballots, and each county deletes which alias belongs to which voter.',
+      'Closes this election through the federal election admin. Every database then stops ' +
+      'accepting ballots, and each county deletes which alias belongs to which voter.',
     confirm: true,
   },
 ];
@@ -107,17 +111,32 @@ export const SIM_ACTIONS: readonly SimActionInfo[] = [
 export function closeConfirmText(electionId: string | null): string {
   const which = electionId === null ? 'the newest open simulator election' : electionId;
   return (
-    `Close ${which}? Every tier stops accepting ballots and each county deletes which alias ` +
+    `Close ${which}? Every database stops accepting ballots and each county deletes which alias ` +
     'belongs to which voter.'
   );
 }
 
-export const SIM_JOB_LABELS: Record<SimJobKind, string> = {
+/** The Start next year confirmation (decision 3: it disrupts everyone using the demo). */
+export function nextYearConfirmText(current: number): { title: string; paragraphs: string[] } {
+  const next = current + 1;
+  return {
+    title: `Start ${next}?`,
+    paragraphs: [
+      `Every open election closes, and everyone's registration expires: voters register again ` +
+        `for ${next} (with the same passkey).`,
+      'This affects everyone using the demo. It cannot be undone; a demo reset returns to the ' +
+        'calendar year.',
+    ],
+  };
+}
+
+export const SIM_JOB_LABELS: Record<SimJobKindV5, string> = {
   setup: 'Setup',
-  randomize: 'Randomize election',
+  create: 'New election',
   register: 'Simulate registration',
   vote: 'Simulate voting',
   close: 'Close voting',
+  next_year: 'Start next year',
 };
 
 /** The simulator client. Every answer is parsed with the shared schemas. */
@@ -128,22 +147,66 @@ export function createSimClient(options: SimClientOptions) {
     if (origin === null) return Promise.reject(new SimUnavailableError());
     return sendJson(fetchFn, `${origin}${path}`, opts, schema);
   };
+  const handle = (req: SimMyCodeRequest): Record<string, unknown> => ({
+    countyId: req.countyId,
+    applicationId: req.applicationId,
+    statusToken: req.statusToken,
+  });
+  const register = (request: SimRegisterRequest = {}): Promise<SimJobView> => {
+    const body: Record<string, unknown> = {};
+    if (request.scale !== undefined) body.scale = request.scale;
+    if (request.perCounty !== undefined) body.perCounty = request.perCounty;
+    return call(SIM_PATHS.register, { method: 'POST', body }, SimJobViewSchema);
+  };
+  const withElection = (path: string, req: { electionId?: string }): Promise<SimJobView> => {
+    const body: Record<string, unknown> = {};
+    if (req.electionId !== undefined) body.electionId = req.electionId;
+    return call(path, { method: 'POST', body }, SimJobViewSchema);
+  };
   return {
-    /** False when this build has no API origin: the panel is never shown and nothing is fetched. */
+    /** False when this build has no API origin: the panels are never shown and nothing is fetched. */
     available: simBaseUrl(options.target) !== null,
-    status(): Promise<SimStatus> {
-      // The v4 document (Phase 4b). GET /sim/status stays the frozen v3 one for older sites.
-      return call(SIM_PATHS.statusV4, { method: 'GET' }, SimStatusSchema);
+    /** GET /sim/status/v5 (Phase 5a). A simulator before 5a answers 404. */
+    status(): Promise<SimStatusV5> {
+      return call(SIM_PATHS.statusV5, { method: 'GET' }, SimStatusV5Schema);
     },
-    start(action: SimAction, register: SimRegisterRequest = {}): Promise<SimJobView> {
-      const info = SIM_ACTIONS.find((a) => a.action === action);
-      if (info === undefined) return Promise.reject(new Error(`unknown action "${action}"`));
-      const body: Record<string, unknown> = {};
-      if (action === 'register') {
-        if (register.scale !== undefined) body.scale = register.scale;
-        if (register.perCounty !== undefined) body.perCounty = register.perCounty;
-      }
-      return call(info.path, { method: 'POST', body }, SimJobViewSchema);
+    /** POST /sim/register (`{}`, `{scale}` or `{perCounty}`); answers the v4 job view. */
+    register,
+    /** POST /sim/vote { electionId }: Simulate voting in this election (v4 job view). */
+    vote: (req: { electionId?: string } = {}) => withElection(SIM_PATHS.vote, req),
+    /** POST /sim/close { electionId }: Close voting in this election (v4 job view). */
+    close: (req: { electionId?: string } = {}) => withElection(SIM_PATHS.close, req),
+    /** One of the election page's buttons. */
+    start(
+      action: SimAction,
+      opts: { electionId?: string; register?: SimRegisterRequest } = {},
+    ): Promise<SimJobView> {
+      if (action === 'register') return register(opts.register);
+      const req = opts.electionId === undefined ? {} : { electionId: opts.electionId };
+      return withElection(action === 'vote' ? SIM_PATHS.vote : SIM_PATHS.close, req);
+    },
+    /**
+     * POST /sim/elections: New election with the form's values (the name and team names are
+     * untrusted text: sent as JSON, never in a URL). Answers the v5 job view of a `create` job.
+     */
+    createElection(form: SimElectionForm): Promise<SimJobViewV5> {
+      const body = {
+        title: form.title,
+        options: form.options.map((o) => ({
+          optionId: o.optionId,
+          label: o.label,
+          percent: o.percent,
+        })),
+      };
+      return call(SIM_PATHS.elections, { method: 'POST', body }, SimJobViewV5Schema);
+    },
+    /** POST /sim/next-year { year, confirm: true }: Start next year (v5 job view). */
+    nextYear(year: number): Promise<SimJobViewV5> {
+      return call(
+        SIM_PATHS.nextYear,
+        { method: 'POST', body: { year, confirm: true } },
+        SimJobViewV5Schema,
+      );
     },
     /**
      * POST /sim/my-code: the enrollment code the simulator holds for this browser's own
@@ -151,12 +214,27 @@ export function createSimClient(options: SimClientOptions) {
      * verify it), never in a URL. The answer is shown once and never stored.
      */
     myCode(req: SimMyCodeRequest): Promise<SimMyCodeResponse> {
-      const body = {
-        countyId: req.countyId,
-        applicationId: req.applicationId,
-        statusToken: req.statusToken,
-      };
-      return call(SIM_PATHS.myCode, { method: 'POST', body }, SimMyCodeResponseSchema);
+      return call(SIM_PATHS.myCode, { method: 'POST', body: handle(req) }, SimMyCodeResponseSchema);
+    },
+    /** POST /sim/check-in: the wizard's "DMV check-in (simulated)", proved by the status token. */
+    checkIn(req: SimCheckInRequest): Promise<SimCheckInResponse> {
+      return call(
+        SIM_PATHS.checkIn,
+        { method: 'POST', body: handle(req) },
+        SimCheckInResponseSchema,
+      );
+    },
+    /**
+     * POST /sim/recovery-check-in ("Lost your passkey?"): a fresh application re-proves the
+     * voter's details; the simulated registrar runs the county's recovery. The recovery code comes
+     * only in this answer and is never stored.
+     */
+    recoveryCheckIn(req: SimRecoveryCheckInRequest): Promise<SimRecoveryResponse> {
+      return call(
+        SIM_PATHS.recoveryCheckIn,
+        { method: 'POST', body: handle(req) },
+        SimRecoveryResponseSchema,
+      );
     },
     /** POST /sim/become-registrar: a new registrar of this county, with a one-time code. */
     becomeRegistrar(countyId: string): Promise<SimAccessGrant> {
@@ -176,15 +254,15 @@ export function createSimClient(options: SimClientOptions) {
 export type SimClient = ReturnType<typeof createSimClient>;
 
 /**
- * What the panel keeps after a failed status poll (review F6). A 429 means only that this address
+ * What a panel keeps after a failed status poll (review F6). A 429 means only that this address
  * asked too often (several tabs, or a class behind one address): the simulator is up, so the last
  * status (and a running job's progress) stays on screen with a "refresh paused" note. Any other
  * failure hides the panel until the simulator answers again.
  */
-export function afterStatusFailure(
-  previous: SimStatus | null,
+export function afterStatusFailure<S>(
+  previous: S | null,
   err: unknown,
-): { status: SimStatus | null; pausedSeconds: number | null } {
+): { status: S | null; pausedSeconds: number | null } {
   if (err instanceof ApiError && err.status === 429 && previous !== null) {
     return {
       status: previous,
@@ -195,13 +273,18 @@ export function afterStatusFailure(
 }
 
 /**
- * What the panel says while it has no status to show. A 2xx answer that fails the shared schema
- * means the simulator runs, but as another version than this website (review F1: the website and
- * the demo server deploy separately; the server must be updated first). Anything else: it is not
- * answering.
+ * What a panel says while it has no status to show. A 404 from the v5 route, or a 2xx answer that
+ * fails the shared schema, means the simulator runs, but as another version than this website
+ * (review F1: the website and the demo server deploy separately; the server must be updated
+ * first). Anything else: it is not answering.
  */
 export function statusFailureNotice(err: unknown): { title: string; text: string } {
-  // A 404 from the v4 status route: a simulator from before Phase 4b (it has no such route).
+  if (err instanceof SimUnavailableError) {
+    return {
+      title: 'This copy of the site has no simulator',
+      text: 'The simulator runs inside npm run demo and the hosted demo.',
+    };
+  }
   const oldSimulator = err instanceof ApiError && err.status === 404;
   if (
     oldSimulator ||
@@ -230,7 +313,7 @@ export function simPollDelay(last: { ok: boolean; running: boolean }): number {
 }
 
 /** True while a job runs (the buttons are disabled). */
-export function jobRunning(status: SimStatus | null): boolean {
+export function jobRunning(status: Pick<SimStatusV5, 'job'> | null): boolean {
   return status?.job?.state === 'running';
 }
 
@@ -239,7 +322,7 @@ export function jobRunning(status: SimStatus | null): boolean {
  * done, or a sign-in lost) does not disable them: every job runs the setup steps it needs first,
  * so pressing a button is also how setup is retried.
  */
-export function actionsEnabled(status: SimStatus | null): boolean {
+export function actionsEnabled(status: Pick<SimStatusV5, 'job'> | null): boolean {
   return status !== null && !jobRunning(status);
 }
 
@@ -260,34 +343,70 @@ export function parseScale(
 }
 
 /** Progress text, e.g. "12 of 40". Null when the job has no countable total. */
-export function jobProgressText(job: SimJobView): string | null {
+export function jobProgressText(job: Pick<SimJobViewV5, 'done' | 'total'>): string | null {
   return job.total > 0 ? `${job.done} of ${job.total}` : null;
 }
 
+function sum<T>(rows: readonly T[], pick: (r: T) => number): number {
+  return rows.reduce((n, r) => n + pick(r), 0);
+}
+
 /**
- * A finished vote or close job's result in words (counts only: never an alias, a credential, a
- * tracking code or a choice). Null for the other job kinds.
+ * A finished job's result in words (counts, years and ids only: never an alias, a credential, a
+ * tracking code, a choice, an election name or a team name). Null when there is nothing to say.
  */
-export function jobResultText(job: SimJobView): string | null {
+export function jobResultText(job: Pick<SimJobViewV5, 'result'>): string | null {
   const r = job.result;
   if (r === null) return null;
-  if (r.kind === 'vote') {
-    const voted = r.counties.reduce((n, c) => n + c.voted, 0);
-    const target = r.counties.reduce((n, c) => n + c.target, 0);
-    const failed = r.counties.reduce((n, c) => n + c.failed, 0);
-    return (
-      `${r.castThisRun} ${r.castThisRun === 1 ? 'ballot' : 'ballots'} cast this run, ` +
-      `${r.skipped} already voted; ${voted} of ${target} selected voters have voted` +
-      (failed > 0 ? `, ${failed} failed.` : '.')
-    );
+  switch (r.kind) {
+    case 'vote': {
+      const voted = sum(r.counties, (c) => c.voted);
+      const target = sum(r.counties, (c) => c.target);
+      const failed = sum(r.counties, (c) => c.failed);
+      return (
+        `${r.castThisRun} ${r.castThisRun === 1 ? 'ballot' : 'ballots'} cast this run, ` +
+        `${r.skipped} already voted; ${voted} of ${target} selected voters have voted` +
+        (failed > 0 ? `, ${failed} failed.` : '.')
+      );
+    }
+    case 'close':
+      return (
+        `Closed ${r.electionId}: ${r.followers.closed} of ${r.followers.total} state and county ` +
+        'servers have applied the close so far.'
+      );
+    case 'create':
+      return (
+        `Created ${r.electionId} for ${r.year}: ${r.followers.open} of ${r.followers.total} state ` +
+        'and county servers have it open so far' +
+        (r.closedPrevious > 0
+          ? `; closed ${r.closedPrevious} earlier simulator election${r.closedPrevious === 1 ? '' : 's'}.`
+          : '.')
+      );
+    case 'register': {
+      const registered = sum(r.counties, (c) => c.registered);
+      const target = sum(r.counties, (c) => c.target);
+      const renewed = sum(r.counties, (c) => c.renewed);
+      const failed = sum(r.counties, (c) => c.failed);
+      const waiting = sum(r.counties, (c) => c.waiting);
+      return (
+        `${registered} of ${target} simulated voters are registered for ${r.year}` +
+        (renewed > 0 ? `; ${renewed} renewed this run with the passkey they had` : '') +
+        (waiting > 0 ? `; ${waiting} still waiting` : '') +
+        (failed > 0 ? `; ${failed} failed.` : '.')
+      );
+    }
+    case 'next_year':
+      return (
+        `The demo is now in ${r.year}` +
+        (r.closedElections > 0
+          ? ` (${r.closedElections} open election${r.closedElections === 1 ? '' : 's'} closed first)`
+          : '') +
+        `: ${r.followers.current} of ${r.followers.total} state and county servers have checked ` +
+        "federal's signed record so far."
+      );
+    case 'setup':
+      return null;
   }
-  if (r.kind === 'close') {
-    return (
-      `Closed ${r.electionId}: ${r.followers.closed} of ${r.followers.total} state and county ` +
-      'servers have applied the close so far.'
-    );
-  }
-  return null;
 }
 
 /** "4 per hour", "30 per 10 minutes", "1 per 2 hours". */
@@ -303,11 +422,11 @@ export function rateText(rate: SimRate): string {
 }
 
 /** The public simulator's limits in words, one sentence each (hosting spec 4.5, 5.3). */
-export function limitsDescription(limits: SimLimits): string[] {
+export function limitsDescription(limits: SimLimitsV5): string[] {
   return [
-    `Randomize election: at most ${rateText(limits.randomizePerClient)} from you, ` +
+    `New election: at most ${rateText(limits.randomizePerClient)} from you, ` +
       `${rateText(limits.randomizeGlobal)} in total.`,
-    `Starting any job (randomize, registration, voting, closing): at most ` +
+    `Starting any job (new election, registration, voting, closing, next year): at most ` +
       `${rateText(limits.jobsPerClient)} from you. One job runs at a time for everyone.`,
     `Become a registrar or election admin: at most ${rateText(limits.grantsPerClient)} from ` +
       `you, ${rateText(limits.grantsGlobal)} in total, and ${limits.grantsTotal} ever until the ` +
@@ -316,6 +435,10 @@ export function limitsDescription(limits: SimLimits): string[] {
       `${rateText(limits.voteGlobal)} in total.`,
     `Close voting: at most ${rateText(limits.closePerClient)} from you, ` +
       `${rateText(limits.closeGlobal)} in total.`,
+    `Start next year: at most ${rateText(limits.nextYearPerClient)} from you, ` +
+      `${rateText(limits.nextYearGlobal)} in total.`,
+    `DMV check-ins: at most ${rateText(limits.checkInPerClient)} from you. Passkey recovery ` +
+      `("Lost your passkey?"): at most ${rateText(limits.recoveryPerClient)} from you.`,
     `Fetching your own enrollment code: at most ${rateText(limits.myCodePerClient)} from you.`,
     `Status refreshes: at most ${rateText(limits.statusPerClient)} from you.`,
     `Each new simulated election closes the previous simulator election; trustee key files are ` +
@@ -341,7 +464,7 @@ export function grantNextSteps(grant: Pick<SimAccessGrant, 'role' | 'tierId'>): 
   };
 }
 
-// ---- the automatic simulated registrar (site restructure A8) ----
+// ---- the automatic simulated registrar (site restructure A8; Phase 5a check-in) ----
 
 /** 'just now', '42 seconds ago', '3 minutes ago'. */
 export function agoText(ms: number): string {
@@ -355,7 +478,7 @@ function count(n: number, singular: string, plural = `${singular}s`): string {
   return `${n} ${n === 1 ? singular : plural}`;
 }
 
-/** The Simulated registrar block of the test controls, in words (counts only, never ids). */
+/** The Simulated registrar block, in words (counts only, never ids). */
 export function autoApproveText(
   a: SimAutoApprove,
   nowMs: number,
@@ -366,10 +489,11 @@ export function autoApproveText(
         'registrar (Become a registrar below).'
       : a.state === 'waiting_for_setup'
         ? 'The simulated registrar starts approving applications once the simulator has signed in ' +
-          'its county registrars. Press any button above to retry the setup.'
+          'its county registrars. Starting any job on an election page retries the setup.'
         : 'A simulated registrar approves applications from the website automatically, in every ' +
-          "county, within a few seconds. It never touches the simulated voters' applications, " +
-          'and it leaves applications held for review to a human registrar.';
+          "county: at once after the applicant's DMV check-in, otherwise after about 20 seconds. " +
+          "It never touches the simulated voters' applications, and it leaves applications held " +
+          'for review to a human registrar.';
   const pass = a.lastPass;
   let detail: string | null;
   if (pass === null) {

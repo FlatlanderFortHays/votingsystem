@@ -2,24 +2,32 @@
 // load without echoing contents, and the instance check that keeps sim-data from one demo
 // database from being used against another. Phase 4b: the votes files (voting keys are secrets:
 // 0600 in a 0700 votes/<electionId>/ folder), their validation, deleteElection removing them, and
-// the v4 status's voting summary read from them.
+// the v4 status's voting summary read from them. Phase 5a (spec 7.7): voters v2 (registrations per
+// year, one passkey across years) with v1 files converted; election files v2 (name, year, teams)
+// with v1 files read against the template; the elections index (built from the files when
+// missing, capped at 100, never pruned).
 import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { SimStatusSchema } from '@vs/shared';
+import { SimStatusSchema, SimStatusV5Schema } from '@vs/shared';
 import { PERSISTED_PASSKEY_FORMAT } from '@vs/virtual-authenticator';
 import {
   SIM_ELECTION_FORMAT,
+  SIM_ELECTION_V1_FORMAT,
   SIM_GRANTS_FILE_FORMAT,
+  SIM_VOTERS_V1_FORMAT,
   SIM_VOTES_FORMAT,
   SimDataError,
   SimStore,
   writeJsonAtomic,
+  type SimElectionFile,
+  type SimRegistration,
   type SimVoter,
   type SimVotesFile,
 } from '../src/index.js';
-import { simRequest, startTestSim, tempRoot, type TempRoot } from './helpers.js';
+import { putRegistration } from '../src/store.js';
+import { fixtureConfig, simRequest, startTestSim, tempRoot, type TempRoot } from './helpers.js';
 
 const isWin = process.platform === 'win32';
 const NOW = new Date('2026-12-01T12:00:00.000Z');
@@ -34,16 +42,60 @@ const credential = {
   secretKey: 'S3cretS3cretS3cretS3cretS3cretS3cretS3cretA',
 } as const;
 
-function voter(k: number, status: SimVoter['status'] = 'submitted'): SimVoter {
+const TOKEN = 'T0kenT0kenT0kenT0kenT0kenT0kenT0kenT0kenT0A';
+
+function registration(
+  k: number,
+  year = 2026,
+  status: SimRegistration['status'] = 'submitted',
+): SimRegistration {
+  return {
+    year,
+    applicationId: `00000000-0000-4000-8000-${String(year).padStart(4, '0')}${String(k).padStart(8, '0')}`,
+    statusToken: TOKEN,
+    status,
+    reason: null,
+    updatedAt: NOW.toISOString(),
+  };
+}
+
+/** A v2 voter; 'enrolled' = registered for 2026 with a passkey (the v1 word, for brevity). */
+function voter(k: number, status: SimRegistration['status'] | 'enrolled' = 'submitted'): SimVoter {
+  return {
+    k,
+    identityIndex: 70 + k,
+    credential: status === 'enrolled' ? { ...credential } : null,
+    registrations: [registration(k, 2026, status === 'enrolled' ? 'registered' : status)],
+  };
+}
+
+/** A v1 voter record as Phase 4b wrote it. */
+function voterV1(k: number, status: string): Record<string, unknown> {
   return {
     k,
     identityIndex: 70 + k,
     applicationId: `00000000-0000-4000-8000-${String(k).padStart(12, '0')}`,
-    statusToken: 'T0kenT0kenT0kenT0kenT0kenT0kenT0kenT0kenT0A',
+    statusToken: TOKEN,
     status,
     reason: null,
     credential: status === 'enrolled' ? { ...credential } : null,
     updatedAt: NOW.toISOString(),
+  };
+}
+
+function election(electionId: string, createdAt = NOW.toISOString()): SimElectionFile {
+  return {
+    format: SIM_ELECTION_FORMAT,
+    electionId,
+    createdAt,
+    title: '2026 Presidential Election',
+    year: 2026,
+    teams: [
+      { optionId: 'rivers', label: 'Team A' },
+      { optionId: 'summit', label: 'Team B' },
+    ],
+    includeOptional: [],
+    contests: [],
   };
 }
 
@@ -89,10 +141,7 @@ describe('SimStore', () => {
       [0, 1],
     );
     await store.writeElection({
-      format: SIM_ELECTION_FORMAT,
-      electionId: 'sim-20261201-120000',
-      createdAt: NOW.toISOString(),
-      includeOptional: [],
+      ...election('sim-20261201-120000'),
       contests: [{ contestId: 'president', national: { a: 50, b: 50 }, counties: {} }],
     });
     assert.equal((await store.listElections())[0]?.electionId, 'sim-20261201-120000');
@@ -144,13 +193,7 @@ describe('SimStore', () => {
     await assert.rejects(store.readGrants(), { code: 'sim_data_invalid' });
 
     for (const id of ['sim-20261201-130000', 'sim-20261201-140000']) {
-      await store.writeElection({
-        format: SIM_ELECTION_FORMAT,
-        electionId: id,
-        createdAt: NOW.toISOString(),
-        includeOptional: [],
-        contests: [],
-      });
+      await store.writeElection(election(id));
     }
     await store.deleteElection('sim-20261201-130000');
     assert.equal(await store.readElection('sim-20261201-130000'), null);
@@ -192,16 +235,193 @@ describe('SimStore', () => {
     await store.writeVoters('pine', [voter(0)]);
     await writeFile(path, await readFile(store.votersPath('pine'), 'utf8'));
     await assert.rejects(store.readVoters('harbor'), { code: 'sim_data_invalid' });
-    // The voter record rules: identityIndex = 70 + k; a credential exactly when enrolled.
+    // The voter record rules: identityIndex = 70 + k; one registration per year, ascending.
     await writeFile(
       path,
       JSON.stringify({
-        format: 'vs-sim-voters/v1',
+        format: 'vs-sim-voters/v2',
         countyId: 'harbor',
         voters: [{ ...voter(0), identityIndex: 3 }],
       }),
     );
     await assert.rejects(store.readVoters('harbor'), /identityIndex/);
+    for (const registrations of [
+      [registration(0, 2027), registration(0, 2026)],
+      [registration(0, 2026), registration(0, 2026)],
+      [],
+    ]) {
+      await writeFile(
+        path,
+        JSON.stringify({
+          format: 'vs-sim-voters/v2',
+          countyId: 'harbor',
+          voters: [{ ...voter(0), registrations }],
+        }),
+      );
+      await assert.rejects(store.readVoters('harbor'), /registrations/);
+    }
+    // A v1 file keeps its own rules (a credential exactly when enrolled).
+    await writeFile(
+      path,
+      JSON.stringify({
+        format: SIM_VOTERS_V1_FORMAT,
+        countyId: 'harbor',
+        voters: [{ ...voterV1(0, 'registered'), credential: { ...credential } }],
+      }),
+    );
+    await assert.rejects(store.readVoters('harbor'), /credential/);
+  });
+
+  it('reads a v1 voters file as v2 (one 2026 registration; enrolled -> registered) and writes v2', async () => {
+    const path = store.votersPath('aspen');
+    await writeFile(
+      path,
+      JSON.stringify({
+        format: SIM_VOTERS_V1_FORMAT,
+        countyId: 'aspen',
+        voters: [voterV1(0, 'enrolled'), voterV1(1, 'pending_federal'), voterV1(2, 'failed')],
+      }),
+    );
+    const file = await store.readVoters('aspen');
+    assert.ok(file);
+    assert.equal(file.format, 'vs-sim-voters/v2');
+    const [a, b, c] = file.voters;
+    assert.deepEqual(a?.credential, credential);
+    assert.deepEqual(a?.registrations, [
+      {
+        year: 2026,
+        applicationId: '00000000-0000-4000-8000-000000000000',
+        statusToken: TOKEN,
+        status: 'registered',
+        reason: null,
+        updatedAt: NOW.toISOString(),
+      },
+    ]);
+    assert.equal(b?.registrations[0]?.status, 'pending_federal');
+    assert.equal(b?.credential, null);
+    assert.equal(c?.registrations[0]?.status, 'failed');
+    // Written back as v2 on the next write (a renewal adds a 2027 registration, same passkey).
+    putRegistration(a!, registration(0, 2027, 'registered'));
+    await store.writeVoters('aspen', file.voters);
+    const raw = JSON.parse(await readFile(path, 'utf8')) as { format: string };
+    assert.equal(raw.format, 'vs-sim-voters/v2');
+    const again = await store.readVoters('aspen');
+    assert.deepEqual(
+      again?.voters[0]?.registrations.map((r) => [r.year, r.status]),
+      [
+        [2026, 'registered'],
+        [2027, 'registered'],
+      ],
+    );
+    assert.deepEqual(again?.voters[0]?.credential, credential);
+  });
+
+  it('putRegistration keeps one registration per year, ascending, at most 20 (newest kept)', () => {
+    const v = voter(0);
+    for (let year = 2027; year <= 2050; year++) putRegistration(v, registration(0, year));
+    putRegistration(v, registration(0, 2040, 'registered')); // replaces that year's
+    assert.equal(v.registrations.length, 20);
+    assert.equal(v.registrations[0]?.year, 2031);
+    assert.equal(v.registrations.at(-1)?.year, 2050);
+    assert.equal(v.registrations.find((r) => r.year === 2040)?.status, 'registered');
+    const years = v.registrations.map((r) => r.year);
+    assert.deepEqual(
+      years,
+      [...years].sort((x, y) => x - y),
+    );
+  });
+
+  it('reads a v1 election file with the template name, year 2026 and the template labels', async () => {
+    const cfg = fixtureConfig();
+    const withTemplate = new SimStore(dirs.dataDir, cfg.ballotTemplate);
+    const id = 'sim-20261101-100000';
+    await writeFile(
+      store.electionPath(id),
+      JSON.stringify({
+        format: SIM_ELECTION_V1_FORMAT,
+        electionId: id,
+        createdAt: NOW.toISOString(),
+        includeOptional: [{ contestId: 'president', optionId: 'vale' }],
+        contests: [{ contestId: 'president', national: { rivers: 60, summit: 40 }, counties: {} }],
+      }),
+    );
+    const file = await withTemplate.readElection(id);
+    assert.ok(file);
+    assert.equal(file.format, SIM_ELECTION_FORMAT);
+    assert.equal(file.title, cfg.ballotTemplate.title);
+    assert.equal(file.year, 2026);
+    const president = cfg.ballotTemplate.contests[0]!;
+    assert.deepEqual(
+      file.teams,
+      president.options.map((o) => ({ optionId: o.optionId, label: o.label })),
+    );
+    // Without the template (some tests): a placeholder name and the popularity's option ids.
+    const bare = await store.readElection(id);
+    assert.equal(bare?.title, 'Simulated election');
+    assert.deepEqual(
+      bare?.teams.map((t) => t.optionId),
+      ['rivers', 'summit'],
+    );
+  });
+});
+
+describe('SimStore elections index', () => {
+  it('is built from the election files when missing, newest first, and written then', async () => {
+    const dirs = await tempRoot();
+    try {
+      const store = new SimStore(dirs.dataDir, fixtureConfig().ballotTemplate);
+      await store.ensureDirs();
+      assert.deepEqual(await store.loadIndex(), []);
+      assert.equal(await store.readIndex(), null); // nothing to index: nothing written
+      await store.writeElection(election('sim-20261101-100000', '2026-11-01T10:00:00.000Z'));
+      await store.writeElection(election('sim-20261102-100000', '2026-11-02T10:00:00.000Z'));
+      const built = await store.loadIndex();
+      assert.deepEqual(
+        built.map((e) => e.electionId),
+        ['sim-20261102-100000', 'sim-20261101-100000'],
+      );
+      assert.deepEqual(built[0], {
+        electionId: 'sim-20261102-100000',
+        createdAt: '2026-11-02T10:00:00.000Z',
+        title: '2026 Presidential Election',
+        year: 2026,
+        teams: election('x').teams,
+        includeOptional: [],
+      });
+      assert.ok(await store.readIndex());
+      // Never pruned: deleting an election's files keeps its index entry.
+      await store.deleteElection('sim-20261101-100000');
+      assert.equal((await store.loadIndex()).length, 2);
+      // Never holds popularity, tokens or keys.
+      const text = await readFile(store.indexPath, 'utf8');
+      assert.equal(text.includes('national'), false);
+    } finally {
+      await dirs.remove();
+    }
+  });
+
+  it('is capped at 100 entries (newest kept) and holds one entry per election', async () => {
+    const dirs = await tempRoot();
+    try {
+      const store = new SimStore(dirs.dataDir);
+      await store.ensureDirs();
+      const entries = Array.from({ length: 120 }, (_, i) => {
+        const at = new Date(NOW.getTime() + i * 60_000);
+        const id = `sim-20261201-${String(i).padStart(6, '0')}`;
+        const { format: _f, contests: _c, ...entry } = election(id, at.toISOString());
+        return entry;
+      });
+      await store.writeIndex([...entries, entries[119]!]);
+      const index = await store.loadIndex();
+      assert.equal(index.length, 100);
+      assert.equal(index[0]?.electionId, 'sim-20261201-000119');
+      assert.equal(index.at(-1)?.electionId, 'sim-20261201-000020');
+      // An invalid index is sim_data_invalid (never echoed).
+      await writeFile(store.indexPath, '{"format":"vs-sim-elections-index/v1","elections":[{}]}');
+      await assert.rejects(store.loadIndex(), { code: 'sim_data_invalid' });
+    } finally {
+      await dirs.remove();
+    }
   });
 });
 
@@ -389,15 +609,7 @@ describe('SimStore votes files', () => {
 
   it('deleteElection removes the popularity file and the votes folder', async () => {
     const other = 'sim-20261201-130000';
-    for (const id of [ELECTION, other]) {
-      await store.writeElection({
-        format: SIM_ELECTION_FORMAT,
-        electionId: id,
-        createdAt: NOW.toISOString(),
-        includeOptional: [],
-        contests: [],
-      });
-    }
+    for (const id of [ELECTION, other]) await store.writeElection(election(id));
     await store.writeVotes(votesFile('pine', { electionId: other }));
     await store.writeVotes(votesFile('pine'));
     await store.deleteElection(other);
@@ -421,11 +633,8 @@ describe('the simulator and its sim-data', () => {
         ['sim-20261201-090000', '2026-12-01T09:00:00.000Z'],
       ] as const) {
         await store.writeElection({
-          format: SIM_ELECTION_FORMAT,
-          electionId: id,
-          createdAt: at,
+          ...election(id, at),
           includeOptional: [{ contestId: 'president', optionId: 'vale' }],
-          contests: [],
         });
       }
       // Simulate voting's files of the newest election: the v4 status shows counts only.
@@ -434,7 +643,7 @@ describe('the simulator and its sim-data', () => {
         votesFile('harbor', { electionId: 'sim-20261201-090000', voters: [], tally: {} }),
       );
       await store.writeVotes(votesFile('cedar', { electionId: 'sim-20261130-100000' }));
-      const t = await startTestSim({}, dirs);
+      const t = await startTestSim({ now: () => NOW }, dirs);
       try {
         const status = SimStatusSchema.parse(
           (await simRequest(t, { path: '/sim/status/v4' })).json(),
@@ -457,8 +666,33 @@ describe('the simulator and its sim-data', () => {
           includeOptional: [{ contestId: 'president', optionId: 'vale' }],
           createdAt: '2026-12-01T09:00:00.000Z',
         });
+        // v5: every election with its name, year and teams; the voting counts; registered for the
+        // current year (the clock is in 2026: the 2026 registrations count).
+        const v5 = SimStatusV5Schema.parse(
+          (await simRequest(t, { path: '/sim/status/v5' })).json(),
+        );
+        assert.deepEqual(
+          v5.elections.map((e) => [e.electionId, e.year, e.voting === null]),
+          [
+            ['sim-20261201-090000', 2026, false],
+            ['sim-20261130-100000', 2026, false],
+          ],
+        );
+        assert.deepEqual(v5.elections[0]?.voting, {
+          counties: [
+            { countyId: 'pine', target: 4, voted: 1 },
+            { countyId: 'harbor', target: 0, voted: 0 },
+          ],
+        });
+        assert.deepEqual(v5.voters[0], {
+          countyId: 'pine',
+          defaultTarget: 3,
+          simulated: 3,
+          enrolled: 2,
+          registered: 2,
+        });
         // The status never carries anything from the voter or votes files but counts.
-        for (const path of ['/sim/status', '/sim/status/v4']) {
+        for (const path of ['/sim/status', '/sim/status/v4', '/sim/status/v5']) {
           const text = (await simRequest(t, { path })).body;
           assert.equal(text.includes('T0kenT0ken'), false, path);
           assert.equal(text.includes('S3cret'), false, path);

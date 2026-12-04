@@ -1,10 +1,14 @@
-// Simulate voting (DESIGN 10, 20; Phase 4b spec 6.2): every selected simulated voter of the newest
-// OPEN simulator election signs in with its own login passkey, gets its alias, creates a separate
-// voting passkey and casts one ballot to its county, state and federal, checking all three signed
-// confirmations. The ballot flow itself is @vs/voting-client's runVote: the very functions the
-// website's ballot page calls, in the same order, so the simulator literally runs the website's
-// logic (load and verify the ballot, voting key, encrypt in memory, sign the cast challenge, cast
-// to all three in parallel, verify each confirmation against the PINNED tier key).
+// Simulate voting (DESIGN 10, 20; Phase 4b spec 6.2): every selected simulated voter of the chosen
+// simulator election (Phase 5a: the one the request names, else the newest OPEN one) signs in with
+// its own login passkey, gets its alias, creates a separate voting passkey and casts one ballot to
+// its county, state and federal, checking all three signed confirmations. The ballot flow itself is
+// @vs/voting-client's runVote: the very functions the website's ballot page calls, in the same
+// order, so the simulator literally runs the website's logic (load and verify the ballot, voting
+// key, encrypt in memory, sign the cast challenge, cast to all three in parallel, verify each
+// confirmation against the PINNED tier key).
+//
+// Only voters registered for the election's year (Phase 5a: manifestYear of the verified manifest)
+// with a login passkey are eligible: the county gives no one else an alias or a voting key.
 //
 // Turnout per county is drawn once per election (55-85%, sim.random) and kept in
 // sim-data/votes/<electionId>/<countyId>.json, with which voters were selected and how far each
@@ -25,6 +29,7 @@ import {
 import {
   ElectionDetailSchema,
   listCounties,
+  manifestYear,
   SIM_VOTE,
   type CountyInfo,
   type ElectionState,
@@ -55,6 +60,7 @@ import type { JobControl } from './jobs.js';
 import { drawChoice, uniform, type Random } from './popularity.js';
 import { loadVoters } from './register.js';
 import {
+  registrationFor,
   SIM_VOTES_FORMAT,
   type SimElectionFile,
   type SimVoteEntry,
@@ -85,6 +91,18 @@ export async function federalElectionState(
   electionId: string,
   signal: AbortSignal,
 ): Promise<ElectionState | null> {
+  return (await federalElection(sim, electionId, signal))?.state ?? null;
+}
+
+/**
+ * federalElectionState plus the election's year from the verified manifest (null before
+ * finalize). null when federal does not know the election or its records do not verify.
+ */
+export async function federalElection(
+  sim: SimContext,
+  electionId: string,
+  signal: AbortSignal,
+): Promise<{ state: ElectionState; year: number | null } | null> {
   let detail;
   try {
     detail = await sim.client.call(
@@ -108,10 +126,12 @@ export async function federalElectionState(
     return refused('no_pinned_key');
   }
   let manifestHash: string | null = null;
+  let year: number | null = null;
   if (detail.manifest !== null) {
     const m = verifySignedManifest(detail.manifest, expected);
     if (!m.ok) return refused(m.reason);
     manifestHash = m.manifestHash;
+    year = manifestYear(m.manifest);
   }
   const chain = verifyElectionRecordChain(detail.records, {
     federalPublicKey: expected.federalPublicKey,
@@ -119,25 +139,45 @@ export async function federalElectionState(
     manifestHash,
   });
   if (!chain.ok) return refused(chain.reason);
-  return chain.head?.state ?? null;
+  const state = chain.head?.state ?? null;
+  return state === null ? null : { state, year };
+}
+
+/** The election Simulate voting and Close voting act on, with its year (the manifest's). */
+export interface OpenElection {
+  file: SimElectionFile;
+  year: number;
 }
 
 /**
- * The election Simulate voting and Close voting act on: the newest election in sim-data/elections
- * (by createdAt) whose federal records verify and end in OPEN. SimJobError no_open_election when
- * there is none.
+ * The election Simulate voting and Close voting act on (Phase 5a spec 7.3): `electionId` when
+ * given (it must be in the simulator's elections index, its popularity file must still exist, and
+ * its federal records must verify and end in OPEN), else the newest election of the index whose
+ * records verify and end in OPEN. SimJobError no_open_election otherwise.
  */
 export async function findOpenElection(
   sim: SimContext,
   signal: AbortSignal,
-): Promise<SimElectionFile> {
-  for (const file of await sim.store.listElections()) {
+  electionId?: string,
+): Promise<OpenElection> {
+  const candidates =
+    electionId === undefined
+      ? sim.elections.map((e) => e.electionId)
+      : sim.elections.some((e) => e.electionId === electionId)
+        ? [electionId]
+        : [];
+  for (const id of candidates) {
     throwIfAborted(signal);
-    if ((await federalElectionState(sim, file.electionId, signal)) === 'OPEN') return file;
+    const file = await sim.store.readElection(id);
+    if (file === null) continue; // pruned (public mode): not one the simulator can vote in
+    const federal = await federalElection(sim, id, signal);
+    if (federal?.state === 'OPEN') return { file, year: federal.year ?? file.year };
   }
   throw new SimJobError(
     'no_open_election',
-    'no simulator election is open: press Randomize election first',
+    electionId === undefined
+      ? 'no simulator election is open: create a new election first'
+      : `${electionId} is not an open simulator election`,
   );
 }
 
@@ -178,7 +218,7 @@ function assertionOf(
 interface Plan {
   county: CountyInfo;
   file: SimVotesFile;
-  eligible: number; // enrolled simulated voters
+  eligible: number; // simulated voters with a login passkey, registered for the election year
   target: number;
 }
 
@@ -214,6 +254,7 @@ function topUp(
 export async function runSimulateVoting(
   sim: SimContext,
   control: JobControl,
+  request: { electionId?: string } = {},
 ): Promise<SimVoteResult> {
   const signal = control.signal;
   // Simulated voters sign in with their own passkeys: no simulator account is needed, but the
@@ -222,8 +263,10 @@ export async function runSimulateVoting(
   await sim.store.openState(sim.instanceId, sim.now());
 
   control.progress({ step: 'Finding the open election' });
-  const election = await findOpenElection(sim, signal);
+  const found = await findOpenElection(sim, signal, request.electionId);
+  const election = found.file;
   const electionId = election.electionId;
+  control.election(electionId);
   await sim.store.ensureDirs();
   await loadVoters(sim);
 
@@ -232,7 +275,7 @@ export async function runSimulateVoting(
   for (const county of listCounties(sim.cfg)) {
     throwIfAborted(signal);
     const eligible = (sim.voters.get(county.id) ?? []).filter(
-      (v) => v.status === 'enrolled' && v.credential !== null,
+      (v) => v.credential !== null && registrationFor(v, found.year)?.status === 'registered',
     );
     let file = await sim.store.readVotes(electionId, county.id);
     let changed = false;
@@ -253,11 +296,8 @@ export async function runSimulateVoting(
     if (changed) await sim.store.writeVotes(file);
     plans.push({ county, file, eligible: eligible.length, target });
   }
-  // The status reads the live files (counts only); keep just this election and the newest one.
+  // The status reads the live files (counts only); kept for every election a vote job ran on.
   sim.votes.set(electionId, new Map(plans.map((p) => [p.county.id, p.file])));
-  for (const id of [...sim.votes.keys()]) {
-    if (id !== electionId && id !== sim.election?.electionId) sim.votes.delete(id);
-  }
 
   const credentialOf = (countyId: string, k: number): PersistedCredential | null =>
     sim.voters.get(countyId)?.find((v) => v.k === k)?.credential ?? null;

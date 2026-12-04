@@ -1,6 +1,11 @@
 // Cross-state duplicate detection (DESIGN 5 step 5, spec 1.2, 11.7). Federal stores only
 // {stateId, statewideId, fp}, where fp is a keyed hash it has no key for: it can tell that two
 // states hold the same person, never who that person is. It holds no PII and no state secret.
+// Phase 5a: fingerprints are per registration year. The state puts the year in the HMAC input
+// (except 2026's legacy layout) and federal matches only within one year, so one person's
+// registrations of different years never match here (federal cannot link them across years),
+// while cross-state duplicates within a year are still caught. A fingerprint for a year after
+// federal's current year is refused (503 year_not_current, retried by the state).
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { b64uToBytes, equalBytes } from '@vs/crypto/ledger';
 import {
@@ -14,6 +19,7 @@ import {
   type Queryable,
   type TierContext,
 } from '@vs/server-core';
+import { readCurrentYear } from '@vs/server-core/lifecycle';
 import {
   FingerprintRequestSchema,
   SyncPageQuerySchema,
@@ -32,7 +38,10 @@ interface FingerprintRow {
   statewide_id: string;
   fp: Buffer;
   status: FingerprintStatus;
+  registration_year: number;
 }
+
+const ROW_COLUMNS = 'state_id, statewide_id, fp, status, registration_year';
 
 async function insertFlag(
   client: PoolClient,
@@ -90,6 +99,17 @@ export async function recordFingerprint(
   req: FingerprintRequest,
 ): Promise<FingerprintResponse> {
   const fp = b64uToBytes(req.fp, 32);
+  // A future year: this tier has not applied federal's own year yet (never true at federal, which
+  // signs the records; kept for a clock skew around January 1st). Retryable; nothing written. A
+  // past year is accepted: matching is per year, so it is harmless.
+  const current = await readCurrentYear(ctx.pool, ctx);
+  if (req.registrationYear > current) {
+    throw new HttpError(
+      503,
+      'year_not_current',
+      `federal has not reached ${req.registrationYear} yet (it is in ${current}); try again`,
+    );
+  }
   return withTransaction(ctx.pool, async (client) => {
     // Every write to fingerprints / fingerprint_flags holds this lock, so flag ids become visible in
     // id order (a state's cursor never skips one) and two states cannot race past each other.
@@ -99,32 +119,36 @@ export async function recordFingerprint(
 
     // 1. Idempotent re-send.
     const existing = await client.query<FingerprintRow>(
-      'SELECT state_id, statewide_id, fp, status FROM fingerprints WHERE state_id = $1 AND statewide_id = $2',
+      `SELECT ${ROW_COLUMNS} FROM fingerprints WHERE state_id = $1 AND statewide_id = $2`,
       [req.stateId, req.statewideId],
     );
     const own = existing.rows[0];
     if (own !== undefined) {
-      if (!equalBytes(Uint8Array.from(own.fp), fp)) {
+      if (
+        !equalBytes(Uint8Array.from(own.fp), fp) ||
+        own.registration_year !== req.registrationYear
+      ) {
         throw new HttpError(
           409,
           'fingerprint_conflict',
-          'this statewide id is already held with a different fingerprint',
+          'this statewide id is already held with a different fingerprint or year',
         );
       }
       return { statewideId: req.statewideId, status: own.status };
     }
 
-    // 2. Anyone else (any state, any status) with the same fingerprint?
+    // 2. Anyone else (any state, any status) with the same fingerprint in the same year?
     const { rows: matches } = await client.query<FingerprintRow>(
-      `SELECT state_id, statewide_id, fp, status FROM fingerprints WHERE fp = $1
+      `SELECT ${ROW_COLUMNS} FROM fingerprints WHERE registration_year = $1 AND fp = $2
        ORDER BY created_at, state_id, statewide_id`,
-      [Buffer.from(fp)],
+      [req.registrationYear, Buffer.from(fp)],
     );
     const status: FingerprintStatus = matches.length === 0 ? 'clear' : 'duplicate';
     await client.query(
-      `INSERT INTO fingerprints (state_id, statewide_id, fp, status, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $5)`,
-      [req.stateId, req.statewideId, Buffer.from(fp), status, now],
+      `INSERT INTO fingerprints (state_id, statewide_id, fp, status, registration_year, created_at,
+         updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $6)`,
+      [req.stateId, req.statewideId, Buffer.from(fp), status, req.registrationYear, now],
     );
     if (status === 'clear') return { statewideId: req.statewideId, status };
 
@@ -154,6 +178,7 @@ export async function recordFingerprint(
     ctx.log('info', 'cross-state duplicate flagged', {
       stateId: req.stateId,
       statewideId: req.statewideId,
+      registrationYear: req.registrationYear,
       matches: matches.length,
     });
     return { statewideId: req.statewideId, status };

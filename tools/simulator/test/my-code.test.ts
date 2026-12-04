@@ -17,6 +17,7 @@ import { layoutOfCounty, regularIdentity } from '@vs/identities';
 import {
   ErrorBodySchema,
   IDENTITY_FIELDS,
+  SIM_AUTO_APPROVE,
   SimMyCodeResponseSchema,
   SimStatusSchema,
   type IdentityInput,
@@ -80,7 +81,10 @@ function stubCounties(cfg: JurisdictionsConfig, rpId: string, clock: { now: () =
       reason: null,
       identity: plain(regularIdentity(layout, 'pine', 5)),
       statewideId: null,
-      submittedAt: at(),
+      // Old enough for the unchecked fallback (the deployed site never checks in; Phase 5a).
+      submittedAt: new Date(
+        clock.now().getTime() - SIM_AUTO_APPROVE.uncheckedApproveAfterMs,
+      ).toISOString(),
       updatedAt: at(),
       decidedAt: null,
       enrollment: { principalCreated: false, activePasskeys: 0, activeCodeExpiresAt: null },

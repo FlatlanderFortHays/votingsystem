@@ -1,4 +1,6 @@
 // 0100_registration: grants, constraints and the append-only audit trail (THREAT_MODEL R-1).
+// 0104_registration_year (Phase 5a): registration is per year; one account holds at most one
+// application per year; the app role can never change an application's year.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -37,6 +39,7 @@ describe('county schema (0100)', { skip: underHarness() ? false : 'run through n
       status_token_hash: randomBytes(32),
       submitted_at: T0,
       updated_at: T0,
+      registration_year: 2026,
       ...over,
     };
     const cols = Object.keys(row);
@@ -119,6 +122,7 @@ describe('county schema (0100)', { skip: underHarness() ? false : 'run through n
       'UPDATE applications SET status_token_hash = status_token_hash',
       'UPDATE applications SET submitted_at = submitted_at',
       "UPDATE applications SET county_id = 'cedar'",
+      'UPDATE applications SET registration_year = 2027',
       "UPDATE application_events SET actor = 'state'",
       'DELETE FROM applications',
       'DELETE FROM application_events',
@@ -247,17 +251,56 @@ describe('county schema (0100)', { skip: underHarness() ? false : 'run through n
     }
   });
 
-  it('one principal per application', async () => {
+  it('one application per principal and year (0104)', async () => {
     const voter = await principal('voter');
-    const row = (n: string) => ({
+    const row = (n: string, year: number) => ({
       status: 'registered',
       decided_at: T1,
       statewide_id: SWID,
       principal_id: voter,
       licence_number: `AU0100${n}`,
       status_token_hash: randomBytes(32),
+      registration_year: year,
     });
-    await apply(row('0100'));
-    await expectCode(apply(row('0101')), '23505');
+    await apply(row('0100', 2026));
+    await expectCode(apply(row('0101', 2026)), '23505');
+    await apply(row('0102', 2027)); // a renewal: the same account, the next year
+    await expectCode(apply(row('0103', 2027)), '23505');
+  });
+
+  it('0104: the year is required and bounded; the new reason registration_year_passed', async () => {
+    const fresh = () => ({ status_token_hash: randomBytes(32) });
+    await expectCode(apply({ ...fresh(), registration_year: null }), '23502');
+    await expectCode(apply({ ...fresh(), registration_year: 1999 }), '23514');
+    await expectCode(apply({ ...fresh(), registration_year: 2101 }), '23514');
+    await apply({
+      ...fresh(),
+      status: 'rejected',
+      reason: 'registration_year_passed',
+      decided_at: T1,
+      registration_year: 2026,
+    });
+    await expectCode(
+      apply({
+        ...fresh(),
+        status: 'pending_review',
+        reason: 'registration_year_passed',
+        statewide_id: SWID,
+        decided_at: T1,
+      }),
+      '23514',
+    );
+    const { rows } = await owner.query<{ column_default: string | null; is_nullable: string }>(
+      `SELECT column_default, is_nullable FROM information_schema.columns
+       WHERE table_name = 'applications' AND column_name = 'registration_year'`,
+    );
+    assert.deepEqual(rows, [{ column_default: null, is_nullable: 'NO' }]);
+    // The column UPDATE grant is unchanged: no UPDATE of the year.
+    const grants = await owner.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM information_schema.column_privileges
+       WHERE table_name = 'applications' AND column_name = 'registration_year'
+         AND grantee = 'vote_app' AND privilege_type = 'UPDATE'`,
+    );
+    assert.equal(grants.rows[0]?.n, 0);
   });
 });

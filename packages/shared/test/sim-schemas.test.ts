@@ -80,10 +80,17 @@ describe('constants', () => {
       '/sim/status/v4',
       '/sim/vote',
       '/sim/close',
+      '/sim/status/v5',
+      '/sim/elections',
+      '/sim/check-in',
+      '/sim/recovery-check-in',
+      '/sim/next-year',
     ]);
     assert.equal(SIM_GRANTS_TOTAL, 500);
     assert.equal(SIM_PUBLIC_KEPT_ELECTIONS, 5);
-    ok(SimLimitsSchema, {
+    ok(SimLimitsSchema, limits);
+    // Phase 5a's limits are not in the frozen v4 shape.
+    bad(SimLimitsSchema, {
       ...SIM_PUBLIC_LIMITS,
       grantsTotal: SIM_GRANTS_TOTAL,
       keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
@@ -146,10 +153,12 @@ describe('requests', () => {
     bad(SimMyCodeRequestSchema, { countyId: 'pine', applicationId: UUID });
     bad(SimMyCodeRequestSchema, { ...req, extra: 1 });
   });
-  test('vote and close take {}', () => {
+  test('vote and close take {} or an election id (Phase 5a)', () => {
     ok(SimVoteRequestSchema, {});
     ok(SimCloseRequestSchema, {});
-    bad(SimVoteRequestSchema, { electionId: 'x' });
+    ok(SimVoteRequestSchema, { electionId: 'sim-20270101-000000' });
+    ok(SimCloseRequestSchema, { electionId: 'x' });
+    bad(SimVoteRequestSchema, { electionId: '-x' });
     bad(SimCloseRequestSchema, { confirm: true });
   });
   test('randomize takes {}', () => {
@@ -307,11 +316,28 @@ const manualCode = {
   code: 'ABCD-EFGH-JKMN',
   expiresAt: T1,
 };
-const limits = {
-  ...SIM_PUBLIC_LIMITS,
-  grantsTotal: SIM_GRANTS_TOTAL,
-  keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
-};
+const LIMIT_KEYS_V4 = [
+  'statusPerClient',
+  'jobsPerClient',
+  'randomizePerClient',
+  'randomizeGlobal',
+  'grantsPerClient',
+  'grantsGlobal',
+  'myCodePerClient',
+  'votePerClient',
+  'voteGlobal',
+  'closePerClient',
+  'closeGlobal',
+] as const;
+// The frozen v4 limits: only the keys v4 knows (SIM_PUBLIC_LIMITS gained Phase 5a keys).
+function limitsV4(): Record<string, unknown> {
+  return {
+    ...Object.fromEntries(LIMIT_KEYS_V4.map((k) => [k, SIM_PUBLIC_LIMITS[k]])),
+    grantsTotal: SIM_GRANTS_TOTAL,
+    keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
+  };
+}
+const limits = limitsV4();
 const lastPass = {
   finishedAt: T1,
   countiesChecked: 3,
@@ -448,6 +474,7 @@ describe('SimStatusSchema', () => {
       countyBackoffMaxMs: 60_000,
       wantedCodeTtlMs: 300_000,
       maxWantedCodes: 2_000,
+      uncheckedApproveAfterMs: 20_000,
     });
     assert.ok(SIM_AUTO_APPROVE.nudgeMinGapMs < SIM_AUTO_APPROVE.activeIntervalMs);
     assert.ok(SIM_AUTO_APPROVE.activeIntervalMs < SIM_AUTO_APPROVE.idleIntervalMs);

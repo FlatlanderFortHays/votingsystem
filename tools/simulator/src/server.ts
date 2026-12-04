@@ -27,22 +27,34 @@
 // x-content-type-options: nosniff. Errors are { error, message? }; a 429 carries retry-after.
 //
 // Phase 4b adds GET /sim/status/v4 (GET /sim/status stays the frozen v3 document for sites built
-// before it), POST /sim/vote and POST /sim/close, all behind the same gate.
+// before it), POST /sim/vote and POST /sim/close, all behind the same gate. Phase 5a adds GET
+// /sim/status/v5 (v3 and v4 stay frozen projections for the deployed site), POST /sim/elections
+// (New election with the form's values), POST /sim/next-year, POST /sim/check-in and POST
+// /sim/recovery-check-in, behind the same gate; /sim/vote and /sim/close take an optional
+// election id.
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import type { z } from 'zod';
 import {
   SimCloseRequestSchema,
+  SimNextYearRequestSchema,
   SimRandomizeRequestSchema,
   SimRegisterRequestSchema,
   SimVoteRequestSchema,
   SIM_PATHS,
   type SimAccessGrant,
+  type SimCheckInResponse,
+  type SimCloseRequest,
   type SimJobView,
+  type SimJobViewV5,
   type SimMode,
   type SimMyCodeResponse,
+  type SimNextYearRequest,
+  type SimRecoveryResponse,
   type SimRegisterRequest,
   type SimStatus,
   type SimStatusV3,
+  type SimStatusV5,
+  type SimVoteRequest,
 } from '@vs/shared';
 import { addressBucket, CLIENT_IP_HEADER, parseClientIp } from '@vs/shared/node';
 import { JobRunningError } from './jobs.js';
@@ -76,15 +88,23 @@ export interface SimRequestInfo {
 export interface SimRoutes {
   /** GET /sim/status: the frozen v3 document, for sites built before Phase 4b. */
   status(req: SimRequestInfo): SimStatusV3;
-  /** GET /sim/status/v4 (Phase 4b). */
+  /** GET /sim/status/v4 (Phase 4b; frozen at its 0e245c0 shape since Phase 5a). */
   statusV4(req: SimRequestInfo): SimStatus;
+  /** GET /sim/status/v5 (Phase 5a). */
+  statusV5(req: SimRequestInfo): SimStatusV5;
+  /** The v4 job view (the deployed site parses it): a create job shown as 'randomize'. */
   randomize(req: SimRequestInfo): SimJobView;
+  /** POST /sim/elections: parses and checks its own body (electionFormIssues) before any limit. */
+  createElection(body: unknown, req: SimRequestInfo): SimJobViewV5;
   register(body: SimRegisterRequest, req: SimRequestInfo): SimJobView;
-  vote(req: SimRequestInfo): SimJobView;
-  close(req: SimRequestInfo): SimJobView;
-  // These three parse their own bodies (with parseBody), after their limits (hosting spec 4.3,
-  // 4.4): an attempt with a bad body still counts against POST /sim/my-code's limit.
+  vote(body: SimVoteRequest, req: SimRequestInfo): SimJobView;
+  close(body: SimCloseRequest, req: SimRequestInfo): SimJobView;
+  nextYear(body: SimNextYearRequest, req: SimRequestInfo): SimJobViewV5;
+  // These parse their own bodies (with parseBody), after their limits (hosting spec 4.3, 4.4;
+  // Phase 5a spec 7.1): an attempt with a bad body still counts against the route's limit.
   myCode(body: unknown, req: SimRequestInfo): Promise<SimMyCodeResponse>;
+  checkIn(body: unknown, req: SimRequestInfo): Promise<SimCheckInResponse>;
+  recoveryCheckIn(body: unknown, req: SimRequestInfo): Promise<SimRecoveryResponse>;
   becomeRegistrar(body: unknown, req: SimRequestInfo): Promise<SimAccessGrant>;
   becomeAdmin(body: unknown, req: SimRequestInfo): Promise<SimAccessGrant>;
 }
@@ -264,11 +284,16 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
 
   app.get(SIM_PATHS.status, async (request) => routes.status(infoOf(request.raw)));
   app.get(SIM_PATHS.statusV4, async (request) => routes.statusV4(infoOf(request.raw)));
+  app.get(SIM_PATHS.statusV5, async (request) => routes.statusV5(infoOf(request.raw)));
 
   app.post(SIM_PATHS.randomize, async (request, reply) => {
     parseBody(SimRandomizeRequestSchema, request.body);
     return send(reply, 202, routes.randomize(infoOf(request.raw)));
   });
+
+  app.post(SIM_PATHS.elections, async (request, reply) =>
+    send(reply, 202, routes.createElection(request.body, infoOf(request.raw))),
+  );
 
   app.post(SIM_PATHS.register, async (request, reply) => {
     const body = parseBody(SimRegisterRequestSchema, request.body);
@@ -276,17 +301,30 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
   });
 
   app.post(SIM_PATHS.vote, async (request, reply) => {
-    parseBody(SimVoteRequestSchema, request.body);
-    return send(reply, 202, routes.vote(infoOf(request.raw)));
+    const body = parseBody(SimVoteRequestSchema, request.body);
+    return send(reply, 202, routes.vote(body, infoOf(request.raw)));
   });
 
   app.post(SIM_PATHS.close, async (request, reply) => {
-    parseBody(SimCloseRequestSchema, request.body);
-    return send(reply, 202, routes.close(infoOf(request.raw)));
+    const body = parseBody(SimCloseRequestSchema, request.body);
+    return send(reply, 202, routes.close(body, infoOf(request.raw)));
+  });
+
+  app.post(SIM_PATHS.nextYear, async (request, reply) => {
+    const body = parseBody(SimNextYearRequestSchema, request.body);
+    return send(reply, 202, routes.nextYear(body, infoOf(request.raw)));
   });
 
   app.post(SIM_PATHS.myCode, async (request, reply) =>
     send(reply, 200, await routes.myCode(request.body, infoOf(request.raw))),
+  );
+
+  app.post(SIM_PATHS.checkIn, async (request, reply) =>
+    send(reply, 200, await routes.checkIn(request.body, infoOf(request.raw))),
+  );
+
+  app.post(SIM_PATHS.recoveryCheckIn, async (request, reply) =>
+    send(reply, 200, await routes.recoveryCheckIn(request.body, infoOf(request.raw))),
   );
 
   app.post(SIM_PATHS.becomeRegistrar, async (request, reply) =>

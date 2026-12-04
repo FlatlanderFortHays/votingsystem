@@ -219,10 +219,22 @@ describe('simulator request gate', () => {
       ['/sim/register', { voters: 5 }],
       ['/sim/register', []],
       ['/sim/vote', { x: 1 }],
-      ['/sim/vote', { electionId: 'sim-20261202-101500' }],
+      ['/sim/vote', { electionId: 'Not An Id' }],
       ['/sim/vote', []],
       ['/sim/close', { confirm: true }],
+      ['/sim/close', { electionId: 7 }],
       ['/sim/close', []],
+      // Phase 5a
+      ['/sim/next-year', {}],
+      ['/sim/next-year', { year: 2027 }],
+      ['/sim/next-year', { year: 2027, confirm: false }],
+      ['/sim/next-year', { year: 1999, confirm: true }],
+      ['/sim/next-year', { year: 2027.5, confirm: true }],
+      ['/sim/elections', {}],
+      ['/sim/elections', { title: 'x', options: [] }],
+      ['/sim/check-in', {}],
+      ['/sim/check-in', { countyId: 'pine', applicationId: 'x', statusToken: 'y' }],
+      ['/sim/recovery-check-in', { countyId: 'pine' }],
     ] as const) {
       expectError(
         await simRequest(t, { method: 'POST', path, body }),
@@ -242,7 +254,13 @@ describe('simulator request gate', () => {
       'POST',
     );
     // The status routes are GET only; an unknown status version is not found.
-    expectError(await simRequest(t, { path: '/sim/status/v5' }), 404, 'not_found', 'v5');
+    expectError(await simRequest(t, { path: '/sim/status/v6' }), 404, 'not_found', 'v6');
+    expectError(
+      await simRequest(t, { method: 'POST', path: '/sim/status/v5' }),
+      404,
+      'not_found',
+      'POST v5',
+    );
     expectError(
       await simRequest(t, { method: 'POST', path: '/sim/status/v4' }),
       404,
@@ -313,6 +331,11 @@ describe('simulator request gate', () => {
       ['/sim/become-admin', {}],
       ['/sim/vote', {}],
       ['/sim/close', {}],
+      // Phase 5a
+      ['/sim/elections', { title: 'x', options: [] }],
+      ['/sim/next-year', { year: 2027, confirm: true }],
+      ['/sim/check-in', { countyId: 'pine', applicationId: UUID, statusToken: TOKEN }],
+      ['/sim/recovery-check-in', { countyId: 'pine', applicationId: UUID, statusToken: TOKEN }],
     ] as const;
     for (const [path, body] of routes) {
       expectError(

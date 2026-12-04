@@ -1,16 +1,16 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { Link, navigate, useLocation } from './router.js';
 import { AdminPage } from './pages/AdminPage.js';
-import { BallotPage } from './pages/BallotPage.js';
 import { CheckVotePage } from './pages/CheckVotePage.js';
 import { ElectionPage } from './pages/ElectionPage.js';
+import { ElectionsPage } from './pages/ElectionsPage.js';
+import { ElectionWizardPage } from './pages/ElectionWizardPage.js';
 import { EnrollPage } from './pages/EnrollPage.js';
 import { HomePage, NotFoundPage } from './pages/HomePage.js';
 import { DevOptionsPage, ManageLandingPage, ManageLayout } from './pages/ManagePage.js';
+import { NewElectionPage } from './pages/NewElectionPage.js';
 import { RegistrarPage } from './pages/RegistrarPage.js';
-import { VotePage } from './pages/VotePage.js';
-import { VoteRegisterPage } from './pages/VoteRegisterPage.js';
-import { VoteSignInPage } from './pages/VoteSignInPage.js';
+import { VoteWizardPage } from './pages/VoteWizardPage.js';
 import {
   isManagePage,
   matchRoute,
@@ -20,15 +20,16 @@ import {
   type PageId,
 } from './lib/routes.js';
 
-// Site restructure A1: two choices in the main nav (Vote, Manage Election); the brand links Home.
+// Two choices in the main nav (Phase 5a: Vote, Simulated elections); the brand links Home. The
+// staff pages sit under /manage, reached from each election's "Behind the scenes".
 const PAGES: Record<PageId, () => ReactNode> = {
   home: () => <HomePage />,
-  vote: () => <VotePage />,
-  'vote-register': () => <VoteRegisterPage />,
-  'vote-sign-in': () => <VoteSignInPage />,
+  vote: () => <VoteWizardPage />,
   'vote-enroll': () => <EnrollPage audience="voter" />,
-  'vote-ballot': () => <BallotPage />,
   'vote-check': () => <CheckVotePage />,
+  elections: () => <ElectionsPage />,
+  'elections-new': () => <NewElectionPage />,
+  election: () => <ElectionWizardPage />,
   manage: () => <ManageLandingPage />,
   'manage-dev': () => <DevOptionsPage />,
   'manage-admin': () => <AdminPage />,

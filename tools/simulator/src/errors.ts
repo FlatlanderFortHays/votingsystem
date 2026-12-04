@@ -13,6 +13,12 @@ export type SimErrorCode =
   | 'election_limit' // federal already holds ELECTION_LIMIT elections (hosting spec 4.6)
   | 'no_open_election' // Simulate voting / Close voting: no simulator election is OPEN
   | 'voting_failed' // Simulate voting: every voter it processed failed
+  // Phase 5a
+  | 'year_changed' // Simulate registration: the demo moved to another year during the run
+  | 'demo_year_disabled' // Start next year: DEMO_YEAR_ENABLED is off at federal
+  | 'demo_year_not_next' // Start next year: the requested year is not the current year + 1
+  | 'demo_year_limit' // Start next year: more than DEMO_YEAR_MAX_AHEAD years past the calendar
+  | 'election_open' // Start next year: federal still lists an OPEN election
   | 'interrupted'
   | 'internal';
 

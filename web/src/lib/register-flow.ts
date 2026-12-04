@@ -1,5 +1,8 @@
-// The guided Register to vote flow (site restructure A4): form -> live progress of the real checks
-// -> the enrollment code in this tab -> the passkey -> "You're registered". Pure: a reducer over
+// The guided registration flow (site restructure A4; Phase 5a: the "Registration" step of the
+// voting wizard): live progress of the real checks -> the enrollment code in this tab -> the
+// passkey -> "You're registered"; or, for a renewal that kept an existing passkey, "renewed". It
+// reads the per-year registration view (GET /applications/:id/registration) when the page has it,
+// and the plain status view otherwise (both fit FlowView). Pure: a reducer over
 // explicit events (the page performs the requests and the storage side effects), the polling
 // schedule, the progress steps and every outcome text, so web/test covers all of it under Node.
 //
@@ -7,8 +10,10 @@
 // The "already registered" outcome carries exactly one fact: the flow shows no other application's
 // id, status, code or county.
 import type {
+  AccountKind,
   ApplicationCreated,
   ApplicationReason,
+  ApplicationRegistrationView,
   ApplicationStatusView,
   SimMyCodeResponse,
 } from '@vs/shared';
@@ -19,6 +24,32 @@ import { SimUnavailableError } from './sim.js';
 import type { SavedApplication } from './storage.js';
 
 export type FlowApp = SavedApplication; // { countyId, applicationId, statusToken }
+
+/**
+ * What the flow knows about the application: the status view, plus (Phase 5a, from the
+ * registration view) its year and whether a registered application renewed an account that keeps
+ * its passkey. No personal details.
+ */
+export type FlowView = ApplicationStatusView & {
+  registrationYear?: number;
+  account?: AccountKind | null;
+  passkeyEnrolled?: boolean | null;
+};
+
+/** The registration view (GET /applications/:id/registration) as the flow keeps it. */
+export function toFlowView(v: ApplicationRegistrationView): FlowView {
+  return {
+    applicationId: v.applicationId,
+    countyId: v.countyId,
+    status: v.status,
+    reason: v.reason,
+    submittedAt: v.submittedAt,
+    updatedAt: v.updatedAt,
+    registrationYear: v.registrationYear,
+    account: v.account,
+    passkeyEnrolled: v.passkeyEnrolled,
+  };
+}
 export interface HeldCode {
   code: string;
   expiresAt: string | null; // null: typed by hand
@@ -33,7 +64,7 @@ export type FlowState =
   | {
       step: 'checking';
       app: FlowApp;
-      view: ApplicationStatusView | null;
+      view: FlowView | null;
       polls: number;
       statusSinceMs: number;
       problem: string | null;
@@ -44,7 +75,7 @@ export type FlowState =
   | {
       step: 'code';
       app: FlowApp;
-      view: ApplicationStatusView;
+      view: FlowView;
       attempts: number;
       problem: string | null;
       pausedUntilMs: number | null;
@@ -53,19 +84,23 @@ export type FlowState =
   | {
       step: 'passkey';
       app: FlowApp;
-      view: ApplicationStatusView;
+      view: FlowView;
       code: HeldCode;
       problem: FlowProblem | null;
     }
   | { step: 'enrolled'; app: FlowApp; boardSeq: number | null }
-  | { step: 'rejected'; app: FlowApp; view: ApplicationStatusView }
-  | { step: 'held'; app: FlowApp; view: ApplicationStatusView }
-  | { step: 'already_registered'; app: FlowApp }; // transient: the page navigates at once
+  | { step: 'rejected'; app: FlowApp; view: FlowView }
+  | { step: 'held'; app: FlowApp; view: FlowView }
+  // Phase 5a: registered by renewing an account whose passkey still works: no code, sign in.
+  | { step: 'renewed'; app: FlowApp; view: FlowView }
+  // Phase 5a: the registration year ended before the application was decided.
+  | { step: 'year_passed'; app: FlowApp; view: FlowView }
+  | { step: 'already_registered'; app: FlowApp }; // transient: the wizard moves on at once
 
 export type FlowEvent =
   | { type: 'submitted'; created: ApplicationCreated; nowMs: number }
   | { type: 'continued'; app: FlowApp; nowMs: number } // a pasted status code
-  | { type: 'status'; view: ApplicationStatusView; nowMs: number }
+  | { type: 'status'; view: FlowView; nowMs: number }
   | { type: 'status_failed'; error: unknown; nowMs: number }
   | { type: 'code_answer'; answer: SimMyCodeResponse; nowMs: number }
   | { type: 'code_failed'; error: unknown; nowMs: number }
@@ -94,14 +129,14 @@ function copyApp(app: FlowApp): FlowApp {
 
 function checking(
   app: FlowApp,
-  view: ApplicationStatusView | null,
+  view: FlowView | null,
   polls: number,
   statusSinceMs: number,
 ): Checking {
   return { step: 'checking', app, view, polls, statusSinceMs, problem: null, pausedUntilMs: null };
 }
 
-function freshCode(app: FlowApp, view: ApplicationStatusView): Code {
+function freshCode(app: FlowApp, view: FlowView): Code {
   return {
     step: 'code',
     app,
@@ -113,15 +148,27 @@ function freshCode(app: FlowApp, view: ApplicationStatusView): Code {
   };
 }
 
-/** What an application's status means for the flow. */
+/**
+ * What an application's status means for the flow. 'renewed' (Phase 5a): registered, and the
+ * county linked it to this voter's account of an earlier year, which still has a passkey.
+ */
 export function outcomeOf(
-  view: Pick<ApplicationStatusView, 'status' | 'reason'>,
-): 'waiting' | 'registered' | 'already_registered' | 'rejected' | 'held' {
+  view: Pick<FlowView, 'status' | 'reason' | 'account' | 'passkeyEnrolled'>,
+):
+  | 'waiting'
+  | 'registered'
+  | 'renewed'
+  | 'already_registered'
+  | 'year_passed'
+  | 'rejected'
+  | 'held' {
   switch (view.status) {
     case 'registered':
-      return 'registered';
+      return view.account === 'renewal' && view.passkeyEnrolled === true ? 'renewed' : 'registered';
     case 'rejected':
-      return view.reason === 'already_registered' ? 'already_registered' : 'rejected';
+      if (view.reason === 'already_registered') return 'already_registered';
+      if (view.reason === 'registration_year_passed') return 'year_passed';
+      return 'rejected';
     case 'pending_review':
       return 'held';
     default:
@@ -148,7 +195,7 @@ export function flowReducer(state: FlowState, event: FlowEvent): FlowState {
           applicationId: c.applicationId,
           statusToken: c.statusToken,
         };
-        const view: ApplicationStatusView = {
+        const view: FlowView = {
           applicationId: c.applicationId,
           countyId: c.countyId,
           status: 'submitted',
@@ -179,6 +226,10 @@ export function flowReducer(state: FlowState, event: FlowEvent): FlowState {
           }
           case 'registered':
             return freshCode(state.app, view);
+          case 'renewed':
+            return { step: 'renewed', app: state.app, view };
+          case 'year_passed':
+            return { step: 'year_passed', app: state.app, view };
           case 'already_registered':
             return { step: 'already_registered', app: state.app };
           case 'rejected':
@@ -371,10 +422,11 @@ export const MARK_TEXT: Record<ProgressMark, string> = {
 const STATE_REASONS: ReadonlySet<ApplicationReason> = new Set<ApplicationReason>([
   'dmv_no_match',
   'already_registered',
+  'registration_year_passed',
 ]);
 
 function marksFor(
-  view: Pick<ApplicationStatusView, 'status' | 'reason'>,
+  view: Pick<FlowView, 'status' | 'reason'>,
 ): [ProgressMark, ProgressMark, ProgressMark, ProgressMark, ProgressMark] {
   switch (view.status) {
     case 'submitted':
@@ -397,7 +449,7 @@ function marksFor(
 }
 
 export function progressSteps(
-  view: Pick<ApplicationStatusView, 'status' | 'reason'>,
+  view: Pick<FlowView, 'status' | 'reason'>,
   names: FlowNames,
 ): ProgressStep[] {
   const [received, registrar, state, federal, registered] = marksFor(view);
@@ -482,7 +534,7 @@ export function noMatchText(county: string): OutcomeText {
 /** Under "Continue in another tab or browser" (review F6: say what the code gives away). */
 export const STATUS_CODE_NOTE =
   'This tab remembers your application until you close it. To continue somewhere else, copy ' +
-  'this status code and paste it under Register to vote, "Continue an application". It reveals ' +
+  'this status code and paste it under Vote, "Continue an application". It reveals ' +
   'no personal details, but anyone who has it can follow this application and collect its ' +
   'enrollment code, so keep it private until your passkey is created.';
 
@@ -511,7 +563,10 @@ export function markerEffect(
       return next.notice !== null ? 'clear' : null;
     case 'rejected':
     case 'held':
+    case 'year_passed':
       return 'clear';
+    case 'renewed':
+      return 'save_enrolled'; // the account's passkey already exists: nothing left to resume
     case 'enrolled':
       return prev === 'passkey' ? 'save_enrolled' : null;
     default:
@@ -535,11 +590,21 @@ const REGISTRAR_TITLES: Partial<Record<ApplicationReason, string>> = {
 
 /** null for waiting and registered. */
 export function outcomeText(
-  view: Pick<ApplicationStatusView, 'status' | 'reason'>,
+  view: Pick<FlowView, 'status' | 'reason'>,
   names: FlowNames,
 ): OutcomeText | null {
   if (view.status === 'rejected') {
     if (view.reason === 'already_registered') return ALREADY_REGISTERED_TEXT;
+    if (view.reason === 'registration_year_passed') {
+      return {
+        title: 'This registration year has ended',
+        paragraphs: [
+          'The demo moved to a new year before this application was decided, so it was not ' +
+            'accepted. Register again for the new year: your passkey keeps working if you ' +
+            'already have one.',
+        ],
+      };
+    }
     if (view.reason === 'dmv_no_match') {
       return {
         title: "We couldn't match these details with the DMV record",
@@ -556,7 +621,7 @@ export function outcomeText(
         'The registrar did not accept this application',
       paragraphs: [
         `A registrar of ${names.county} rejected this application. In this demo anyone can act as ` +
-          'a registrar under Manage Election.',
+          "a registrar (an election's page, Behind the scenes, Staff roles).",
         'You can apply again.',
       ],
     };
@@ -577,7 +642,7 @@ export function outcomeText(
       paragraphs: [
         first,
         'Resolving a held registration is not built in this demo yet, so it stays on hold. You ' +
-          'can look at it yourself as a registrar: Manage Election, Dev options, Become a ' +
+          'can look at it yourself as a registrar: Behind the scenes, Staff roles, Become a ' +
           `registrar for ${names.county}, then County registrar.`,
         'To finish registering now, start a new application with a Regular voter sample.',
       ],
@@ -590,9 +655,9 @@ export function slowText(kind: 'registrar' | 'checks', names: FlowNames): string
   if (kind === 'registrar') {
     return (
       'This is taking longer than usual. The simulated registrar normally approves applications ' +
-      'within a few seconds; it may not be set up yet or may be switched off (see Manage ' +
-      'Election, Dev options). You can also approve it yourself there: Become a registrar for ' +
-      `${names.county}, then open County registrar.`
+      'within a few seconds of your DMV check-in; it may not be set up yet or may be switched off ' +
+      '(see Behind the scenes, Staff roles). You can also approve it yourself there: Become a ' +
+      `registrar for ${names.county}, then open County registrar.`
     );
   }
   return (

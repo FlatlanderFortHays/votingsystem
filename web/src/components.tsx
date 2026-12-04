@@ -3,7 +3,12 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import type { ElectionSummary } from '@vs/shared';
 import { useApp } from './app-context.js';
 import { useQueryParam } from './router.js';
-import { STATE_LABELS, type FederalVerification } from './lib/election.js';
+import {
+  manifestCheckText,
+  manifestFacts,
+  STATE_LABELS,
+  type FederalVerification,
+} from './lib/election.js';
 import {
   countyChoices,
   isTierDeployed,
@@ -315,9 +320,9 @@ export function VerificationSummary({
         <Alert tone="success" title="Manifest verified in this browser">
           <p>
             Federal's manifest signature verified in this browser against the federal key pinned in
-            this site's build. The title, contests, ballot styles, tier keys and trustee list match
-            the site's config, every trustee key has a valid proof of knowledge, and the joint key
-            is their sum.
+            this site's build. The contests, ballot styles, tier keys and trustee list match the
+            site's config, every trustee key has a valid proof of knowledge, and the joint key is
+            their sum. {manifestCheckText(manifestFacts(manifest.manifest))}
           </p>
           <p>
             Manifest hash: <code className="code-block">{manifest.manifestHash}</code>

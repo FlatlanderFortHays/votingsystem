@@ -3,7 +3,8 @@
 // required, discoverable, EdDSA/ES256/RS256, no attestation). Its public key is stored ONLY in the
 // roster under the alias, never in the login passkeys table; a new key revokes the alias's old one.
 // The roster entry is pushed to the state and federal before the call answers: 200 once both
-// stored it, else 503 roster_not_stored (the key stays stored; the retry loop pushes it).
+// stored it, else 503 roster_not_stored (the key stays stored; the retry loop pushes it). Phase 5a:
+// only a voter registered for the election's year (its manifest's year) gets one.
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { bytesToB64u } from '@vs/crypto/ledger';
 import {
@@ -24,22 +25,24 @@ import {
   sessionStillValid,
   verifyRegistration,
 } from '@vs/server-core/auth';
+import { readElectionYear } from '@vs/server-core/lifecycle';
 import {
   applyRosterChange,
   lockAlias,
   requireOpenElection,
   scrubbedError,
+  stateRefusal,
 } from '@vs/server-core/voting';
 import {
+  manifestYear,
   MAX_VOTING_KEYS_PER_ALIAS,
-  VOTING_KEY_TITLE_MAX,
-  VOTING_KEY_USER_NAME_PREFIX,
+  votingKeyUserName,
   VotingKeyOptionsRequestSchema,
   VotingKeyVerifyRequestSchema,
   type VotingKeyOptionsResponse,
   type VotingKeyVerifyResponse,
 } from '@vs/shared';
-import { aliasOf, requireRegistered } from './aliases.js';
+import { aliasOf, requireRegisteredFor } from './aliases.js';
 import type { CountyVotingDeps } from './extension.js';
 import { pushRosterEntry } from './roster-push.js';
 
@@ -86,8 +89,8 @@ export function registerVotingKeyRoutes(app: FastifyInstance, d: CountyVotingDep
     const session = await auth.requireSession(request, ['voter']);
     d.limit.votingKeyAccount(request, session.principalId);
     const { electionId } = parseOrBadRequest(VotingKeyOptionsRequestSchema, request.body);
-    await requireRegistered(ctx.pool, session.principalId);
     const open = await requireOpenElection(ctx.pool, electionId, ctx.now());
+    await requireRegisteredFor(ctx.pool, session.principalId, manifestYear(open.manifest));
     const alias = await aliasOf(ctx.pool, session.principalId, electionId);
     if (alias === null) throw noAlias();
     if ((await keysEver(ctx.pool, electionId, alias)) >= MAX_VOTING_KEYS_PER_ALIAS) {
@@ -107,7 +110,7 @@ export function registerVotingKeyRoutes(app: FastifyInstance, d: CountyVotingDep
         ttlMs: ctx.env.webauthnChallengeTtlMs,
       });
     });
-    const name = VOTING_KEY_USER_NAME_PREFIX + open.manifest.title.slice(0, VOTING_KEY_TITLE_MAX);
+    const name = votingKeyUserName(open.manifest);
     const generated = await registrationOptions({
       rpId: rp.rpId,
       userName: name,
@@ -168,7 +171,9 @@ export function registerVotingKeyRoutes(app: FastifyInstance, d: CountyVotingDep
         });
         if (!live)
           throw new HttpError(401, 'session_expired', 'the session has ended; log in again');
-        await requireRegistered(client, session.principalId);
+        const year = await readElectionYear(client, electionId);
+        if (year === null) throw stateRefusal(null);
+        await requireRegisteredFor(client, session.principalId, year);
         const alias = await aliasOf(client, session.principalId, electionId);
         if (alias === null) throw noAlias();
         await lockAlias(client, electionId, alias);

@@ -21,3 +21,7 @@ export * from './sim.js';
 export * from './host.js';
 export * from './voting.js';
 export * from './log-redact.js';
+export * from './year.js';
+export * from './labels.js';
+export * from './demo-year.js';
+export * from './sim-form.js';

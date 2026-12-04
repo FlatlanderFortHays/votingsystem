@@ -5,6 +5,8 @@
 // follow loop (runElectionSync) through a PeerClient stub that serves federal's public election
 // routes from the sim; pine's follow pass runs the county's close hook. Voters enroll and sign in
 // with a virtual login passkey, and create their voting passkey with a separate one.
+// Phase 5a: a sim with `year` set signs a version 2 manifest for that year (else version 1, a 2026
+// election), and each voter's registration is for one year (default 2026).
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
@@ -60,7 +62,9 @@ import {
 import { createVotingExtension } from '@vs/server-core/voting';
 import {
   ballotStyleSpecFromManifest,
+  calendarYear,
   getTier,
+  LEGACY_REGISTRATION_YEAR,
   listTrustees,
   LoginVerifyResponseSchema,
   MyBallotResponseSchema,
@@ -107,6 +111,10 @@ export class ElectionSim {
   readonly records: SignedElectionRecord[] = [];
   manifest: SignedManifest | null = null;
   readonly trustees: TrusteeKeyPair[];
+  /** Phase 5a: set before OPEN for a version 2 manifest of this year (null: version 1, 2026). */
+  year: number | null = null;
+  /** Phase 5a: the free election name of a version 2 manifest (null: the template's title). */
+  title: string | null = null;
 
   constructor(
     readonly cfg: JurisdictionsConfig,
@@ -135,6 +143,8 @@ export class ElectionSim {
           opensAt: OPENS_AT,
           closesAt: CLOSES_AT,
           trustees: this.trustees.map((t) => t.json),
+          ...(this.year !== null ? { year: this.year } : {}),
+          ...(this.year !== null && this.title !== null ? { title: this.title } : {}),
         }),
         this.signer,
       );
@@ -190,7 +200,18 @@ export function federalStub(sims: () => readonly ElectionSim[]): PeerClient {
   return {
     async call<T>(_peerId: string, input: PeerCallInput<T>): Promise<PeerResult<T>> {
       let body: unknown;
-      if (input.path === '/elections') {
+      if (input.path === '/demo-year') {
+        // Phase 5a: federal's year records (none here; the tests store years directly).
+        const year = calendarYear(new Date());
+        body = {
+          format: 'vs-demo-year-status/v1',
+          tier: 'federal',
+          enabled: false,
+          calendarYear: year,
+          currentYear: year,
+          records: [],
+        };
+      } else if (input.path === '/elections') {
         body = {
           tier: 'federal',
           elections: sims().map((s) => {
@@ -341,6 +362,8 @@ export async function startVotingTiers(o: VotingTiersOptions = {}): Promise<Voti
       logger: t.logger ?? false,
       webMode: env.webMode,
       extensions,
+      env,
+      now: clock.now,
     });
     if (t.listen === false) {
       await app.ready();
@@ -549,7 +572,7 @@ let licence = 1000;
 /** A pine voter with a sign-in passkey, a session and (unless `status` says otherwise) a registration. */
 export async function newVoter(
   h: VotingTiers,
-  o: { status?: 'registered' | 'pending_review' | null } = {},
+  o: { status?: 'registered' | 'pending_review' | null; year?: number } = {},
 ): Promise<TestVoter> {
   const { pine, auth } = h;
   const { principalId, code } = await withTransaction(pine.pool, async (client) => {
@@ -578,9 +601,9 @@ export async function newVoter(
     await pine.pool.query(
       `INSERT INTO applications (id, county_id, status, reason, given_name, family_name,
          date_of_birth, address_line1, city, postal_code, licence_number, ssn4, status_token_hash,
-         submitted_at, updated_at, decided_at, statewide_id, principal_id)
+         submitted_at, updated_at, decided_at, statewide_id, principal_id, registration_year)
        VALUES ($1, 'pine', $2, $3, 'Avery', 'Ashdown', '1970-01-01', '1 Maple St', 'Pine Falls',
-         '12345', $4, '1234', $5, $6, $6, $6, $7, $8)`,
+         '12345', $4, '1234', $5, $6, $6, $6, $7, $8, $9)`,
       [
         randomUUID(),
         status,
@@ -590,6 +613,7 @@ export async function newVoter(
         h.clock.now(),
         `0123-4567-89AB-${String(licence).padStart(4, '0').slice(-4)}`,
         principalId,
+        o.year ?? LEGACY_REGISTRATION_YEAR,
       ],
     );
   }

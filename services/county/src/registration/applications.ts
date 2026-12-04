@@ -1,6 +1,10 @@
 // The public applicant routes (spec 9.2, 11.2): apply, and check an application's status with the
 // status token handed out once at apply time. Neither route is a DMV oracle: the DMV is only asked
-// when a registrar approves. The status view carries no PII.
+// when a registrar approves. The status view carries no PII. Phase 5a: every application is for one
+// registration year, this county's current year (a page may name it: a later year answers 503
+// year_not_current, retryable, while this county has not applied federal's year record yet; an
+// earlier one 409 registration_year_passed), and GET /applications/:id/registration tells the
+// applicant the year and whether the registration renewed an existing account (with its passkeys).
 import type { FastifyInstance } from 'fastify';
 import { b64uToBytes, randomBytes } from '@vs/crypto/ledger';
 import {
@@ -13,9 +17,11 @@ import {
   VISITOR_TOTAL_LIMITS,
   withTransaction,
 } from '@vs/server-core';
+import { readCurrentYear } from '@vs/server-core/lifecycle';
 import {
   ApplicationRequestSchema,
   type ApplicationCreated,
+  type ApplicationRegistrationView,
   type ApplicationStatusView,
 } from '@vs/shared';
 import { applicationIdParam, newApplicationId, type CountyRegistrationDeps } from './deps.js';
@@ -23,8 +29,10 @@ import {
   insertApplication,
   insertApplicationEvent,
   loadApplicationByStatusToken,
+  principalHoldsEarlierYear,
   statusTokenHash,
   statusTokenToWire,
+  toRegistrationView,
   toStatusView,
 } from './store.js';
 
@@ -63,11 +71,29 @@ export function registerApplicationRoutes(
     const byVisitorLimit = visitorLimit !== null && (total === null || visitorLimit < total);
     const applicationLimit = byVisitorLimit ? visitorLimit : total;
     const limitText = byVisitorLimit
-      ? `this demo county takes at most ${applicationLimit} applications from the website; the operator can reset the demo`
-      : `this demo county holds at most ${applicationLimit} applications; the operator can reset the demo`;
+      ? (year: number): string =>
+          `this demo county takes at most ${applicationLimit} applications from the website for ${year}; the operator can reset the demo`
+      : (year: number): string =>
+          `this demo county holds at most ${applicationLimit} applications for ${year}; the operator can reset the demo`;
     const body = parseOrBadRequest(ApplicationRequestSchema, request.body);
     if (body.countyId !== ctx.tier.id) {
       throw new HttpError(400, 'wrong_county', `this is ${ctx.tier.id}, not ${body.countyId}`);
+    }
+    // The registration year: this county's current year (absent: the old site's request).
+    const year = await readCurrentYear(ctx.pool, ctx);
+    if (body.registrationYear !== undefined && body.registrationYear > year) {
+      throw new HttpError(
+        503,
+        'year_not_current',
+        `this county has not reached ${body.registrationYear} yet; try again in a few seconds`,
+      );
+    }
+    if (body.registrationYear !== undefined && body.registrationYear < year) {
+      throw new HttpError(
+        409,
+        'registration_year_passed',
+        `registration for ${body.registrationYear} has closed; this county is in ${year}`,
+      );
     }
     const id = newApplicationId();
     const token = randomBytes(32);
@@ -77,10 +103,11 @@ export function registerApplicationRoutes(
       // overshoot by at most the pool size; accepted.
       if (applicationLimit !== null) {
         const { rows } = await client.query<{ n: number }>(
-          'SELECT count(*)::int AS n FROM applications',
+          'SELECT count(*)::int AS n FROM applications WHERE registration_year = $1',
+          [year],
         );
         if ((rows[0]?.n ?? 0) >= applicationLimit) {
-          throw new HttpError(409, 'application_limit', limitText);
+          throw new HttpError(409, 'application_limit', limitText(year));
         }
       }
       await insertApplication(client, {
@@ -89,6 +116,7 @@ export function registerApplicationRoutes(
         identity: body.identity,
         statusTokenHash: statusTokenHash(token),
         at,
+        registrationYear: year,
       });
       await insertApplicationEvent(client, {
         applicationId: id,
@@ -99,7 +127,7 @@ export function registerApplicationRoutes(
         at,
       });
     });
-    ctx.log('info', 'application submitted', { applicationId: id });
+    ctx.log('info', 'application submitted', { applicationId: id, registrationYear: year });
     void reply.code(201);
     return {
       applicationId: id,
@@ -119,4 +147,35 @@ export function registerApplicationRoutes(
     if (row === null) throw new HttpError(404, 'not_found');
     return toStatusView(row);
   });
+
+  // Phase 5a: the same, plus the year and the account kind. One budget with /status (the same
+  // limiter instance): the pages poll one or the other.
+  app.get(
+    '/applications/:id/registration',
+    async (request): Promise<ApplicationRegistrationView> => {
+      enforceClientRateLimit(statusLimiter, request, ctx.env.webMode);
+      const token = statusTokenFrom(request.headers.authorization);
+      const id = applicationIdParam(request.params);
+      return withTransaction(
+        ctx.pool,
+        async (client) => {
+          const row = await loadApplicationByStatusToken(client, id, statusTokenHash(token));
+          if (row === null) throw new HttpError(404, 'not_found');
+          if (row.principalId === null) {
+            return toRegistrationView(row, { renewal: false, summary: null });
+          }
+          const summary =
+            (await deps.auth.describePrincipals(client, [row.principalId])).get(row.principalId) ??
+            null;
+          const renewal = await principalHoldsEarlierYear(
+            client,
+            row.principalId,
+            row.registrationYear,
+          );
+          return toRegistrationView(row, { renewal, summary });
+        },
+        { isolation: 'repeatable read', readOnly: true },
+      );
+    },
+  );
 }

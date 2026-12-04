@@ -11,6 +11,8 @@ import type { TierRowStatus } from '../src/lib/election.js';
 import { describeError } from '../src/lib/messages.js';
 import {
   countyLine,
+  eligibilityFor,
+  ineligibleText,
   loadOpenElections,
   MAX_OPEN_ELECTIONS_CHECKED,
   OPEN_ELECTIONS_POLL_MS,
@@ -70,10 +72,15 @@ describe('verifyOpenElection', () => {
     assert.deepEqual(r.election, {
       electionId: 'voter-test-2026',
       title: cfg.ballotTemplate.title,
+      year: 2026, // a version 1 manifest is a 2026 election
       opensAt: OPENS,
       closesAt: CLOSES,
       manifestHash: main.manifestHash,
       recordCount: 3,
+      headline: {
+        title: 'President',
+        options: 'Alex Rivers · Blair Summit · Casey Meadow · Skip this contest',
+      },
       county: { tierId: COUNTY, name: COUNTY_NAME, status: 'match', state: 'OPEN' },
     });
     assert.equal(countyLine(r.election), `${COUNTY_NAME} has this election open.`);
@@ -166,10 +173,12 @@ describe('countyLine', () => {
   const election = (status: TierRowStatus, state: OpenElection['county']['state']) => ({
     electionId: 'e',
     title: 't',
+    year: 2026,
     opensAt: OPENS,
     closesAt: CLOSES,
     manifestHash: 'h',
     recordCount: 3,
+    headline: null,
     county: { tierId: 'pine', name: 'Pine County', status, state },
   });
 
@@ -315,5 +324,110 @@ describe('loadOpenElections', () => {
       skipped: 0,
     });
     assert.equal(calls.detail.length, 0);
+  });
+});
+
+// ---- Phase 5a: each election's year and the voter's eligibility for it ----
+
+describe('election year and eligibility (Phase 5a)', () => {
+  const regs = (
+    rows: { year: number; status: 'registered' | 'pending_federal' | 'rejected' | 'submitted' }[],
+    currentYear = 2027,
+  ) => ({
+    format: 'vs-voter-registrations/v1' as const,
+    countyId: COUNTY,
+    currentYear,
+    registrations: rows.map((r, i) => ({
+      applicationId: `00000000-0000-4000-8000-00000000000${i}`,
+      registrationYear: r.year,
+      status: r.status,
+      reason: r.status === 'rejected' ? ('registration_year_passed' as const) : null,
+      statewideId: null,
+    })),
+  });
+
+  it('reads the year from a version 2 manifest (and shows its own name)', () => {
+    const v2 = electionFixture(cfg, federal, 'voter-test-2027', {
+      year: 2027,
+      title: 'Spring vote',
+      optionLabels: [{ contestId: 'president', optionId: 'rivers', label: 'Blue' }],
+    });
+    const open = v2.records(3);
+    const r = verifyOpenElection(cfg, COUNTY, v2.detailWith(open), {
+      ok: true,
+      status: v2.tierStatus(COUNTY, open),
+    });
+    assert.ok(r.ok);
+    assert.equal(r.election.year, 2027);
+    assert.equal(r.election.title, 'Spring vote');
+    // The renamed team is shown on the election's card, from the verified manifest.
+    assert.match(r.election.headline?.options ?? '', /^Blue · /);
+  });
+
+  it('is eligible only with a registered registration for exactly that year', () => {
+    assert.deepEqual(eligibilityFor(regs([{ year: 2027, status: 'registered' }]), 2027), {
+      eligible: true,
+      year: 2027,
+    });
+    const old = eligibilityFor(regs([{ year: 2026, status: 'registered' }]), 2027);
+    assert.deepEqual(
+      { ...old },
+      {
+        eligible: false,
+        year: 2027,
+        status: null,
+        reason: null,
+        registeredYear: 2026,
+        registrationClosed: false,
+      },
+    );
+    assert.ok(!old.eligible);
+    if (old.eligible) return;
+    assert.equal(
+      ineligibleText(old),
+      'You are registered for 2026; this is a 2027 election. Register for 2027 to vote in it ' +
+        '(your passkey keeps working).',
+    );
+    const pending = eligibilityFor(
+      regs([
+        { year: 2027, status: 'pending_federal' },
+        { year: 2026, status: 'registered' },
+      ]),
+      2027,
+    );
+    assert.ok(!pending.eligible);
+    assert.match(ineligibleText(pending), /not finished yet \(waiting for the federal check\)/);
+    const none = eligibilityFor(regs([{ year: 2027, status: 'rejected' }]), 2027);
+    assert.ok(!none.eligible);
+    assert.equal(
+      ineligibleText(none),
+      'You are not registered for 2027. Register for 2027 to vote in this election.',
+    );
+    // The newest registered year is named.
+    const two = eligibilityFor(
+      regs([
+        { year: 2025, status: 'registered' },
+        { year: 2026, status: 'registered' },
+      ]),
+      2028,
+    );
+    assert.ok(!two.eligible && two.registeredYear === 2026);
+  });
+
+  it('an election of a year before the county current year: registration has closed (review F5)', () => {
+    // A 2026 election still OPEN after January 1st 2027: nobody can register for 2026 any more,
+    // so the wizard must not offer "Register for 2026" (it would register for 2027 and loop).
+    const late = eligibilityFor(regs([{ year: 2027, status: 'registered' }], 2027), 2026);
+    assert.ok(!late.eligible);
+    if (late.eligible) return;
+    assert.equal(late.registrationClosed, true);
+    assert.equal(
+      ineligibleText(late),
+      'Registration for 2026 has closed, so only voters who registered for 2026 can vote in ' +
+        'this election.',
+    );
+    assert.doesNotMatch(ineligibleText(late), /Register for/);
+    const current = eligibilityFor(regs([{ year: 2026, status: 'registered' }], 2027), 2027);
+    assert.ok(!current.eligible && !current.registrationClosed);
   });
 });

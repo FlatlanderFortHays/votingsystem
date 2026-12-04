@@ -34,6 +34,7 @@ import { BackgroundLoop } from '../background-loop.js';
 import { withTransaction, type PoolClient } from '../db.js';
 import type { TierContext, TierExtension } from '../extension.js';
 import type { PeerClient, PeerResult } from '../peer-client.js';
+import { runDemoYearSync, type DemoYearSyncReport } from './demo-year.js';
 import {
   applyElectionRecord,
   ELECTION_LOCK_KEY,
@@ -45,6 +46,8 @@ import {
 } from './store.js';
 
 export interface ElectionSyncReport {
+  /** Phase 5a: the year records, followed first in every pass (null: that step failed). */
+  demoYear: DemoYearSyncReport | null;
   reachable: boolean; // federal answered the list call
   applied: {
     electionId: string;
@@ -367,7 +370,20 @@ export async function runElectionSync(deps: {
 }): Promise<ElectionSyncReport> {
   const { ctx, peers, onRecordApplied } = deps;
   const cfg = ctx.jurisdictions;
-  const report: ElectionSyncReport = { reachable: false, applied: [], refused: [] };
+  const report: ElectionSyncReport = {
+    demoYear: null,
+    reachable: false,
+    applied: [],
+    refused: [],
+  };
+
+  // 0. Federal's signed year records first (Phase 5a), so a pass never applies an election before
+  // the year it belongs to. A failure here never stops the election part.
+  try {
+    report.demoYear = await runDemoYearSync({ ctx, peers });
+  } catch (error) {
+    ctx.log('error', 'demo year sync: apply failed', { error: describe(error) });
+  }
 
   // 1. Everything is verified against the key in this tier's config, or nothing is accepted.
   const federalPublicKey = cfg.federal.publicKey;

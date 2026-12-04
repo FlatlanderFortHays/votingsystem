@@ -199,6 +199,7 @@ describe(
         'election_manifests',
         'roster_keys',
         'spoiled_ballots',
+        'demo_year_records',
       ]) {
         await app.query(`SELECT * FROM ${t} LIMIT 1`);
       }
@@ -282,6 +283,67 @@ describe(
       await expectCode(owner.query('UPDATE spoiled_ballots SET spoiled_at = spoiled_at'), 'VS001');
       await expectCode(owner.query('DELETE FROM spoiled_ballots'), 'VS001');
       await expectCode(owner.query('TRUNCATE spoiled_ballots'), 'VS001');
+    });
+
+    it('0008 demo_year_records: append-only, forward only (VS006) for the app and the owner', async () => {
+      const yearRecord = (year: number) => ({
+        record: { format: 'vs-demo-year/v1', year, at: AT },
+        signature: SIG,
+      });
+      // A real demo_year board entry for each row's board_seq (the board checks only the shape).
+      const insertYear = async (q: pg.Client | Pool, year: number): Promise<unknown> => {
+        const signed = yearRecord(year);
+        const entry = await withTransaction(app, (c) => board.append(c, 'demo_year', signed));
+        return q.query(
+          `INSERT INTO demo_year_records (year, record, record_hash, signature, board_seq, applied_at)
+           VALUES ($1, $2::jsonb, $3, $4, $5, $6)`,
+          [
+            year,
+            JSON.stringify(signed.record),
+            Buffer.from(bytes32(`year-${year}-${entry.seq}`)),
+            Buffer.alloc(64),
+            entry.seq,
+            AT,
+          ],
+        );
+      };
+      await insertYear(app, 2027);
+      const { rows } = await app.query<{ year: number }>('SELECT year FROM demo_year_records');
+      assert.deepEqual(
+        rows.map((r) => r.year),
+        [2027],
+      );
+      for (const q of [app, owner]) {
+        await expectCode(insertYear(q, 2027), 'VS006'); // equal
+        await expectCode(insertYear(q, 2026), 'VS006'); // lower
+      }
+      await insertYear(app, 2028);
+      for (const sql of [
+        'UPDATE demo_year_records SET applied_at = applied_at',
+        'DELETE FROM demo_year_records',
+        'TRUNCATE demo_year_records',
+      ]) {
+        await expectCode(app.query(sql), '42501');
+        await expectCode(owner.query(sql), 'VS001');
+      }
+      // The CHECK ties the year column to the signed record's year.
+      const entry = await withTransaction(app, (c) =>
+        board.append(c, 'demo_year', yearRecord(2029)),
+      );
+      await expectCode(
+        app.query(
+          `INSERT INTO demo_year_records (year, record, record_hash, signature, board_seq, applied_at)
+           VALUES (2029, $1::jsonb, $2, $3, $4, $5)`,
+          [
+            JSON.stringify(yearRecord(2030).record),
+            Buffer.from(bytes32('year-mismatch')),
+            Buffer.alloc(64),
+            entry.seq,
+            AT,
+          ],
+        ),
+        '23514',
+      );
     });
   },
 );

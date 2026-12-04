@@ -284,3 +284,37 @@ describe('matchTemplateContests', () => {
     assert.equal(r.ok, false);
   });
 });
+
+// Phase 5a: { labels: 'free' } (version 2 manifests) skips only the label comparison.
+describe("matchTemplateContests with labels: 'free'", () => {
+  const free = { labels: 'free' } as const;
+  test('renamed labels pass in free mode and fail in the default mode', () => {
+    const contests = templateContests(template, [VALE]);
+    contests[0]!.options[0]!.label = 'Red Team';
+    contests[0]!.options[4]!.label = 'Green Team';
+    assert.equal(matchTemplateContests(template, contests).ok, false);
+    assert.equal(matchTemplateContests(template, contests, { labels: 'template' }).ok, false);
+    assert.deepEqual(matchTemplateContests(template, contests, free), {
+      ok: true,
+      includeOptional: [VALE],
+    });
+  });
+  test('the structure is still refused in free mode', () => {
+    const variants: ((c: ManifestContest[]) => void)[] = [
+      (c) => c[0]!.options.splice(0, 1), // a required option removed
+      (c) => c[0]!.options.reverse(), // reordered
+      (c) => c[0]!.options.push({ optionId: 'extra', label: 'Extra' }), // added
+      (c) => (c[0]!.title = 'Emperor'), // contest title
+      (c) => (c[0]!.jurisdiction = 'aurora'),
+      (c) => c.reverse(), // contest order
+      (c) => c.pop(), // a contest missing
+      (c) => Object.assign(c[0]!.options[0]!, { optional: true }), // an extra option field
+      (c) => Object.assign(c[0]!, { note: 'x' }), // an extra contest field
+    ];
+    variants.forEach((mutate, i) => {
+      const contests = templateContests(template, []);
+      mutate(contests);
+      assert.equal(matchTemplateContests(template, contests, free).ok, false, `variant ${i}`);
+    });
+  });
+});

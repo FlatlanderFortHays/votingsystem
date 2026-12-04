@@ -3,6 +3,8 @@
 // and their foreign keys and CHECKs refuse rows that do not belong to a known election, a known
 // admin, a configured-format trustee id or a canonical key. 0303_election_ballot_options (Phase 4a):
 // the create request's choice of optional ballot options, one append-only row per election.
+// 0304 (Phase 5a): each election's name and team names, and who started each demo year, both
+// append-only and without PII.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -152,11 +154,17 @@ describe('federal schema (0301)', { skip: underHarness() ? false : 'run through 
       [electionId, json, T0],
     );
 
-  it('the federal migrations are 0300-0303, in order', async () => {
+  it('the federal migrations are 0300-0304, in order', async () => {
     const files = await listMigrations(FEDERAL_MIGRATION_DIRS);
     assert.deepEqual(
       files.filter((f) => f.number >= 300).map((f) => f.version),
-      ['0300_fingerprints', '0301_elections', '0302_admin_roles', '0303_election_ballot_options'],
+      [
+        '0300_fingerprints',
+        '0301_elections',
+        '0302_admin_roles',
+        '0303_election_ballot_options',
+        '0304_registration_year_and_labels',
+      ],
     );
   });
 
@@ -209,5 +217,119 @@ describe('federal schema (0301)', { skip: underHarness() ? false : 'run through 
       await expectCode(ballotOptions(notArray, 'phase4-options'), '23514');
     }
     await ballotOptions('[]', 'phase4-options');
+  });
+
+  // ---- 0304_registration_year_and_labels ----
+
+  const labels = (electionId: string, title: string, json = '[]') =>
+    app.query(
+      `INSERT INTO election_ballot_labels (election_id, title, option_labels, created_at)
+       VALUES ($1, $2, $3::jsonb, $4)`,
+      [electionId, title, json, T0],
+    );
+  // A demo year record row for the foreign key (written by the owner; the app path is tested in
+  // server-core's privileges test).
+  const yearRow = async (year: number): Promise<void> => {
+    const { rows } = await owner.query<{ seq: string }>(
+      'SELECT coalesce(max(seq), 0) + 1 AS seq FROM board_entries',
+    );
+    const seq = Number(rows[0]?.seq);
+    const prev = await owner.query<{ h: Buffer }>(
+      'SELECT entry_hash AS h FROM board_entries WHERE seq = $1',
+      [seq - 1],
+    );
+    await owner.query(
+      `INSERT INTO board_entries (seq, prev_hash, entry_type, body, entry_hash, sig)
+       VALUES ($1, $2, 'demo_year', '{}', $3, $4)`,
+      [seq, prev.rows[0]?.h ?? Buffer.alloc(32), randomBytes(32), Buffer.alloc(64)],
+    );
+    await owner.query(
+      `INSERT INTO demo_year_records (year, record, record_hash, signature, board_seq, applied_at)
+       VALUES ($1, $2::jsonb, $3, $4, $5, $6)`,
+      [
+        year,
+        JSON.stringify({ format: 'vs-demo-year/v1', year, at: T0 }),
+        randomBytes(32),
+        Buffer.alloc(64),
+        seq,
+        T0,
+      ],
+    );
+  };
+  const yearAction = (year: number, principalId = adminId) =>
+    app.query(
+      'INSERT INTO demo_year_actions (year, principal_id, created_at) VALUES ($1, $2, $3)',
+      [year, principalId, T0],
+    );
+
+  it('0304: no column of the new tables can hold PII', async () => {
+    const { rows } = await owner.query<{ table_name: string; column_name: string }>(
+      `SELECT table_name, column_name FROM information_schema.columns
+       WHERE table_schema = 'public'
+         AND table_name IN ('election_ballot_labels', 'demo_year_actions')
+       ORDER BY table_name, column_name`,
+    );
+    assert.deepEqual(
+      rows.map((r) => `${r.table_name}.${r.column_name}`),
+      [
+        'demo_year_actions.created_at',
+        'demo_year_actions.id',
+        'demo_year_actions.principal_id',
+        'demo_year_actions.year',
+        'election_ballot_labels.created_at',
+        'election_ballot_labels.election_id',
+        'election_ballot_labels.option_labels',
+        'election_ballot_labels.title',
+      ],
+    );
+    for (const r of rows) {
+      for (const word of PII_WORDS) {
+        assert.ok(!r.column_name.includes(word), `${r.table_name}.${r.column_name} (${word})`);
+      }
+    }
+  });
+
+  it('0304 election_ballot_labels: one row per known election, bounded title, JSON array', async () => {
+    await labels(
+      E,
+      '2027 Presidential Election',
+      '[{"contestId":"president","optionId":"team-a","label":"Red"}]',
+    );
+    await expectCode(labels(E, 'Again'), '23505');
+    await expectCode(labels('nope', 'x'), '23503');
+    await app.query(
+      "INSERT INTO election_state (election_id, state, updated_at) VALUES ('phase5-labels', 'DRAFT', $1)",
+      [T0],
+    );
+    await expectCode(labels('phase5-labels', ''), '23514');
+    await expectCode(labels('phase5-labels', 'x'.repeat(81)), '23514');
+    await expectCode(labels('phase5-labels', ' padded'), '23514');
+    await expectCode(labels('phase5-labels', 'ok', '{}'), '23514');
+    await labels('phase5-labels', 'x'.repeat(80));
+    for (const sql of [
+      "UPDATE election_ballot_labels SET title = 'x'",
+      'DELETE FROM election_ballot_labels',
+      'TRUNCATE election_ballot_labels',
+    ]) {
+      await expectCode(app.query(sql), '42501');
+      await expectCode(owner.query(sql), 'VS001');
+    }
+  });
+
+  it('0304 demo_year_actions: one per year, a known year and admin, append-only', async () => {
+    await expectCode(yearAction(2027), '23503'); // no such year record yet
+    await yearRow(2027);
+    await yearAction(2027);
+    await expectCode(yearAction(2027), '23505');
+    await yearRow(2028);
+    await expectCode(yearAction(2028, randomUUID()), '23503');
+    for (const sql of [
+      'UPDATE demo_year_actions SET created_at = created_at',
+      'DELETE FROM demo_year_actions',
+      'TRUNCATE demo_year_actions',
+    ]) {
+      await expectCode(app.query(sql), '42501');
+      await expectCode(owner.query(sql), 'VS001');
+    }
   });
 });

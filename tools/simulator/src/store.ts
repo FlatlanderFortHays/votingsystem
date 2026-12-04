@@ -3,10 +3,14 @@
 // each randomized election's popularity, and grants.json: how many registrar and admin accounts
 // visitors were given (counts only; hosting spec 4.4), and votes/<electionId>/<countyId>.json:
 // Simulate voting's turnout, selection, each voter's separate voting passkey (a secret) and
-// ground-truth tally counts (Phase 4b spec 6.2). The folder is 0700 and every file 0600, written
-// atomically (a temp file created with flag wx and mode 0600 in the same folder, then renamed);
-// it is gitignored and never printed. Errors name the path and the invalid fields only, never a
-// value, because the values are secrets.
+// ground-truth tally counts (Phase 4b spec 6.2). Phase 5a (spec 7.7): voters/<county>.json v2 keeps
+// each simulated voter's registrations per year (one login passkey across years: a renewal keeps
+// it), elections/<id>.json v2 adds the election's name, year and teams, and elections-index.json
+// lists every election the simulator made (never pruned). v1 files are read and converted, and
+// written back as v2 on the next write. The folder is 0700 and every file 0600, written atomically
+// (a temp file created with flag wx and mode 0600 in the same folder, then renamed); it is
+// gitignored and never printed. Errors name the path and the invalid fields only, never a value,
+// because the values are secrets.
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -14,6 +18,11 @@ import { z } from 'zod';
 import {
   B64u32Schema,
   CountSchema,
+  LEGACY_REGISTRATION_YEAR,
+  SimTeamSchema,
+  templateContests,
+  YearSchema,
+  type BallotTemplateContest,
   ElectionIdSchema,
   IsoTimestampSchema,
   MAX_OPTION_REFS,
@@ -33,8 +42,15 @@ import {
 import { PERSISTED_PASSKEY_FORMAT } from '@vs/virtual-authenticator';
 
 export const SIM_STATE_FORMAT = 'vs-sim-state/v1';
-export const SIM_VOTERS_FORMAT = 'vs-sim-voters/v1';
-export const SIM_ELECTION_FORMAT = 'vs-sim-election/v1';
+export const SIM_VOTERS_FORMAT = 'vs-sim-voters/v2';
+export const SIM_VOTERS_V1_FORMAT = 'vs-sim-voters/v1';
+export const SIM_ELECTION_FORMAT = 'vs-sim-election/v2';
+export const SIM_ELECTION_V1_FORMAT = 'vs-sim-election/v1';
+export const SIM_ELECTIONS_INDEX_FORMAT = 'vs-sim-elections-index/v1';
+/** At most this many registrations per simulated voter (the newest years kept). */
+export const SIM_MAX_REGISTRATIONS = 20;
+/** At most this many entries in elections-index.json (newest first). */
+export const SIM_INDEX_MAX = 100;
 export const SIM_GRANTS_FILE_FORMAT = 'vs-sim-grants/v1';
 export const SIM_ISSUED_CODES_FORMAT = 'vs-sim-issued-codes/v1';
 export const SIM_VOTES_FORMAT = 'vs-sim-votes/v1';
@@ -65,7 +81,8 @@ export const SimStateFileSchema = z.strictObject({
   registrars: z.record(TierIdSchema, SimActorSchema),
 });
 
-export const SimVoterStatusSchema = z.enum([
+/** v1 (before Phase 5a): one application per voter; 'enrolled' = registered with a passkey. */
+export const SimVoterStatusV1Schema = z.enum([
   'submitted',
   'pending_federal',
   'registered',
@@ -75,7 +92,7 @@ export const SimVoterStatusSchema = z.enum([
   'failed',
 ]);
 
-export const SimVoterSchema = z
+export const SimVoterV1Schema = z
   .strictObject({
     k: z
       .int()
@@ -84,7 +101,7 @@ export const SimVoterSchema = z
     identityIndex: z.int(), // SIM_VOTER_IDENTITY_OFFSET + k: the identity is derived, not stored
     applicationId: UuidSchema,
     statusToken: StatusTokenSchema,
-    status: SimVoterStatusSchema,
+    status: SimVoterStatusV1Schema,
     reason: ApplicationReasonSchema.nullable(),
     credential: PersistedCredentialSchema.nullable(),
     updatedAt: IsoTimestampSchema,
@@ -96,6 +113,62 @@ export const SimVoterSchema = z
   .refine((v) => (v.credential !== null) === (v.status === 'enrolled'), {
     path: ['credential'],
     message: 'a credential is stored exactly for an enrolled voter',
+  });
+
+export const SimVotersFileV1Schema = z
+  .strictObject({
+    format: z.literal(SIM_VOTERS_V1_FORMAT),
+    countyId: TierIdSchema,
+    voters: z.array(SimVoterV1Schema).max(SIM_MAX_VOTERS_PER_COUNTY),
+  })
+  .refine((f) => new Set(f.voters.map((v) => v.k)).size === f.voters.length, {
+    path: ['voters'],
+    message: 'duplicate voter number',
+  });
+
+/** One registration year of a simulated voter, as the county last reported it ('approved' is
+ *  recorded as 'pending_federal'; 'failed': a final refusal of the simulator's own request). */
+export const SimRegistrationStatusSchema = z.enum([
+  'submitted',
+  'pending_federal',
+  'registered',
+  'rejected',
+  'pending_review',
+  'failed',
+]);
+
+export const SimRegistrationSchema = z.strictObject({
+  year: YearSchema,
+  applicationId: UuidSchema,
+  statusToken: StatusTokenSchema, // SECRET
+  status: SimRegistrationStatusSchema,
+  reason: ApplicationReasonSchema.nullable(),
+  updatedAt: IsoTimestampSchema,
+});
+
+/**
+ * v2 (Phase 5a): a simulated voter is one person with one county account across years. Its login
+ * passkey (`credential`, SECRET) is kept from year to year: a renewal links the new year's
+ * registration to the same account at the county. `registrations` holds one entry per year,
+ * ascending, at most SIM_MAX_REGISTRATIONS (the oldest dropped).
+ */
+export const SimVoterSchema = z
+  .strictObject({
+    k: z
+      .int()
+      .min(0)
+      .max(SIM_MAX_VOTERS_PER_COUNTY - 1),
+    identityIndex: z.int(), // SIM_VOTER_IDENTITY_OFFSET + k: the identity is derived, not stored
+    credential: PersistedCredentialSchema.nullable(),
+    registrations: z.array(SimRegistrationSchema).min(1).max(SIM_MAX_REGISTRATIONS),
+  })
+  .refine((v) => v.identityIndex === SIM_VOTER_IDENTITY_OFFSET + v.k, {
+    path: ['identityIndex'],
+    message: 'identityIndex must be SIM_VOTER_IDENTITY_OFFSET + k',
+  })
+  .refine((v) => v.registrations.every((r, i, all) => i === 0 || all[i - 1]!.year < r.year), {
+    path: ['registrations'],
+    message: 'one registration per year, ascending',
   });
 
 export const SimVotersFileSchema = z
@@ -110,21 +183,52 @@ export const SimVotersFileSchema = z
   });
 
 const PercentSchema = z.number().min(0).max(100);
+const SimContestPopularitySchema = z.strictObject({
+  contestId: ContestIdSchema,
+  national: z.record(OptionIdSchema, PercentSchema),
+  counties: z.record(TierIdSchema, z.record(OptionIdSchema, PercentSchema)),
+});
+export const SimElectionFileV1Schema = z.strictObject({
+  format: z.literal(SIM_ELECTION_V1_FORMAT),
+  electionId: ElectionIdSchema,
+  createdAt: IsoTimestampSchema,
+  includeOptional: z.array(OptionRefSchema).max(MAX_OPTION_REFS),
+  contests: z.array(SimContestPopularitySchema).max(256),
+});
+/**
+ * elections/<id>.json v2 (Phase 5a): the popularity (SECRET from the tiers: no tier ever sees it)
+ * plus the election's name, year and teams (the headline contest, ballot order) as the simulator
+ * asked for them.
+ */
 export const SimElectionFileSchema = z.strictObject({
   format: z.literal(SIM_ELECTION_FORMAT),
   electionId: ElectionIdSchema,
   createdAt: IsoTimestampSchema,
+  title: z.string().min(1).max(120),
+  year: YearSchema,
+  teams: z.array(SimTeamSchema).min(1).max(32),
   includeOptional: z.array(OptionRefSchema).max(MAX_OPTION_REFS),
-  contests: z
-    .array(
-      z.strictObject({
-        contestId: ContestIdSchema,
-        national: z.record(OptionIdSchema, PercentSchema),
-        counties: z.record(TierIdSchema, z.record(OptionIdSchema, PercentSchema)),
-      }),
-    )
-    .max(256),
+  contests: z.array(SimContestPopularitySchema).max(256),
 });
+
+/** One entry of elections-index.json: what the status shows about an election (no popularity). */
+export const SimIndexEntrySchema = z.strictObject({
+  electionId: ElectionIdSchema,
+  createdAt: IsoTimestampSchema,
+  title: z.string().min(1).max(120),
+  year: YearSchema,
+  teams: z.array(SimTeamSchema).min(1).max(32),
+  includeOptional: z.array(OptionRefSchema).max(MAX_OPTION_REFS), // for the frozen v4 status
+});
+export const SimElectionsIndexFileSchema = z
+  .strictObject({
+    format: z.literal(SIM_ELECTIONS_INDEX_FORMAT),
+    elections: z.array(SimIndexEntrySchema).max(SIM_INDEX_MAX),
+  })
+  .refine((f) => new Set(f.elections.map((e) => e.electionId)).size === f.elections.length, {
+    path: ['elections'],
+    message: 'duplicate election id',
+  });
 
 /**
  * sim-data/grants.json (hosting spec 4.4): how many registrar and admin accounts visitors were
@@ -224,10 +328,17 @@ export type SimVoteEntry = z.infer<typeof SimVoteEntrySchema>;
 export type SimVotesFile = z.infer<typeof SimVotesFileSchema>;
 export type SimActorFile = z.infer<typeof SimActorSchema>;
 export type SimStateFile = z.infer<typeof SimStateFileSchema>;
-export type SimVoterStatus = z.infer<typeof SimVoterStatusSchema>;
+export type SimVoterStatusV1 = z.infer<typeof SimVoterStatusV1Schema>;
+export type SimVoterV1 = z.infer<typeof SimVoterV1Schema>;
+export type SimVotersFileV1 = z.infer<typeof SimVotersFileV1Schema>;
+export type SimRegistrationStatus = z.infer<typeof SimRegistrationStatusSchema>;
+export type SimRegistration = z.infer<typeof SimRegistrationSchema>;
 export type SimVoter = z.infer<typeof SimVoterSchema>;
 export type SimVotersFile = z.infer<typeof SimVotersFileSchema>;
+export type SimElectionFileV1 = z.infer<typeof SimElectionFileV1Schema>;
 export type SimElectionFile = z.infer<typeof SimElectionFileSchema>;
+export type SimIndexEntry = z.infer<typeof SimIndexEntrySchema>;
+export type SimElectionsIndexFile = z.infer<typeof SimElectionsIndexFileSchema>;
 export type SimGrantsFile = z.infer<typeof SimGrantsFileSchema>;
 export type SimIssuedCodesFile = z.infer<typeof SimIssuedCodesFileSchema>;
 
@@ -288,8 +399,8 @@ export async function writeJsonAtomic(path: string, value: unknown): Promise<voi
   if (process.platform !== 'win32') await chmod(path, SIM_FILE_MODE);
 }
 
-/** Reads and validates one file; null when it does not exist. Never echoes its contents. */
-export async function readJsonFile<T>(path: string, schema: z.ZodType<T>): Promise<T | null> {
+/** Reads one file as JSON; null when it does not exist. Never echoes its contents. */
+async function readJsonRaw(path: string): Promise<{ json: unknown } | null> {
   let text: string;
   try {
     text = await readFile(path, 'utf8');
@@ -300,13 +411,16 @@ export async function readJsonFile<T>(path: string, schema: z.ZodType<T>): Promi
       `cannot read sim-data file ${path} (${errnoText(error)})`,
     );
   }
-  let json: unknown;
   try {
-    json = JSON.parse(text) as unknown;
+    return { json: JSON.parse(text) as unknown };
   } catch {
     // The parser's message quotes the input: never pass it on.
     throw new SimDataError('sim_data_invalid', `sim-data file ${path} is not valid JSON`);
   }
+}
+
+/** Validates a file's JSON; the error names the path and the invalid fields only. */
+function validate<T>(path: string, schema: z.ZodType<T>, json: unknown): T {
   const result = schema.safeParse(json);
   if (!result.success) {
     throw new SimDataError(
@@ -315,6 +429,115 @@ export async function readJsonFile<T>(path: string, schema: z.ZodType<T>): Promi
     );
   }
   return result.data;
+}
+
+/** Reads and validates one file; null when it does not exist. Never echoes its contents. */
+export async function readJsonFile<T>(path: string, schema: z.ZodType<T>): Promise<T | null> {
+  const raw = await readJsonRaw(path);
+  return raw === null ? null : validate(path, schema, raw.json);
+}
+
+/** The `format` field of a file's JSON, or null. */
+function formatOf(json: unknown): unknown {
+  return typeof json === 'object' && json !== null && 'format' in json
+    ? (json as { format: unknown }).format
+    : null;
+}
+
+/** A v1 voter as v2: one registration for 2026 ('enrolled' -> 'registered'), the passkey kept. */
+export function voterFromV1(v: SimVoterV1): SimVoter {
+  return {
+    k: v.k,
+    identityIndex: v.identityIndex,
+    credential: v.credential,
+    registrations: [
+      {
+        year: LEGACY_REGISTRATION_YEAR,
+        applicationId: v.applicationId,
+        statusToken: v.statusToken,
+        status: v.status === 'enrolled' ? 'registered' : v.status,
+        reason: v.reason,
+        updatedAt: v.updatedAt,
+      },
+    ],
+  };
+}
+
+/** The ballot template a v1 election file is read against (its name and team names). */
+export interface LegacyTemplate {
+  title: string;
+  contests: readonly BallotTemplateContest[];
+}
+
+/**
+ * A v1 election file as v2: the template's name, year 2026, and the headline (first) contest's
+ * template labels for the options on its ballot. Without a template (some tests): the name
+ * 'Simulated election' and the first popularity contest's option ids as labels.
+ */
+export function electionFromV1(
+  f: SimElectionFileV1,
+  template: LegacyTemplate | null,
+): SimElectionFile {
+  let title = 'Simulated election';
+  let teams: { optionId: string; label: string }[] = [];
+  if (template !== null) {
+    title = template.title;
+    try {
+      const headline = templateContests(template.contests, f.includeOptional)[0];
+      teams = (headline?.options ?? []).map((o) => ({ optionId: o.optionId, label: o.label }));
+    } catch {
+      teams = [];
+    }
+  }
+  if (teams.length === 0) {
+    teams = Object.keys(f.contests[0]?.national ?? {}).map((id) => ({ optionId: id, label: id }));
+  }
+  if (teams.length === 0) teams = [{ optionId: 'unknown', label: 'unknown' }];
+  return {
+    format: SIM_ELECTION_FORMAT,
+    electionId: f.electionId,
+    createdAt: f.createdAt,
+    title,
+    year: LEGACY_REGISTRATION_YEAR,
+    teams,
+    includeOptional: f.includeOptional,
+    contests: f.contests,
+  };
+}
+
+/** An election file's index entry. */
+export function indexEntryOf(f: SimElectionFile): SimIndexEntry {
+  return {
+    electionId: f.electionId,
+    createdAt: f.createdAt,
+    title: f.title,
+    year: f.year,
+    teams: structuredClone(f.teams),
+    includeOptional: structuredClone(f.includeOptional),
+  };
+}
+
+/** Newest createdAt first, then electionId descending (the listing order everywhere). */
+export function newestFirst<T extends { createdAt: string; electionId: string }>(
+  a: T,
+  b: T,
+): number {
+  return a.createdAt === b.createdAt
+    ? b.electionId.localeCompare(a.electionId)
+    : b.createdAt.localeCompare(a.createdAt);
+}
+
+/** The voter's registration for `year`, or null. */
+export function registrationFor(voter: SimVoter, year: number): SimRegistration | null {
+  return voter.registrations.find((r) => r.year === year) ?? null;
+}
+
+/** Adds or replaces the registration of `reg.year` (ascending; the oldest dropped beyond the cap). */
+export function putRegistration(voter: SimVoter, reg: SimRegistration): void {
+  const rest = voter.registrations.filter((r) => r.year !== reg.year);
+  rest.push(reg);
+  rest.sort((a, b) => a.year - b.year);
+  voter.registrations = rest.slice(-SIM_MAX_REGISTRATIONS);
 }
 
 async function ensurePrivateDir(dir: string): Promise<void> {
@@ -326,9 +549,12 @@ async function ensurePrivateDir(dir: string): Promise<void> {
 export class SimStore {
   readonly dir: string;
   readonly #queues = new Map<string, Promise<void>>();
+  readonly #template: LegacyTemplate | null;
 
-  constructor(dir: string) {
+  /** `template`: the config's ballot template, to read v1 election files (their name and teams). */
+  constructor(dir: string, template: LegacyTemplate | null = null) {
     this.dir = dir;
+    this.#template = template;
   }
 
   get statePath(): string {
@@ -345,6 +571,9 @@ export class SimStore {
   }
   get issuedCodesPath(): string {
     return join(this.dir, 'issued-codes.json');
+  }
+  get indexPath(): string {
+    return join(this.dir, 'elections-index.json');
   }
   /** sim-data/votes/<electionId>/ (0700): Simulate voting's files of one election. */
   votesDir(electionId: string): string {
@@ -402,9 +631,23 @@ export class SimStore {
     return fresh;
   }
 
+  /** One county's voters (a v1 file is converted to v2; written as v2 on the next write). */
   async readVoters(countyId: string): Promise<SimVotersFile | null> {
-    const file = await readJsonFile(this.votersPath(countyId), SimVotersFileSchema);
-    if (file !== null && file.countyId !== countyId) {
+    const path = this.votersPath(countyId);
+    const raw = await readJsonRaw(path);
+    if (raw === null) return null;
+    let file: SimVotersFile;
+    if (formatOf(raw.json) === SIM_VOTERS_V1_FORMAT) {
+      const v1 = validate(path, SimVotersFileV1Schema, raw.json);
+      file = {
+        format: SIM_VOTERS_FORMAT,
+        countyId: v1.countyId,
+        voters: v1.voters.map(voterFromV1),
+      };
+    } else {
+      file = validate(path, SimVotersFileSchema, raw.json);
+    }
+    if (file.countyId !== countyId) {
       throw new SimDataError(
         'sim_data_invalid',
         `sim-data file ${this.votersPath(countyId)} is invalid (fields: countyId)`,
@@ -417,13 +660,20 @@ export class SimStore {
     const file: SimVotersFile = {
       format: SIM_VOTERS_FORMAT,
       countyId,
-      voters: [...voters].sort((a, b) => a.k - b.k).map((v) => ({ ...v })),
+      voters: [...voters].sort((a, b) => a.k - b.k).map((v) => structuredClone(v)),
     };
     return this.#write(this.votersPath(countyId), SimVotersFileSchema.parse(file));
   }
 
-  readElection(electionId: string): Promise<SimElectionFile | null> {
-    return readJsonFile(this.electionPath(electionId), SimElectionFileSchema);
+  /** One election file (a v1 file is converted: the template's name, 2026, template labels). */
+  async readElection(electionId: string): Promise<SimElectionFile | null> {
+    const path = this.electionPath(electionId);
+    const raw = await readJsonRaw(path);
+    if (raw === null) return null;
+    if (formatOf(raw.json) === SIM_ELECTION_V1_FORMAT) {
+      return electionFromV1(validate(path, SimElectionFileV1Schema, raw.json), this.#template);
+    }
+    return validate(path, SimElectionFileSchema, raw.json);
   }
   writeElection(file: SimElectionFile): Promise<void> {
     return this.#write(this.electionPath(file.electionId), SimElectionFileSchema.parse(file));
@@ -489,6 +739,42 @@ export class SimStore {
     return this.#write(this.issuedCodesPath, SimIssuedCodesFileSchema.parse(file));
   }
 
+  readIndex(): Promise<SimElectionsIndexFile | null> {
+    return readJsonFile(this.indexPath, SimElectionsIndexFileSchema);
+  }
+  /** Writes the index: newest first, one entry per election id, at most SIM_INDEX_MAX. */
+  writeIndex(entries: readonly SimIndexEntry[]): Promise<void> {
+    const seen = new Set<string>();
+    const elections = [...entries]
+      .sort(newestFirst)
+      .filter((e) => {
+        if (seen.has(e.electionId)) return false;
+        seen.add(e.electionId);
+        return true;
+      })
+      .slice(0, SIM_INDEX_MAX)
+      .map((e) => structuredClone(e));
+    return this.#write(
+      this.indexPath,
+      SimElectionsIndexFileSchema.parse({ format: SIM_ELECTIONS_INDEX_FORMAT, elections }),
+    );
+  }
+  /**
+   * The index (newest first). Built from the election files when it is missing, and written then.
+   * It is never pruned: public-mode pruning removes election files, votes folders and trustee
+   * folders only.
+   */
+  async loadIndex(): Promise<SimIndexEntry[]> {
+    const file = await this.readIndex();
+    if (file !== null) return file.elections;
+    const built = (await this.listElections()).map(indexEntryOf).slice(0, SIM_INDEX_MAX);
+    if (built.length > 0) {
+      await ensurePrivateDir(this.dir);
+      await this.writeIndex(built);
+    }
+    return built;
+  }
+
   /** Every election file, newest createdAt first. */
   async listElections(): Promise<SimElectionFile[]> {
     let names: string[];
@@ -506,11 +792,7 @@ export class SimStore {
       const file = await this.readElection(id);
       if (file !== null) out.push(file);
     }
-    return out.sort((a, b) =>
-      a.createdAt === b.createdAt
-        ? b.electionId.localeCompare(a.electionId)
-        : b.createdAt.localeCompare(a.createdAt),
-    );
+    return out.sort(newestFirst);
   }
 
   /** Resolves once every queued write has settled. */

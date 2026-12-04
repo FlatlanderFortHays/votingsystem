@@ -319,6 +319,8 @@ describe(
           false,
         );
         assert.deepEqual(result.followers.open, result.followers.total);
+        // Phase 5a: the new election closed the previous one (local mode too).
+        assert.equal((await federalDetail(electionIds[0] ?? '')).state, 'CLOSED');
       },
     );
 
@@ -385,6 +387,19 @@ describe(
         assert.equal(res.status, 201, JSON.stringify(res.body));
         const manual = ApplicationCreatedSchema.parse(res.body);
         statusTokens.push(manual.statusToken);
+
+        // The wizard's DMV check-in (Phase 5a): the pass approves it at once.
+        const checkedIn = await fetch(`${base}/sim/check-in`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+          body: JSON.stringify({
+            countyId: 'pine',
+            applicationId: manual.applicationId,
+            statusToken: manual.statusToken,
+          }),
+        });
+        assert.equal(checkedIn.status, 200);
+        assert.equal(((await checkedIn.json()) as { checkedIn: boolean }).checkedIn, true);
 
         // This simulator runs without the loop (autoApprove off): passes by hand.
         const pass = await sim.runApprovalPass();
@@ -641,7 +656,7 @@ describe(
         );
         const layout = layoutOfCounty(c.cfg, countyId);
         for (const v of file.voters) {
-          forbidden.push(v.statusToken);
+          for (const r of v.registrations) forbidden.push(r.statusToken);
           if (v.credential !== null) forbidden.push(v.credential.secretKey);
           const id = simulatedVoterIdentity(layout, countyId, v.k);
           // The long identity values (short digit strings could occur in a UUID by chance).

@@ -16,6 +16,7 @@ import {
 import {
   ApplicationCreatedSchema,
   ApplicationStatusViewSchema,
+  calendarYear,
   BoardPageSchema,
   LoginOptionsResponseSchema,
   LoginVerifyResponseSchema,
@@ -337,7 +338,7 @@ describe(
       assert.equal(fps[0]?.status, 'clear');
       assert.equal(
         hex(fps[0]?.fp ?? Buffer.alloc(0)),
-        hex(computeFingerprint(c.statesKey(), identity)),
+        hex(computeFingerprint(c.statesKey(), identity, calendarYear(c.clock.now()))),
       );
 
       // A second passkey through the session flow: excludeCredentials lists the first one.
@@ -590,6 +591,7 @@ describe(
         countyId: 'pine',
         applicationId: '00000000-0000-4000-8000-000000000001',
         identity,
+        registrationYear: calendarYear(c.clock.now()),
       };
 
       // Unsigned -> 401.
@@ -623,6 +625,7 @@ describe(
         statewideId: 'ABCD-EFGH-JKMN-PQRS',
         fp: bytesToB64u(new Uint8Array(32).fill(7)),
         keyCheck: bytesToB64u(new Uint8Array(32).fill(8)),
+        registrationYear: calendarYear(c.clock.now()),
       };
       // A state may only send its own fingerprints.
       const mismatch = await c.signedRequest(aurora, 'federal', 'POST', '/fingerprints', {

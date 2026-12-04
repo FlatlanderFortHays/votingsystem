@@ -55,9 +55,9 @@ const API_MESSAGES: Record<string, string> = {
     'The federal tier does not know one of the chosen optional ballot options. Reload the page.',
   // hosted demo bounds (hosting spec 3.5, 3.6)
   election_limit:
-    'This demo already holds the most elections it allows (elections made on the website have a ' +
-    'smaller share; Randomize election under Manage Election, Dev options keeps its own). The ' +
-    'operator can reset the demo.',
+    'This demo already holds the most elections it allows (elections made on the Election admin ' +
+    'page have a smaller share; the simulated elections keep their own). The operator can reset ' +
+    'the demo.',
   reserved_election_id:
     'Election ids starting with "sim-" belong to the simulator on this demo. Choose another id.',
   application_limit:
@@ -84,6 +84,33 @@ const API_MESSAGES: Record<string, string> = {
   grants_unavailable: 'This simulator cannot create registrar or admin accounts.',
   tier_unavailable:
     'The county server could not be reached to check your application. Try again in a moment.',
+  // Phase 5a: registration per year, the demo year, editable elections
+  year_not_current:
+    'This server has not reached the new year yet (it picks up "Start next year" within a few ' +
+    'seconds). Try again in a moment.',
+  registration_year_passed:
+    'That registration year has ended: the demo moved on to a new year. Register for the new year.',
+  no_registration:
+    'No registration of this county for this year matches these details. Check them, or register ' +
+    'for this year first.',
+  held_for_review:
+    'This registration is held for review, so the simulated registrar cannot recover its passkey.',
+  not_submitted: 'This application was already decided. Start again.',
+  not_ready:
+    'The simulated registrar is not signed in to this county yet. Try again in a minute, or ask ' +
+    'a county registrar.',
+  year_changed: 'The demo moved to another year while this ran. Press the button again.',
+  demo_year_disabled: 'Start next year is a demo feature and is off on this server.',
+  demo_year_not_next:
+    'The demo is already in another year (someone else may have pressed Start next year). Refresh ' +
+    'and try again.',
+  demo_year_limit: 'The demo cannot move more than five years past the calendar year.',
+  election_open: 'Close the open election first.',
+  election_year_passed: 'This election belongs to a year that has ended, so it can no longer open.',
+  unknown_option_label: 'One of the team names is for an option that is not on this ballot.',
+  duplicate_label: 'Two teams have the same name. Every team needs its own name.',
+  invalid_labels: "The team names no longer fit the site's ballot template. Create a new election.",
+  no_open_election: 'There is no open simulator election to do this in.',
   // the hosted demo's front proxy (hosting spec 2.5)
   method_not_allowed: 'The server does not accept this kind of request.',
   payload_too_large: 'The request was too large.',
@@ -91,8 +118,8 @@ const API_MESSAGES: Record<string, string> = {
   upstream_unavailable: 'The demo server behind the website is not answering. Try again soon.',
   upstream_timeout: 'The demo server took too long to answer. Try again in a moment.',
   sim_unavailable:
-    'The demo runs without its simulator right now, so the Dev options under Manage Election are ' +
-    'off.',
+    'The demo runs without its simulator right now, so the simulated elections and the simulated ' +
+    'registrar are off.',
   busy: 'The demo server is busy. Try again in a moment.',
   request_timeout: 'The request took too long to arrive. Check your connection and try again.',
   storage_full:
@@ -210,6 +237,8 @@ export const REASON_TEXT: Record<ApplicationReason, string> = {
   cross_state_match:
     'The federal duplicate check found the same person registered in another state (or another ' +
     'registration). Both registrations are held for review.',
+  registration_year_passed:
+    'The registration year ended before this application was decided: register for the new year.',
 };
 
 export function reasonText(reason: ApplicationReason | null): string | null {

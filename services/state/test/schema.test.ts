@@ -1,5 +1,6 @@
 // 0200_registry: the DMV is read-only for the app role, registrations keep their PII fixed, and
-// registry_events is append-only.
+// registry_events is append-only. 0201_registration_year (Phase 5a): a licence number is unique per
+// year, not forever; the app role can never change a registration's year.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -46,6 +47,7 @@ describe('state schema (0200)', { skip: underHarness() ? false : 'run through np
       status: 'pending_federal',
       created_at: T0,
       updated_at: T0,
+      registration_year: 2026,
       ...over,
     };
     const cols = Object.keys(row);
@@ -130,6 +132,7 @@ describe('state schema (0200)', { skip: underHarness() ? false : 'run through np
       'UPDATE registrations SET fp = fp',
       'UPDATE registrations SET name_key = name_key',
       "UPDATE registrations SET county_id = 'cedar'",
+      'UPDATE registrations SET registration_year = 2027',
       'UPDATE registrations SET statewide_id = statewide_id',
       "UPDATE registry_events SET status = 'registered'",
       'DELETE FROM registrations',
@@ -167,5 +170,19 @@ describe('state schema (0200)', { skip: underHarness() ? false : 'run through np
     await expectCode(register({ application_id: appId, licence_number: 'AU02000002' }), '23505');
     await register({ licence_number: 'AU02000003' });
     await expectCode(register({ licence_number: 'AU02000003' }), '23505');
+    // 0201: unique per year; the next year the same licence registers again (a new statewide id).
+    await register({ licence_number: 'AU02000003', registration_year: 2027 });
+    await expectCode(register({ licence_number: 'AU02000003', registration_year: 2027 }), '23505');
+    await expectCode(register({ registration_year: null }), '23502');
+    await expectCode(register({ registration_year: 1999 }), '23514');
+    const { rows } = await owner.query<{ column_default: string | null }>(
+      `SELECT column_default FROM information_schema.columns
+       WHERE table_name = 'registrations' AND column_name = 'registration_year'`,
+    );
+    assert.deepEqual(rows, [{ column_default: null }]);
+    const idx = await owner.query<{ indexdef: string }>(
+      "SELECT indexdef FROM pg_indexes WHERE indexname = 'registrations_by_name_dob'",
+    );
+    assert.match(idx.rows[0]?.indexdef ?? '', /\(registration_year, name_key, date_of_birth\)/);
   });
 });

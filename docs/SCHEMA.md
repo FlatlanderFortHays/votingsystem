@@ -21,8 +21,8 @@ shares, database passwords) are never in this repository.
 - **Least privilege.** The app role gets only the privileges listed under each table. Where it may
   `UPDATE`, it is usually limited to named columns (the "App role may change" column). It cannot
   create, alter or drop anything, or switch off a trigger.
-- **Append-only history.** Triggers refuse every `UPDATE`, `DELETE` and `TRUNCATE` on 11 tables (SQLSTATE `VS001`):
-  `board_entries`, `ballots`, `election_records`, `election_manifests`, `spoiled_ballots`, `application_events`, `registry_events`, `fingerprint_flags`, `election_trustee_keys`, `election_admin_actions`, `election_ballot_options`.
+- **Append-only history.** Triggers refuse every `UPDATE`, `DELETE` and `TRUNCATE` on 14 tables (SQLSTATE `VS001`):
+  `board_entries`, `ballots`, `election_records`, `election_manifests`, `spoiled_ballots`, `demo_year_records`, `application_events`, `registry_events`, `fingerprint_flags`, `election_trustee_keys`, `election_admin_actions`, `election_ballot_options`, `election_ballot_labels`, `demo_year_actions`.
 - **The database checks the chains itself.** A board entry must extend the hash chain (`VS002`),
   and an election step must follow the one before it (`VS003`).
 - **No usable secrets at rest.** Enrollment codes, session tokens and application status tokens
@@ -61,6 +61,7 @@ can be recomputed, and the three tiers compare their copies (THREAT_MODEL S03).
 | [`election_manifests`](#election_manifests) | yes | yes | yes | The election's manifest signed by federal: the ballot, the trustees' public keys, the joint encryption key and the tier keys (DESIGN §7). |
 | [`roster_keys`](#roster_keys) | yes | yes | yes | The roster (DESIGN §10.1): the public key of each voting passkey under its anonymous alias, per election and county, at all three tiers that hold the county. |
 | [`spoiled_ballots`](#spoiled_ballots) | yes | yes | yes | Tracking codes of ballots the voter audited (spoiled) instead of casting (DESIGN §8.5), with their board entry. |
+| [`demo_year_records`](#demo_year_records) | yes | yes | yes | Federal's signed records that move the demo to a later year (Start next year, Phase 5a), at every tier, each with this tier's `demo_year` board entry. |
 | [`applications`](#applications) | yes |  |  | Voter registration applications. |
 | [`application_events`](#application_events) | yes |  |  | The county's audit trail: every application status change and every registrar action on a voter's credentials (enrollment code issued, passkey recovery), with the registrar's id. |
 | [`sync_cursors`](#sync_cursors) | yes | yes |  | How far this tier has read a peer's event feed: a county reads its state's `registry_events`, a state reads federal's `fingerprint_flags`. |
@@ -69,12 +70,14 @@ can be recomputed, and the three tiers compare their copies (THREAT_MODEL S03).
 | [`dmv_records`](#dmv_records) |  | yes |  | The state's simulated DMV, which the state checks applications against. |
 | [`registrations`](#registrations) |  | yes |  | The state's authoritative voter registry, with each voter's statewide id. |
 | [`registry_events`](#registry_events) |  | yes |  | Every status a registration takes, in order. |
-| [`fingerprints`](#fingerprints) |  |  | yes | Federal's cross-state duplicate check: one keyed fingerprint per state registration, with the state and statewide id. |
+| [`fingerprints`](#fingerprints) |  |  | yes | Federal's cross-state duplicate check: one keyed fingerprint per state registration, with the state, statewide id and registration year. |
 | [`fingerprint_flags`](#fingerprint_flags) |  |  | yes | Registrations whose fingerprint matched another state's. |
 | [`states_key_check`](#states_key_check) |  |  | yes | One row pinning which K_states the states use: an HMAC of a fixed public string, which reveals nothing about the key. |
 | [`election_trustee_keys`](#election_trustee_keys) |  |  | yes | Each trustee's public key for an election, with its proof of knowledge: a zero-knowledge proof that the trustee holds the matching secret. |
 | [`election_admin_actions`](#election_admin_actions) |  |  | yes | Federal's audit trail: every election admin action with the admin's id. |
 | [`election_ballot_options`](#election_ballot_options) |  |  | yes | Which optional ballot options (for example Team C) an election includes. |
+| [`election_ballot_labels`](#election_ballot_labels) |  |  | yes | Each election's name and team names, chosen when it was created (Phase 5a): `title`, and `option_labels` with every option on its ballot as `{ contestId, optionId, label }`. |
+| [`demo_year_actions`](#demo_year_actions) |  |  | yes | Federal only: which election admin started which demo year (Phase 5a). |
 
 ## Roles and connections
 
@@ -169,6 +172,25 @@ BEGIN
   IF expected IS NULL OR NEW.prev_hash <> expected THEN
     RAISE EXCEPTION 'vs: board entry % does not extend the chain', NEW.seq
       USING ERRCODE = 'VS002';
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+```
+
+### `vs_demo_year_forward_only`
+
+Refuses a demo year record unless its year is after every stored one (SQLSTATE `VS006`), so the demo year only moves forward. It fires for the owner role too.
+
+```sql
+CREATE OR REPLACE FUNCTION vs_demo_year_forward_only()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+  IF EXISTS (SELECT 1 FROM demo_year_records WHERE year >= NEW.year) THEN
+    RAISE EXCEPTION 'vs: demo year % is not after the newest stored year', NEW.year
+      USING ERRCODE = 'VS006';
   END IF;
   RETURN NEW;
 END;
@@ -326,6 +348,7 @@ What protects it:
 - Holds no personal data: aliases and ids, never names.
 - The database refuses an entry that does not extend the chain (`VS002`), even if the application's lock were bypassed.
 - Anyone can recompute every hash and signature (`verifyChain`), so an edit made by someone with full database access is still detected (THREAT_MODEL S03).
+- Twelve entry types (a CHECK); `demo_year` (Phase 5a) carries federal's signed "Start next year" record word for word.
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -342,7 +365,7 @@ Constraints:
 - `board_entries_pkey`: `PRIMARY KEY (seq)`
 - `board_entries_entry_hash_key`: `UNIQUE (entry_hash)`
 - `board_entries_entry_hash_check`: `CHECK (octet_length(entry_hash) = 32)`
-- `board_entries_entry_type_check`: `CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text]))`
+- `board_entries_entry_type_check`: `CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text, 'demo_year'::text]))`
 - `board_entries_prev_hash_check`: `CHECK (octet_length(prev_hash) = 32)`
 - `board_entries_seq_check`: `CHECK (seq >= 1)`
 - `board_entries_sig_check`: `CHECK (octet_length(sig) = 64)`
@@ -972,9 +995,52 @@ Privileges:
 
 - `GRANT SELECT, INSERT ON spoiled_ballots TO vote_app`
 
+### `demo_year_records`
+
+Federal's signed records that move the demo to a later year (Start next year, Phase 5a), at every tier, each with this tier's `demo_year` board entry.
+
+**Where:** every tier. **Append-only:** yes, enforced by triggers (`VS001`).
+
+What protects it:
+
+- Stored only after the signature is verified against the pinned federal key.
+- Forward only: a record for a year that is not after every stored one is refused (`VS006`).
+- Append-only (`VS001`).
+- Ignored while `DEMO_YEAR_ENABLED` is off at this tier: its current year is then the calendar year.
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `year` | `integer` | yes |  |  |
+| `record` | `jsonb` | yes |  |  |
+| `record_hash` | `bytea` | yes |  |  |
+| `signature` | `bytea` | yes |  |  |
+| `board_seq` | `bigint` | yes |  |  |
+| `applied_at` | `timestamp with time zone` | yes |  |  |
+
+Constraints:
+
+- `demo_year_records_pkey`: `PRIMARY KEY (year)`
+- `demo_year_records_board_seq_key`: `UNIQUE (board_seq)`
+- `demo_year_records_record_hash_key`: `UNIQUE (record_hash)`
+- `demo_year_records_board_seq_fkey`: `FOREIGN KEY (board_seq) REFERENCES board_entries(seq)`
+- `demo_year_records_check`: `CHECK ((record ->> 'format'::text) = 'vs-demo-year/v1'::text AND (record ->> 'year'::text) = year::text)`
+- `demo_year_records_record_hash_check`: `CHECK (octet_length(record_hash) = 32)`
+- `demo_year_records_signature_check`: `CHECK (octet_length(signature) = 64)`
+- `demo_year_records_year_check`: `CHECK (year >= 2000 AND year <= 2100)`
+
+Triggers:
+
+- `CREATE TRIGGER demo_year_records_append_only BEFORE DELETE OR UPDATE ON demo_year_records FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER demo_year_records_forward_only BEFORE INSERT ON demo_year_records FOR EACH ROW EXECUTE FUNCTION vs_demo_year_forward_only()`
+- `CREATE TRIGGER demo_year_records_no_truncate BEFORE TRUNCATE ON demo_year_records FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT ON demo_year_records TO vote_app`
+
 ### `applications`
 
-Voter registration applications. This is where personal data lives: name, date of birth, address, licence number and last four SSN digits (all fictional in this project).
+Voter registration applications. This is where personal data lives: name, date of birth, address, licence number and last four SSN digits (all fictional in this project). Registration is per year (`registration_year`, Phase 5a): a voter applies again every year, and a renewal links the new year's row to the same account (principal) and passkeys, so one account holds at most one application per year.
 
 **Where:** county databases only. **Append-only:** no.
 
@@ -982,8 +1048,9 @@ What protects it:
 
 - Personal data stays at the county and its state: it never reaches the board or federal.
 - The applicant's status token is stored only as a hash (`status_token_hash`).
-- The app role can update only the decision fields, never the applicant's identity.
+- The app role can update only the decision fields, never the applicant's identity or the application's year.
 - CHECKs tie every status to the reasons it allows, so a row cannot claim an impossible state.
+- Rows of past years are kept, marked by year; nothing is purged.
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -1006,21 +1073,23 @@ What protects it:
 | `decided_by` | `uuid` |  |  | yes |
 | `statewide_id` | `text` |  |  | yes |
 | `principal_id` | `uuid` |  |  | yes |
+| `registration_year` | `integer` | yes |  |  |
 
 Constraints:
 
 - `applications_pkey`: `PRIMARY KEY (id)`
-- `applications_principal_id_key`: `UNIQUE (principal_id)`
+- `applications_principal_year_key`: `UNIQUE (principal_id, registration_year)`
 - `applications_status_token_hash_key`: `UNIQUE (status_token_hash)`
 - `applications_decided_by_fkey`: `FOREIGN KEY (decided_by) REFERENCES principals(id)`
 - `applications_principal_id_fkey`: `FOREIGN KEY (principal_id) REFERENCES principals(id)`
-- `applications_check`: `CHECK ((status = ANY (ARRAY['submitted'::text, 'approved'::text, 'pending_federal'::text, 'registered'::text])) AND reason IS NULL OR status = 'rejected'::text AND reason IS NOT NULL AND (reason = ANY (ARRAY['identity_not_verified'::text, 'not_eligible'::text, 'duplicate_application'::text, 'other'::text, 'dmv_no_match'::text, 'already_registered'::text])) OR status = 'pending_review'::text AND reason IS NOT NULL AND (reason = ANY (ARRAY['same_name_and_dob'::text, 'cross_state_match'::text])))`
+- `applications_check`: `CHECK ((status = ANY (ARRAY['submitted'::text, 'approved'::text, 'pending_federal'::text, 'registered'::text])) AND reason IS NULL OR status = 'rejected'::text AND reason IS NOT NULL AND (reason = ANY (ARRAY['identity_not_verified'::text, 'not_eligible'::text, 'duplicate_application'::text, 'other'::text, 'dmv_no_match'::text, 'already_registered'::text, 'registration_year_passed'::text])) OR status = 'pending_review'::text AND reason IS NOT NULL AND (reason = ANY (ARRAY['same_name_and_dob'::text, 'cross_state_match'::text])))`
 - `applications_check1`: `CHECK (statewide_id IS NOT NULL OR (status = ANY (ARRAY['submitted'::text, 'rejected'::text, 'approved'::text])))`
 - `applications_check2`: `CHECK (principal_id IS NULL OR (status = ANY (ARRAY['registered'::text, 'pending_review'::text])))`
 - `applications_check3`: `CHECK ((decided_at IS NULL) = (status = 'submitted'::text))`
 - `applications_county_id_check`: `CHECK (county_id ~ '^[a-z][a-z0-9-]{0,31}$'::text)`
 - `applications_licence_number_check`: `CHECK (licence_number ~ '^[A-Z]{2}[0-9]{8}$'::text)`
 - `applications_postal_code_check`: `CHECK (postal_code ~ '^[0-9]{5}$'::text)`
+- `applications_registration_year_check`: `CHECK (registration_year >= 2000 AND registration_year <= 2100)`
 - `applications_ssn4_check`: `CHECK (ssn4 ~ '^[0-9]{4}$'::text)`
 - `applications_statewide_id_check`: `CHECK (statewide_id ~ '^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$'::text)`
 - `applications_status_check`: `CHECK (status = ANY (ARRAY['submitted'::text, 'rejected'::text, 'approved'::text, 'pending_federal'::text, 'registered'::text, 'pending_review'::text]))`
@@ -1028,6 +1097,7 @@ Constraints:
 
 Indexes:
 
+- `CREATE INDEX applications_by_licence ON applications USING btree (licence_number, registration_year)`
 - `CREATE INDEX applications_by_status ON applications USING btree (status, submitted_at)`
 
 Privileges:
@@ -1219,14 +1289,14 @@ Privileges:
 
 ### `registrations`
 
-The state's authoritative voter registry, with each voter's statewide id. `name_key` finds in-state duplicates; `fp` is the keyed fingerprint sent to federal for the cross-state check.
+The state's authoritative voter registry, with each voter's statewide id. `name_key` finds in-state duplicates; `fp` is the keyed fingerprint sent to federal for the cross-state check. Per year (`registration_year`, Phase 5a): a licence number is unique within a year, and a renewal gets a new random statewide id every year.
 
 **Where:** state databases only. **Append-only:** no.
 
 What protects it:
 
-- `fp` is an HMAC under K_states, a key only the states hold, so federal cannot reverse it to an identity (DESIGN §5).
-- The app role can update only the status fields.
+- `fp` is an HMAC under K_states, a key only the states hold, so federal cannot reverse it to an identity (DESIGN §5). From 2027 on the year is part of its input, so the same person has a different `fp` every year.
+- The app role can update only the status fields, never the year.
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -1247,21 +1317,23 @@ What protects it:
 | `review_reason` | `text` |  |  | yes |
 | `created_at` | `timestamp with time zone` | yes |  |  |
 | `updated_at` | `timestamp with time zone` | yes |  | yes |
+| `registration_year` | `integer` | yes |  |  |
 
 Constraints:
 
 - `registrations_pkey`: `PRIMARY KEY (statewide_id)`
 - `registrations_county_id_application_id_key`: `UNIQUE (county_id, application_id)`
-- `registrations_licence_number_key`: `UNIQUE (licence_number)`
+- `registrations_licence_year_key`: `UNIQUE (licence_number, registration_year)`
 - `registrations_check`: `CHECK ((status = 'pending_review'::text) = (review_reason IS NOT NULL))`
 - `registrations_fp_check`: `CHECK (octet_length(fp) = 32)`
+- `registrations_registration_year_check`: `CHECK (registration_year >= 2000 AND registration_year <= 2100)`
 - `registrations_review_reason_check`: `CHECK (review_reason = ANY (ARRAY['same_name_and_dob'::text, 'cross_state_match'::text]))`
 - `registrations_statewide_id_check`: `CHECK (statewide_id ~ '^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$'::text)`
 - `registrations_status_check`: `CHECK (status = ANY (ARRAY['pending_federal'::text, 'registered'::text, 'pending_review'::text]))`
 
 Indexes:
 
-- `CREATE INDEX registrations_by_name_dob ON registrations USING btree (name_key, date_of_birth)`
+- `CREATE INDEX registrations_by_name_dob ON registrations USING btree (registration_year, name_key, date_of_birth)`
 - `CREATE INDEX registrations_pending_federal ON registrations USING btree (created_at) WHERE (status = 'pending_federal'::text)`
 
 Privileges:
@@ -1312,13 +1384,14 @@ Privileges:
 
 ### `fingerprints`
 
-Federal's cross-state duplicate check: one keyed fingerprint per state registration, with the state and statewide id.
+Federal's cross-state duplicate check: one keyed fingerprint per state registration, with the state, statewide id and registration year.
 
 **Where:** federal databases only. **Append-only:** no.
 
 What protects it:
 
 - Federal holds no personal data: only fingerprints it cannot reverse, because it never has K_states.
+- Matched only within one year (the year is in the HMAC input and in the match key, `fingerprints_by_year_fp`), so federal cannot link one person across years (THREAT_MODEL S43); cross-state duplicates within a year are still caught.
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -1328,18 +1401,20 @@ What protects it:
 | `status` | `text` | yes | `'clear'::text` | yes |
 | `created_at` | `timestamp with time zone` | yes |  |  |
 | `updated_at` | `timestamp with time zone` | yes |  | yes |
+| `registration_year` | `integer` | yes |  |  |
 
 Constraints:
 
 - `fingerprints_pkey`: `PRIMARY KEY (state_id, statewide_id)`
 - `fingerprints_fp_check`: `CHECK (octet_length(fp) = 32)`
+- `fingerprints_registration_year_check`: `CHECK (registration_year >= 2000 AND registration_year <= 2100)`
 - `fingerprints_state_id_check`: `CHECK (state_id ~ '^[a-z][a-z0-9-]{0,31}$'::text)`
 - `fingerprints_statewide_id_check`: `CHECK (statewide_id ~ '^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$'::text)`
 - `fingerprints_status_check`: `CHECK (status = ANY (ARRAY['clear'::text, 'duplicate'::text]))`
 
 Indexes:
 
-- `CREATE INDEX fingerprints_by_fp ON fingerprints USING btree (fp)`
+- `CREATE INDEX fingerprints_by_year_fp ON fingerprints USING btree (registration_year, fp)`
 
 Privileges:
 
@@ -1516,3 +1591,71 @@ Triggers:
 Privileges:
 
 - `GRANT SELECT, INSERT ON election_ballot_options TO vote_app`
+
+### `election_ballot_labels`
+
+Each election's name and team names, chosen when it was created (Phase 5a): `title`, and `option_labels` with every option on its ballot as `{ contestId, optionId, label }`.
+
+**Where:** federal databases only. **Append-only:** yes, enforced by triggers (`VS001`).
+
+What protects it:
+
+- Public free text, no personal data. Bounded by the create request schema (1-40 characters per name, 1-80 for the title, no control or bidi characters, unique per contest ignoring case), and checked again by every verifier from the signed manifest.
+- Append-only (`VS001`): one row per election, never changed.
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `election_id` | `text` | yes |  |  |
+| `title` | `text` | yes |  |  |
+| `option_labels` | `jsonb` | yes |  |  |
+| `created_at` | `timestamp with time zone` | yes |  |  |
+
+Constraints:
+
+- `election_ballot_labels_pkey`: `PRIMARY KEY (election_id)`
+- `election_ballot_labels_election_id_fkey`: `FOREIGN KEY (election_id) REFERENCES election_state(election_id)`
+- `election_ballot_labels_option_labels_check`: `CHECK (jsonb_typeof(option_labels) = 'array'::text)`
+- `election_ballot_labels_title_check`: `CHECK (char_length(title) >= 1 AND char_length(title) <= 80 AND title = btrim(title))`
+
+Triggers:
+
+- `CREATE TRIGGER election_ballot_labels_append_only BEFORE DELETE OR UPDATE ON election_ballot_labels FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER election_ballot_labels_no_truncate BEFORE TRUNCATE ON election_ballot_labels FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT ON election_ballot_labels TO vote_app`
+
+### `demo_year_actions`
+
+Federal only: which election admin started which demo year (Phase 5a).
+
+**Where:** federal databases only. **Append-only:** yes, enforced by triggers (`VS001`).
+
+What protects it:
+
+- Every "Start next year" leaves an attributable row, like the election admin actions.
+- Append-only (`VS001`).
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `id` | `bigint` | yes | `generated always as identity` |  |
+| `year` | `integer` | yes |  |  |
+| `principal_id` | `uuid` | yes |  |  |
+| `created_at` | `timestamp with time zone` | yes |  |  |
+
+Constraints:
+
+- `demo_year_actions_pkey`: `PRIMARY KEY (id)`
+- `demo_year_actions_year_key`: `UNIQUE (year)`
+- `demo_year_actions_principal_id_fkey`: `FOREIGN KEY (principal_id) REFERENCES principals(id)`
+- `demo_year_actions_year_fkey`: `FOREIGN KEY (year) REFERENCES demo_year_records(year)`
+
+Triggers:
+
+- `CREATE TRIGGER demo_year_actions_append_only BEFORE DELETE OR UPDATE ON demo_year_actions FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER demo_year_actions_no_truncate BEFORE TRUNCATE ON demo_year_actions FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT ON demo_year_actions TO vote_app`

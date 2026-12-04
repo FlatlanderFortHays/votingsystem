@@ -19,6 +19,7 @@ import {
   type TaggedSigner,
 } from '@vs/crypto/election';
 import {
+  calendarYear,
   getTier,
   listTiers,
   listTrustees,
@@ -27,6 +28,7 @@ import {
   type ElectionRecord,
   type ElectionState,
   type JurisdictionsConfig,
+  type OptionLabelRef,
   type OptionRef,
   type SignedElectionRecord,
   type SignedManifest,
@@ -87,6 +89,8 @@ export class FederalSim {
   readonly trustees: TrusteeKeyPair[];
   /** The create request's optional options (ElectionDetail.includeOptional; finalize uses it). */
   includeOptional: OptionRef[] = [];
+  /** Phase 5a: finalize a version 2 manifest (year, name, team names) instead of version 1. */
+  v2: { year: number; title?: string; optionLabels?: OptionLabelRef[] } | null = null;
 
   constructor(
     readonly cfg: JurisdictionsConfig,
@@ -146,6 +150,13 @@ export class FederalSim {
       closesAt: window.closesAt ?? CLOSES_AT,
       trustees: this.trustees.map((t) => t.json),
       includeOptional: this.includeOptional,
+      ...(this.v2 === null
+        ? {}
+        : {
+            year: this.v2.year,
+            ...(this.v2.title !== undefined ? { title: this.v2.title } : {}),
+            ...(this.v2.optionLabels !== undefined ? { optionLabels: this.v2.optionLabels } : {}),
+          }),
     });
     this.manifest = signManifest(manifest, this.signer);
     return this.manifest;
@@ -158,7 +169,7 @@ export class FederalSim {
     const last = this.records.at(-1)!;
     return {
       electionId: this.electionId,
-      title: this.cfg.ballotTemplate.title,
+      title: this.v2?.title ?? this.cfg.ballotTemplate.title,
       includeOptional: structuredClone(this.includeOptional),
       state: last.record.to,
       createdAt: first.record.at,
@@ -183,9 +194,16 @@ export function resign(
   return signElectionRecord({ ...record, ...changes }, signer);
 }
 
-/** A stub federal: /elections and /elections/:id from `details`, or `fail` as the HTTP status. */
+/**
+ * A stub federal: /elections and /elections/:id from `details`, /demo-year (Phase 5a) from
+ * `yearRecords` (or `yearStatus` served as is), or `fail` as the HTTP status.
+ */
 export interface StubFederal {
   readonly port: number;
+  /** The signed year records GET /demo-year lists (any shape: forged ones too). */
+  yearRecords: unknown[];
+  /** When set, GET /demo-year answers exactly this body. */
+  yearStatus: unknown;
   /** Raw detail bodies by election id (any shape: forged and malformed ones too). */
   details: Map<string, unknown>;
   /** Override the summary state, e.g. CLOSED so followers fetch the detail. */
@@ -214,6 +232,8 @@ function summaryOf(electionId: string, detail: unknown, forceState: string | nul
 export async function startStubFederal(): Promise<StubFederal> {
   const stub = {
     port: 0,
+    yearRecords: [] as unknown[],
+    yearStatus: undefined as unknown,
     details: new Map<string, unknown>(),
     forceState: null as string | null,
     unlisted: new Set<string>(),
@@ -229,6 +249,21 @@ export async function startStubFederal(): Promise<StubFederal> {
       res.end(JSON.stringify(body));
     };
     if (stub.fail !== null) return send(stub.fail, { error: 'unavailable' });
+    if (path === '/demo-year') {
+      if (stub.yearStatus !== undefined) return send(200, stub.yearStatus);
+      const calendar = calendarYear(new Date());
+      const years = stub.yearRecords
+        .map((r) => (r as { record?: { year?: unknown } }).record?.year)
+        .filter((y): y is number => typeof y === 'number');
+      return send(200, {
+        format: 'vs-demo-year-status/v1',
+        tier: 'federal',
+        enabled: true,
+        calendarYear: calendar,
+        currentYear: Math.max(calendar, ...years),
+        records: stub.yearRecords,
+      });
+    }
     if (path === '/elections') {
       return send(200, {
         tier: 'federal',

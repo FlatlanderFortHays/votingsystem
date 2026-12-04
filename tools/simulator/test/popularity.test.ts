@@ -225,6 +225,42 @@ describe('drawPopularity', () => {
   });
 });
 
+describe("drawPopularity with the form's national shares (Phase 5a)", () => {
+  it('uses the given headline shares (no national draws) and still leans each county', () => {
+    const cfg = teamConfig();
+    const include = [{ contestId: 'president', optionId: 'team-c' }];
+    const { random, count } = counting([0.75]);
+    const [president] = drawPopularity(cfg, include, random, {
+      contestId: 'president',
+      shares: { 'team-a': 60, 'team-b': 35, 'team-c': 5 },
+    });
+    assert.ok(president);
+    assert.deepEqual(president.national, { 'team-a': 60, 'team-b': 35, 'team-c': 5 });
+    // One lean draw per county, no national draw: lean = U(-15, 15) at 0.75 = +7.5 points.
+    const counties = Object.keys(president.counties);
+    assert.equal(count(), counties.length);
+    for (const id of counties) {
+      const c = president.counties[id]!;
+      assert.ok(Math.abs(sum(c) - 100) < 1e-9);
+      assert.ok(Math.abs(c['team-a']! - 63.75) < 1e-9, id);
+      assert.ok(Math.abs(c['team-b']! - 31.25) < 1e-9, id);
+      assert.ok(Math.abs(c['team-c']! - 5) < 1e-9, id);
+    }
+  });
+
+  it('only the named contest is overridden; the others draw as before', () => {
+    const cfg = fixtureConfig();
+    const shares = { rivers: 40, summit: 40, meadow: 10, skip: 10 };
+    const a = drawPopularity(cfg, [], seeded(7), { contestId: 'president', shares });
+    const b = drawPopularity(cfg, [], seeded(7));
+    assert.deepEqual(a[0]?.national, shares);
+    assert.notDeepEqual(b[0]?.national, shares);
+    for (const contest of a.slice(1)) {
+      assert.ok(Math.abs(sum(contest.national) - 100) < 1e-9, contest.contestId);
+    }
+  });
+});
+
 describe('simElectionId', () => {
   it("is 'sim-YYYYMMDD-HHMMSS' in UTC", () => {
     assert.equal(simElectionId(new Date('2026-12-01T09:05:07.123Z')), 'sim-20261201-090507');

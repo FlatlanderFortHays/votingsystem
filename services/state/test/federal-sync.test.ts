@@ -9,6 +9,7 @@ import { bytesToB64u, randomBytes } from '@vs/crypto/ledger';
 import { layoutOfCounty, moverIdentity, regularIdentity, type FakeIdentity } from '@vs/identities';
 import type { PeerClient } from '@vs/server-core';
 import {
+  calendarYear,
   FingerprintResponseSchema,
   IDENTITY_FIELDS,
   RegistryResponseSchema,
@@ -39,6 +40,8 @@ function plain(f: FakeIdentity): IdentityInput {
 }
 
 describe('state sync loop', { skip: underHarness() ? false : 'run through npm test' }, () => {
+  // Real clock, DEMO_YEAR_ENABLED off: every tier's current year is the calendar year.
+  const Y = calendarYear(new Date());
   const { cfg, identities } = testIdentities();
   const pineLayout = layoutOfCounty(cfg, 'pine');
   const ports = new Map<string, number>();
@@ -54,7 +57,7 @@ describe('state sync loop', { skip: underHarness() ? false : 'run through npm te
     const r = await pine.call('aurora', {
       method: 'POST',
       path: '/registry',
-      body: { countyId: 'pine', applicationId, identity },
+      body: { countyId: 'pine', applicationId, identity, registrationYear: Y },
       schema: RegistryResponseSchema,
     });
     assert.ok(r.ok, JSON.stringify(r));
@@ -141,8 +144,9 @@ describe('state sync loop', { skip: underHarness() ? false : 'run through npm te
       body: {
         stateId: 'borealis',
         statewideId: 'B0RE-0000-0000-0002',
-        fp: bytesToB64u(computeFingerprint(STATES_KEY, harborMover)),
+        fp: bytesToB64u(computeFingerprint(STATES_KEY, harborMover, Y)),
         keyCheck: bytesToB64u(statesKeyCheck(STATES_KEY)),
+        registrationYear: Y,
       },
       schema: FingerprintResponseSchema,
     });
@@ -178,14 +182,26 @@ describe('state sync loop', { skip: underHarness() ? false : 'run through npm te
     const a = await auroraAsPeer.call('federal', {
       method: 'POST',
       path: '/fingerprints',
-      body: { stateId: 'aurora', statewideId: 'ZZZZ-0000-0000-0001', fp, keyCheck },
+      body: {
+        stateId: 'aurora',
+        statewideId: 'ZZZZ-0000-0000-0001',
+        fp,
+        keyCheck,
+        registrationYear: Y,
+      },
       schema: FingerprintResponseSchema,
     });
     assert.ok(a.ok);
     const b = await borealis.call('federal', {
       method: 'POST',
       path: '/fingerprints',
-      body: { stateId: 'borealis', statewideId: 'ZZZZ-0000-0000-0002', fp, keyCheck },
+      body: {
+        stateId: 'borealis',
+        statewideId: 'ZZZZ-0000-0000-0002',
+        fp,
+        keyCheck,
+        registrationYear: Y,
+      },
       schema: FingerprintResponseSchema,
     });
     assert.ok(b.ok);

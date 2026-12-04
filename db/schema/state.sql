@@ -33,6 +33,19 @@ BEGIN
 END;
 $function$;
 
+CREATE OR REPLACE FUNCTION vs_demo_year_forward_only()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+  IF EXISTS (SELECT 1 FROM demo_year_records WHERE year >= NEW.year) THEN
+    RAISE EXCEPTION 'vs: demo year % is not after the newest stored year', NEW.year
+      USING ERRCODE = 'VS006';
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+
 CREATE OR REPLACE FUNCTION vs_election_record_check_link()
  RETURNS trigger
  LANGUAGE plpgsql
@@ -114,7 +127,7 @@ CREATE TABLE board_entries (
   CONSTRAINT board_entries_pkey PRIMARY KEY (seq),
   CONSTRAINT board_entries_entry_hash_key UNIQUE (entry_hash),
   CONSTRAINT board_entries_entry_hash_check CHECK (octet_length(entry_hash) = 32),
-  CONSTRAINT board_entries_entry_type_check CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text])),
+  CONSTRAINT board_entries_entry_type_check CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text, 'demo_year'::text])),
   CONSTRAINT board_entries_prev_hash_check CHECK (octet_length(prev_hash) = 32),
   CONSTRAINT board_entries_seq_check CHECK (seq >= 1),
   CONSTRAINT board_entries_sig_check CHECK (octet_length(sig) = 64)
@@ -471,6 +484,29 @@ CREATE TRIGGER spoiled_ballots_no_truncate BEFORE TRUNCATE ON spoiled_ballots FO
 GRANT SELECT, INSERT ON spoiled_ballots TO vote_app;
 
 
+-- Table demo_year_records
+CREATE TABLE demo_year_records (
+  year integer NOT NULL,
+  record jsonb NOT NULL,
+  record_hash bytea NOT NULL,
+  signature bytea NOT NULL,
+  board_seq bigint NOT NULL,
+  applied_at timestamp with time zone NOT NULL,
+  CONSTRAINT demo_year_records_pkey PRIMARY KEY (year),
+  CONSTRAINT demo_year_records_board_seq_key UNIQUE (board_seq),
+  CONSTRAINT demo_year_records_record_hash_key UNIQUE (record_hash),
+  CONSTRAINT demo_year_records_board_seq_fkey FOREIGN KEY (board_seq) REFERENCES board_entries(seq),
+  CONSTRAINT demo_year_records_check CHECK ((record ->> 'format'::text) = 'vs-demo-year/v1'::text AND (record ->> 'year'::text) = year::text),
+  CONSTRAINT demo_year_records_record_hash_check CHECK (octet_length(record_hash) = 32),
+  CONSTRAINT demo_year_records_signature_check CHECK (octet_length(signature) = 64),
+  CONSTRAINT demo_year_records_year_check CHECK (year >= 2000 AND year <= 2100)
+);
+CREATE TRIGGER demo_year_records_append_only BEFORE DELETE OR UPDATE ON demo_year_records FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER demo_year_records_forward_only BEFORE INSERT ON demo_year_records FOR EACH ROW EXECUTE FUNCTION vs_demo_year_forward_only();
+CREATE TRIGGER demo_year_records_no_truncate BEFORE TRUNCATE ON demo_year_records FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
+GRANT SELECT, INSERT ON demo_year_records TO vote_app;
+
+
 -- Table dmv_records
 CREATE TABLE dmv_records (
   licence_number text NOT NULL,
@@ -511,16 +547,18 @@ CREATE TABLE registrations (
   review_reason text,
   created_at timestamp with time zone NOT NULL,
   updated_at timestamp with time zone NOT NULL,
+  registration_year integer NOT NULL,
   CONSTRAINT registrations_pkey PRIMARY KEY (statewide_id),
   CONSTRAINT registrations_county_id_application_id_key UNIQUE (county_id, application_id),
-  CONSTRAINT registrations_licence_number_key UNIQUE (licence_number),
+  CONSTRAINT registrations_licence_year_key UNIQUE (licence_number, registration_year),
   CONSTRAINT registrations_check CHECK ((status = 'pending_review'::text) = (review_reason IS NOT NULL)),
   CONSTRAINT registrations_fp_check CHECK (octet_length(fp) = 32),
+  CONSTRAINT registrations_registration_year_check CHECK (registration_year >= 2000 AND registration_year <= 2100),
   CONSTRAINT registrations_review_reason_check CHECK (review_reason = ANY (ARRAY['same_name_and_dob'::text, 'cross_state_match'::text])),
   CONSTRAINT registrations_statewide_id_check CHECK (statewide_id ~ '^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$'::text),
   CONSTRAINT registrations_status_check CHECK (status = ANY (ARRAY['pending_federal'::text, 'registered'::text, 'pending_review'::text]))
 );
-CREATE INDEX registrations_by_name_dob ON registrations USING btree (name_key, date_of_birth);
+CREATE INDEX registrations_by_name_dob ON registrations USING btree (registration_year, name_key, date_of_birth);
 CREATE INDEX registrations_pending_federal ON registrations USING btree (created_at) WHERE (status = 'pending_federal'::text);
 GRANT SELECT, INSERT ON registrations TO vote_app;
 GRANT UPDATE (status, review_reason, updated_at) ON registrations TO vote_app;

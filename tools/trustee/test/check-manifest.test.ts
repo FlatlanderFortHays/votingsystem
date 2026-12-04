@@ -842,6 +842,56 @@ describe('trustee:check', () => {
     }
   });
 
+  // ---- Phase 5a: a version 2 manifest (the election's name, its year and renamed teams) ----
+
+  it('a v2 manifest with renamed teams and its own name passes; a v2 structure change fails', async () => {
+    const v2 = buildManifest(cfg, {
+      electionId: ELECTION,
+      opensAt: OPENS,
+      closesAt: CLOSES,
+      trustees: keys,
+      includeOptional: [{ contestId: 'president', optionId: 'vale' }],
+      year: 2027,
+      title: '2027 Presidential Election',
+      optionLabels: [
+        { contestId: 'president', optionId: 'rivers', label: 'Team Red' },
+        { contestId: 'president', optionId: 'summit', label: 'Team Blue' },
+        { contestId: 'president', optionId: 'vale', label: 'Team C' },
+      ],
+    });
+    assert.equal(v2.version, 2);
+    const signedV2 = signManifest(v2, federal);
+    const okPath = await writeJson('v2-renamed.json', signedV2);
+    const ok = await check(['--share', sharePath('pine'), '--manifest', okPath]);
+    assert.equal(ok.code, 0, ok.err.join('\n'));
+    assert.equal(ok.out[1], `  manifest hash: ${manifestHash(v2)}`);
+    // Labels are free in v2, the structure is not: reordered, extra or missing options fail.
+    const president = (m: ElectionManifest) => {
+      const c = m.contests.find((x) => x.contestId === 'president');
+      if (c === undefined) throw new Error('fixture');
+      return c;
+    };
+    const cases: [string, (m: ElectionManifest) => void][] = [
+      ['reordered', (m) => void president(m).options.reverse()],
+      ['extra', (m) => void president(m).options.push({ optionId: 'mallory', label: 'Mallory' })],
+      ['missing', (m) => void president(m).options.splice(1, 1)],
+      ['contest retitled', (m) => void (president(m).title = 'Supreme Leader')],
+    ];
+    for (const [what, mutate] of cases) {
+      const m = structuredClone(v2);
+      mutate(m);
+      const path = await writeJson(`v2-${what.replace(/ /g, '-')}.json`, signManifest(m, federal));
+      const r = await check(['--share', sharePath('pine'), '--manifest', path]);
+      expectFailed(r, 'contests_mismatch');
+    }
+    // A label outside the bounds (a bidi override) is not a manifest at all.
+    const bidi = structuredClone(v2);
+    president(bidi).options[0]!.label = 'Team ‮Red';
+    const bidiPath = await writeJson('v2-bidi.json', signManifest(bidi, federal));
+    const refused = await check(['--share', sharePath('pine'), '--manifest', bidiPath]);
+    assert.notEqual(refused.code, 0, refused.out.join('\n'));
+  });
+
   it('trustees are config.trustees: a four-trustee config checks its own manifest and refuses one listing the tiers', async () => {
     const four = [
       { id: 'federal', name: 'Federal election office' },

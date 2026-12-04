@@ -1,17 +1,18 @@
 // The site's pages, the old URLs that redirect to them, the two-item main navigation and the
-// Manage Election sections (site restructure, DESIGN 15). Pure: no DOM, no Vite, so web/test
-// covers it. Every redirect target and every in-app link built here is a fixed path from this
-// module plus a query string built with encodeURIComponent: no target ever comes from the URL, so
-// no open redirect is possible.
+// "Behind the scenes" sections (site restructure, DESIGN 15; Phase 5a: the voting wizard at /vote
+// and the election wizard under /elections). Pure: no DOM, no Vite, so web/test covers it. Every
+// redirect target and every in-app link built here is a fixed path from this module plus a query
+// string built with encodeURIComponent: no target ever comes from the URL, so no open redirect is
+// possible.
 
 export type PageId =
   | 'home'
   | 'vote'
-  | 'vote-register'
-  | 'vote-sign-in'
-  | 'vote-enroll'
-  | 'vote-ballot'
   | 'vote-check'
+  | 'vote-enroll'
+  | 'elections'
+  | 'elections-new'
+  | 'election'
   | 'manage'
   | 'manage-dev'
   | 'manage-admin'
@@ -22,11 +23,11 @@ export type PageId =
 export const PAGE_PATHS: Readonly<Record<PageId, string>> = {
   home: '/',
   vote: '/vote',
-  'vote-register': '/vote/register',
-  'vote-sign-in': '/vote/sign-in',
-  'vote-enroll': '/vote/enroll',
-  'vote-ballot': '/vote/ballot',
   'vote-check': '/vote/check',
+  'vote-enroll': '/vote/enroll',
+  elections: '/elections',
+  'elections-new': '/elections/new',
+  election: '/elections/view',
   manage: '/manage',
   'manage-dev': '/manage/dev',
   'manage-admin': '/manage/admin',
@@ -35,15 +36,22 @@ export const PAGE_PATHS: Readonly<Record<PageId, string>> = {
   'manage-enroll': '/manage/enroll',
 };
 
-/** Old URLs (bookmarks, links in old tabs) -> their new homes. Query strings are kept. */
+/**
+ * Old URLs (bookmarks, links in old tabs) -> their new homes. Query strings are kept. Every target
+ * is a page path, so a redirect never leads to another redirect.
+ */
 export const OLD_PATH_REDIRECTS: Readonly<Record<string, string>> = {
-  '/register': '/vote/register',
-  '/login': '/vote/sign-in',
+  '/register': '/vote',
+  '/login': '/vote',
   '/enroll': '/manage/enroll', // the staff page is the superset: county codes of any role + federal
   '/registrar': '/manage/registrar',
   '/election': '/manage/election',
   '/admin': '/manage/admin',
   '/check': '/vote/check', // Check my vote (DESIGN 10.5; the /audit page is folded into the ballot)
+  // Phase 5a: the three Vote pages became steps of the voting wizard.
+  '/vote/register': '/vote',
+  '/vote/sign-in': '/vote',
+  '/vote/ballot': '/vote',
 };
 
 const PAGE_BY_PATH: ReadonlyMap<string, PageId> = new Map(
@@ -84,7 +92,7 @@ export interface NavItem {
 
 export const NAV: readonly NavItem[] = [
   { to: '/vote', label: 'Vote' },
-  { to: '/manage', label: 'Manage Election' },
+  { to: '/elections', label: 'Simulated elections' },
 ];
 
 /** 'page' when path === to; 'true' when path starts with `${to}/`; else undefined. */
@@ -101,14 +109,15 @@ export interface ManageSection {
   summary: string;
 }
 
+/** The staff pages, reached from each election's "Behind the scenes" section (Phase 5a). */
 export const MANAGE_SECTIONS: readonly ManageSection[] = [
   {
-    page: 'manage-dev',
-    to: PAGE_PATHS['manage-dev'],
-    label: 'Dev options',
+    page: 'manage-election',
+    to: PAGE_PATHS['manage-election'],
+    label: 'Election status',
     summary:
-      'Test controls for the simulator: randomize an election, simulate registration, and ' +
-      'become a county registrar or the election admin yourself.',
+      "Every database side by side, with federal's signed manifest and records verified in your " +
+      'browser.',
   },
   {
     page: 'manage-admin',
@@ -126,12 +135,12 @@ export const MANAGE_SECTIONS: readonly ManageSection[] = [
       "A county's registrar: see applications, issue enrollment codes and recover lost passkeys.",
   },
   {
-    page: 'manage-election',
-    to: PAGE_PATHS['manage-election'],
-    label: 'Election status',
+    page: 'manage-dev',
+    to: PAGE_PATHS['manage-dev'],
+    label: 'Staff roles',
     summary:
-      "Every tier side by side, with federal's signed manifest and records verified in your " +
-      'browser.',
+      'Become a county registrar or the election admin yourself, and see what the simulated ' +
+      'registrar is doing and the limits of this shared demo.',
   },
 ];
 
@@ -158,18 +167,28 @@ export function pathWithQuery(path: string, query: Readonly<Record<string, strin
 }
 
 /**
- * The fixed flag the Register to vote flow adds when the state answered already_registered, so
- * the sign-in screen repeats "It looks like you are already registered". It carries that one fact
- * and nothing about any application.
+ * The fixed flag the voting wizard adds when the state answered already_registered, so the sign-in
+ * step repeats "It looks like you are already registered". It carries that one fact and nothing
+ * about any application.
  */
 export const ALREADY_REGISTERED_NOTICE = 'already-registered';
 
-/** '/vote/sign-in?county=<encoded>' (+ '&notice=already-registered' when asked). */
+/** The voting wizard, optionally for one county, one election, or with the fixed notice. */
+export function voteWizardPath(
+  q: { county?: string; election?: string; notice?: typeof ALREADY_REGISTERED_NOTICE } = {},
+): string {
+  const query: Record<string, string> = {};
+  if (q.county !== undefined) query.county = q.county;
+  if (q.election !== undefined) query.election = q.election;
+  if (q.notice !== undefined) query.notice = q.notice;
+  return pathWithQuery(PAGE_PATHS.vote, query);
+}
+
+/** The voting wizard's sign-in step for one county (+ the fixed flag when asked). */
 export function signInPath(countyId: string, notice?: typeof ALREADY_REGISTERED_NOTICE): string {
-  return pathWithQuery(
-    PAGE_PATHS['vote-sign-in'],
-    notice === undefined ? { county: countyId } : { county: countyId, notice },
-  );
+  return notice === undefined
+    ? voteWizardPath({ county: countyId })
+    : voteWizardPath({ county: countyId, notice });
 }
 
 export function hasAlreadyRegisteredNotice(search: URLSearchParams): boolean {
@@ -201,9 +220,14 @@ export function electionStatusPath(electionId: string): string {
   return pathWithQuery(PAGE_PATHS['manage-election'], { election: electionId });
 }
 
-/** The ballot page for one election at one county (Phase 4b). */
+/** The election wizard's page of one election (Phase 5a). */
+export function electionPagePath(electionId: string): string {
+  return pathWithQuery(PAGE_PATHS.election, { election: electionId });
+}
+
+/** The ballot of one election at one county: the voting wizard with both chosen (Phase 5a). */
 export function ballotPath(countyId: string, electionId: string): string {
-  return pathWithQuery(PAGE_PATHS['vote-ballot'], { county: countyId, election: electionId });
+  return voteWizardPath({ county: countyId, election: electionId });
 }
 
 /** Check my vote, optionally for one county (a receipt carries the county too). */

@@ -16,36 +16,50 @@ The goal is to show, with a threat scorecard and a simulator of real attacks, wh
 
 ## Try it online
 
-**https://votingsystem-61a.pages.dev** runs the full demo. The home page shows the county map and
-two choices:
-- **Vote.** Register to vote with a sample identity. A simulated registrar approves it within
-  seconds, and the page shows each check (county, state DMV and registry, federal duplicate check)
-  as it happens. Your enrollment code then appears in your own tab (in a real election it would
-  arrive by mail), and you create a passkey right there. Then sign in to see the open elections.
-  Registering details that are already registered says "It looks like you are already
-  registered" and takes you to sign-in.
-- **Vote in an open election.** The ballot page shows its security checks as they happen. Your
-  first visit creates a separate voting passkey for this election. Your choice is encrypted in the
-  browser, and the tracking code appears before you pick Cast or Audit. Audit (signed with your
-  voting passkey) reveals what the encrypted ballot really said, spoils it, and lets you encrypt
-  again. Cast sends the same ballot to your county, state and federal at once, and three lines
-  confirm it, each naming your choice. Then download your receipt (it never holds your choice),
-  use **Check my vote** with the receipt or the tracking code, no sign-in needed, or change your
-  vote: only your newest ballot counts. The home map shows each county's turnout.
-- **Manage Election.** It has four sections:
-  - Dev options: Randomize election, Simulate registration, Simulate voting, Close voting (after a
-    confirmation), Become a registrar, Become election admin, and the limits;
-  - the election admin console;
-  - the county registrar console;
-  - the status of every tier.
+**https://votingsystem-61a.pages.dev** runs the full demo. The top menu has two items, and the
+home page shows them as two cards with a short "How it works":
+- **Vote**, one guided page with a step bar:
+  - **Register to vote for this year** with a sample identity, or say you're already registered.
+    Registration lasts one calendar year: it expires every January 1st (US Central time), and
+    registering again the next year renews your account, so your passkey keeps working.
+  - **DMV check-in (simulated)** stands in for showing your ID at the county office. A simulated
+    registrar then approves you at once, and the page shows each check (county, state DMV and
+    registry, federal duplicate check) as it happens.
+  - Then one of: "You are already registered for <year>"; "renewed, sign in with the passkey you
+    already have"; or, the first time, your enrollment code appears in your own tab (in a real
+    election it would arrive by mail) and you create a passkey right there.
+  - **Sign in** (with "Lost your passkey?": redo your details and the check-in, and the simulated
+    registrar gives you a recovery code), **choose an open election** you're registered for, and
+    vote. The ballot shows its security checks as they happen. Your first visit creates a separate
+    voting passkey for this election. Your choice is encrypted in the browser, and the tracking
+    code appears before you pick Cast or Audit. Audit (signed with your voting passkey) reveals
+    what the encrypted ballot really said, spoils it, and lets you encrypt again. Cast sends the
+    same ballot to your county, state and federal at once, and three lines confirm it, each naming
+    your choice. Then download your receipt (it never holds your choice), use **Check my vote**
+    with the receipt or the tracking code, no sign-in needed, or change your vote: only your
+    newest ballot counts.
+- **Simulated elections**, where every election is run by the simulator:
+  - the list of elections (name, year, teams, status, turnout) with the current **demo year** and
+    **Start next year**, which moves the whole shared demo forward one year: open elections
+    close, and everyone registers again for the new year;
+  - **New election**: a pre-filled form you can edit (the election's name, the team names, an
+    optional Team C and each team's share of the vote), with Re-roll. The names go into the
+    election's federal-signed manifest; the percentages stay with the simulator;
+  - each election's page: its setup steps checked off as your browser verifies them (the four
+    trustees' keys and proofs, the signed manifest, every state and county following, voting
+    open), Simulate registration, Simulate voting, **Vote yourself**, this election's turnout map
+    and Close voting (after a confirmation). The count, totals and simulated cheating come in the
+    next phase;
+  - **Behind the scenes**: the election status at every tier, the election admin console, the
+    county registrar console, and Staff roles (become a registrar or the election admin).
 
-It is a **simulation, not a real election**. The Dev options are open to everyone and shared by
-everyone: what you start, every other visitor sees. Anyone can press Randomize election,
-Simulate registration, Simulate voting or Close voting, and anyone can become a county registrar or
-the election admin, so anyone can read the applications. When an election closes, every voter at
-each county is signed out, as part of forgetting which alias is whose; sign in again with your
+It is a **simulation, not a real election**. The test controls are open to everyone and shared by
+everyone: what you start, every other visitor sees. Anyone can create an election, simulate
+registration or voting, close voting or start next year, and anyone can become a county registrar
+or the election admin, so anyone can read the applications. When an election closes, every voter
+at each county is signed out, as part of forgetting which alias is whose; sign in again with your
 passkey. **Never enter real personal data.** Use the generated sample identities on the register
-form. Rate limits and caps, not a password, keep it usable; Dev options lists them under "Limits
+form. Rate limits and caps, not a password, keep it usable; Staff roles lists them under "Limits
 on this shared demo".
 
 Use this address only: other copies of the site (such as Pages per-deployment links) make no API
@@ -115,7 +129,22 @@ Phase 4b is built (2026-12-03):
   voters out;
 - **Simulate voting** and **Close voting** in Dev options, running the website's own ballot code.
 
-Next comes Phase 5: the count, the cheating flags and the scorecard.
+Phase 5a is built (2026-12-03):
+- two wizards in the top menu: **Vote** (register, sign in and vote in one guided flow) and
+  **Simulated elections** (the list, a New election form, a page per election); the staff pages
+  moved to **Behind the scenes**;
+- registration per year: it expires every January 1st, and re-registering renews the same account
+  and passkey. The federal fingerprint includes the year, so federal can't link one person across
+  years, while cross-state duplicates are still caught within a year;
+- **Start next year**: a demo-wide year moved forward by a federal-signed record that every state
+  and county verifies (enabled only in the demos);
+- each election has its own name and team names, signed in the manifest with the election's year;
+  voting needs a registration for that year;
+- a simulated DMV check-in step and "Lost your passkey?" through the simulated registrar;
+- the simulator status `vs-sim-status/v5` at `/sim/status/v5` (v3 and v4 stay for older sites).
+
+Next comes Phase 5b: the count and totals, simulated cheating and the cheating flags; then the
+scorecard and the "How it's secured" page.
 
 ## Running the demo
 
@@ -126,12 +155,12 @@ npm install
 npm run demo           # local PostgreSQL + all 19 tiers + the simulator + the website
 ```
 
-Open http://localhost:5173. The home page shows the map; the test controls are under Manage
-Election, Dev options. The first run
+Open http://localhost:5173. Vote is the voting wizard; Simulated elections has the test controls
+(create an election there first). The first run
 takes about 20 seconds to set up its database, and later runs reuse it. Ctrl+C stops everything
 cleanly. `npm run demo -- --reset --yes` deletes the demo's local data (`demo-data/`, `sim-data/`,
-`trustees/sim-*`) for a fresh start. All of it is gitignored, and none of it should sit in a
-file-sync folder (DESIGN §17).
+`trustees/sim-*`) for a fresh start, which also returns the demo to the calendar year. All of it
+is gitignored, and none of it should sit in a file-sync folder (DESIGN §17).
 
 ### Hosting it (operators)
 
@@ -167,3 +196,5 @@ npm run build          # builds the website into web/dist
 `trustee:check` exits 0 when the manifest is good and every tier holds it, 2 when the manifest is
 refused, and 1 on a usage error or if a tier hasn't synced yet. The state and county tiers follow federal every
 `ELECTION_SYNC_INTERVAL_MS` (default 5000), and `ELECTION_SYNC_ENABLED=false` turns that off.
+`DEMO_YEAR_ENABLED` (default `false`) lets the tiers follow federal's signed "Start next year"
+records; `npm run demo` and `npm run host` turn it on, and a real deployment never would.

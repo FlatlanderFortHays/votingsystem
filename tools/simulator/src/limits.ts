@@ -6,7 +6,8 @@
 // A check either `peek`s (the request may still be refused later: nothing is counted) or `hit`s
 // (counted). Job starts and grants peek first and hit only once they actually started or were
 // granted, so a 409 job_running, a bad body or a failed grant costs the visitor nothing; GET
-// /sim/status and POST /sim/my-code are counted on every request (a wrong status token included).
+// /sim/status (every version), POST /sim/my-code, /sim/check-in and /sim/recovery-check-in are
+// counted on every request (a wrong status token included).
 import { createHmac, randomBytes } from 'node:crypto';
 import { SIM_PUBLIC_LIMITS, type SimRate } from '@vs/shared';
 import { RateLimiter } from '@vs/shared/node';
@@ -22,14 +23,16 @@ const GLOBAL_LIMITS: ReadonlySet<SimLimitName> = new Set([
   'grantsGlobal',
   'voteGlobal',
   'closeGlobal',
+  'nextYearGlobal',
 ]);
 
 /** Readable texts for a 429 (the website shows its own text from the code and retry-after). */
 const LIMIT_TEXT: Record<SimLimitName, string> = {
   statusPerClient: 'too many status requests from your address',
   jobsPerClient: 'too many simulator jobs started from your address',
-  randomizePerClient: 'too many Randomize election runs from your address',
-  randomizeGlobal: 'too many Randomize election runs on this shared demo',
+  // POST /sim/randomize and POST /sim/elections count together (Phase 5a).
+  randomizePerClient: 'too many new elections from your address',
+  randomizeGlobal: 'too many new elections on this shared demo',
   grantsPerClient: 'too many registrar or admin accounts requested from your address',
   grantsGlobal: 'too many registrar or admin accounts requested on this shared demo',
   myCodePerClient: 'too many enrollment code requests from your address',
@@ -37,6 +40,10 @@ const LIMIT_TEXT: Record<SimLimitName, string> = {
   voteGlobal: 'too many Simulate voting runs on this shared demo',
   closePerClient: 'too many Close voting runs from your address',
   closeGlobal: 'too many Close voting runs on this shared demo',
+  checkInPerClient: 'too many DMV check-ins from your address',
+  recoveryPerClient: 'too many passkey recoveries from your address',
+  nextYearPerClient: 'too many Start next year requests from your address',
+  nextYearGlobal: 'too many Start next year requests on this shared demo',
 };
 
 /**

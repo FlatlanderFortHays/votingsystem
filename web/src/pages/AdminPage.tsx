@@ -87,7 +87,7 @@ export function AdminPage() {
             Sign in with your election admin passkey for the federal election office. The first
             admin gets a one-time code from <code>npm run admin:bootstrap -- --tier federal</code>{' '}
             or from Become election admin under{' '}
-            <Link to={PAGE_PATHS['manage-dev']}>Dev options</Link>, and creates a passkey on the{' '}
+            <Link to={PAGE_PATHS['manage-dev']}>Staff roles</Link>, and creates a passkey on the{' '}
             <Link to={federalEnrollPath(federalId)}>staff enroll page</Link> (choose “Federal
             election office”).
           </p>

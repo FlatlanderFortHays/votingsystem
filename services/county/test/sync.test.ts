@@ -10,6 +10,7 @@ import { layoutOfCounty, moverIdentity, regularIdentity, type StateLayout } from
 import { createPeerClient, withTransaction } from '@vs/server-core';
 import {
   ApplicationCreatedSchema,
+  calendarYear,
   FingerprintResponseSchema,
   RegistrarActionResponseSchema,
   RegistryResponseSchema,
@@ -234,8 +235,9 @@ describe('county sync', { skip: underHarness() ? false : 'run through npm test' 
       body: {
         stateId: 'borealis',
         statewideId: 'B0RE-0000-0000-0003',
-        fp: bytesToB64u(computeFingerprint(STATES_KEY, harborMover)),
+        fp: bytesToB64u(computeFingerprint(STATES_KEY, harborMover, calendarYear(new Date()))),
         keyCheck: bytesToB64u(statesKeyCheck(STATES_KEY)),
+        registrationYear: calendarYear(new Date()),
       },
       schema: FingerprintResponseSchema,
     });
@@ -293,7 +295,12 @@ describe('county sync', { skip: underHarness() ? false : 'run through npm test' 
     const ghost = await tiers.pine.ctx.peers.call('aurora', {
       method: 'POST',
       path: '/registry',
-      body: { countyId: 'pine', applicationId: unknownId, identity: nextRegular() },
+      body: {
+        countyId: 'pine',
+        applicationId: unknownId,
+        identity: nextRegular(),
+        registrationYear: calendarYear(new Date()),
+      },
       schema: RegistryResponseSchema,
     });
     assert.ok(ghost.ok && ghost.body.status === 'registered');

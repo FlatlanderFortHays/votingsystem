@@ -5,7 +5,7 @@
 // template with some subset of the optional options removed). Browser-safe (zod only).
 import { z } from 'zod';
 import { ConfigError, type BallotTemplateContest } from './config.js';
-import type { ManifestContest } from './manifest.js';
+import type { ElectionManifest, ManifestContest } from './manifest.js';
 import { ContestIdSchema, OptionIdSchema } from './primitives.js';
 
 export const MAX_OPTION_REFS = 64;
@@ -63,15 +63,25 @@ export type TemplateMatch =
   | { ok: false; detail: string };
 
 /**
+ * 'template': every option label must equal the template's (version 1 manifests).
+ * 'free': labels are the election's own team names (version 2, Phase 5a); their bounds are the
+ * manifest schema's job, so only the structure is compared.
+ */
+export type LabelMode = 'template' | 'free';
+
+/**
  * Accepts `contests` iff they equal templateContests(template, S) for some subset S of the optional
  * options (same contests in the same order with the same contestId, jurisdiction, title,
  * selections; options a subsequence of the template's in template order, every non-optional
- * option present, every label equal, nothing else). Returns S. Never throws.
+ * option present, every label equal unless options.labels is 'free', nothing else). Returns S.
+ * Never throws.
  */
 export function matchTemplateContests(
   template: readonly BallotTemplateContest[],
   contests: readonly ManifestContest[],
+  options?: { labels?: LabelMode },
 ): TemplateMatch {
+  const freeLabels = options?.labels === 'free';
   try {
     if (contests.length !== template.length) {
       return {
@@ -120,7 +130,7 @@ export function matchTemplateContests(
             detail: `contest "${t.contestId}": option "${option.optionId}" is not the template's next option`,
           };
         }
-        if (expected.label !== option.label) {
+        if (!freeLabels && expected.label !== option.label) {
           return {
             ok: false,
             detail: `contest "${t.contestId}": option "${option.optionId}" has a different label`,
@@ -144,4 +154,14 @@ export function matchTemplateContests(
   } catch (error) {
     return { ok: false, detail: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/** The manifest's contests against the template: labels free for version 2, pinned for version 1. */
+export function matchManifestTemplate(
+  template: readonly BallotTemplateContest[],
+  manifest: ElectionManifest,
+): TemplateMatch {
+  return matchTemplateContests(template, manifest.contests, {
+    labels: manifest.version === 2 ? 'free' : 'template',
+  });
 }

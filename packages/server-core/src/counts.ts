@@ -3,7 +3,10 @@
 // (a county its own registered applications, a state its registry; federal holds fingerprints
 // without counties, so null) and, with ?election=<id>, the ballots it stores for that election
 // (aliases with at least one ballot, and all stored cast submissions). Every number of one answer
-// comes from one read-only repeatable-read snapshot, whose now() is `asOf`.
+// comes from one read-only repeatable-read snapshot, whose now() is `asOf`. Phase 5a: registration
+// is per year, so the registered voters are those of one year: the election's (its stored
+// manifest's year) with ?election=, else (no election, or no manifest stored here yet) this tier's
+// current year. The answer's shape is unchanged.
 import type { FastifyInstance } from 'fastify';
 import {
   COUNTS_FORMAT,
@@ -15,12 +18,14 @@ import {
 import { withTransaction, type Queryable } from './db.js';
 import type { TierContext, TierExtension } from './extension.js';
 import { parseOrBadRequest } from './http.js';
+import { readCurrentYear, readElectionYear } from './lifecycle/demo-year.js';
 import { clientRateLimiter, enforceClientRateLimit, type RateLimitRule } from './rate-limit.js';
 
-/** Registered voters per county id for the given counties (missing ids count as 0). */
+/** Registered voters of `year` per county id for the given counties (missing ids count as 0). */
 export type RegisteredVotersQuery = (
   q: Queryable,
   countyIds: readonly string[],
+  year: number,
 ) => Promise<ReadonlyMap<string, number>>;
 
 export const COUNTS_RATE_LIMIT: RateLimitRule = { max: 120, windowMs: 60_000 };
@@ -61,7 +66,13 @@ export async function readTierCounts(
     async (client): Promise<TierCounts> => {
       const now = await client.query<{ now: Date }>('SELECT now() AS now');
       const asOf = (now.rows[0]?.now ?? new Date()).toISOString();
-      const registered = registeredVoters === null ? null : await registeredVoters(client, scope);
+      let registered: ReadonlyMap<string, number> | null = null;
+      if (registeredVoters !== null) {
+        const year =
+          (electionId === null ? null : await readElectionYear(client, electionId)) ??
+          (await readCurrentYear(client, ctx));
+        registered = await registeredVoters(client, scope, year);
+      }
       const ballots = electionId === null ? null : await ballotCounts(client, electionId, scope);
       const counties = scope.map((countyId): CountyCounts => ({
         countyId,

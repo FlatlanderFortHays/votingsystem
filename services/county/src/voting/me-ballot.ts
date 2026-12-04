@@ -2,19 +2,21 @@
 // county. Issues the alias on the first call while the election is OPEN, then answers with the
 // alias, the next ballot number, the active voting key (and whether the state and federal stored
 // it), how many voting keys are left, the re-vote limit and the county's stored signed manifest.
-// Nothing about the voter is logged.
+// Nothing about the voter is logged. Phase 5a: the election is checked first, then the voter must be
+// registered for the election's year (its manifest's year).
 import type { FastifyInstance } from 'fastify';
 import { bytesToB64u } from '@vs/crypto/ledger';
 import { parseOrBadRequest, type Queryable } from '@vs/server-core';
 import { requireOpenElection } from '@vs/server-core/voting';
 import {
+  manifestYear,
   MAX_VOTING_KEYS_PER_ALIAS,
   MY_BALLOT_FORMAT,
   MyBallotQuerySchema,
   type MyBallotResponse,
   type VotingKeyView,
 } from '@vs/shared';
-import { issueAlias, requireRegistered } from './aliases.js';
+import { issueAlias, requireRegisteredFor } from './aliases.js';
 import type { CountyVotingDeps } from './extension.js';
 
 /** The alias's active voting key (0 or 1) with its readiness, and how many keys it ever had. */
@@ -55,8 +57,8 @@ export function registerMyBallotRoute(app: FastifyInstance, d: CountyVotingDeps)
     const session = await auth.requireSession(request, ['voter']);
     d.limit.myBallotAccount(request, session.principalId);
     const { election } = parseOrBadRequest(MyBallotQuerySchema, request.query);
-    await requireRegistered(ctx.pool, session.principalId);
     const open = await requireOpenElection(ctx.pool, election, ctx.now());
+    await requireRegisteredFor(ctx.pool, session.principalId, manifestYear(open.manifest));
     const alias = await issueAlias(ctx, session.principalId, election);
     const countyId = ctx.tier.id;
     const keys = await votingKeysOf(ctx.pool, election, countyId, alias);

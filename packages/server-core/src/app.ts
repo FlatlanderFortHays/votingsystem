@@ -1,8 +1,13 @@
 // The Fastify app every tier runs: the Phase 1 public, read-only routes plus any extensions.
-import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
+import Fastify, {
+  type FastifyInstance,
+  type FastifyRequest,
+  type FastifyServerOptions,
+} from 'fastify';
 import { z } from 'zod';
-import { bytesToB64u, GENESIS_HASH } from '@vs/crypto/ledger';
+import { b64uToBytes, bytesToB64u, GENESIS_HASH } from '@vs/crypto/ledger';
 import {
+  listTiers,
   AlertQuerySchema,
   BoardQuerySchema,
   ElectionIdSchema,
@@ -11,6 +16,7 @@ import {
   type AlertList,
   type BoardHead as BoardHeadWire,
   type BoardPage,
+  type DemoYearStatus,
   type Health,
   type JurisdictionsConfig,
   type ReconcileStatus,
@@ -21,13 +27,21 @@ import { listAlerts } from './alerts.js';
 import { boardEntryToWire, type BoardStore } from './board.js';
 import { corsOriginsFor, installCors } from './cors.js';
 import { withTransaction, type Pool } from './db.js';
+import type { ServerEnv } from './env.js';
 import type { TierExtension } from './extension.js';
 import { HttpError, installErrorHandlers, parseOrBadRequest } from './http.js';
 import type { TierIdentity } from './identity.js';
+import { readDemoYearStatus } from './lifecycle/demo-year.js';
 import { readTierElectionStatus } from './lifecycle/status.js';
+import { clientRateLimiter, enforceClientRateLimit, RATE_LIMITS } from './rate-limit.js';
 import type { Reconciler } from './reconcile/reconciler.js';
 import { computeReconcileSnapshot, computeReconcileTcList } from './reconcile/snapshot.js';
-import { registerRawBody } from './request-signing.js';
+import {
+  ReplayCache,
+  registerRawBody,
+  TIER_HEADER,
+  verifySignedRequest,
+} from './request-signing.js';
 
 export interface TierAppDeps {
   tier: TierInfo;
@@ -40,6 +54,15 @@ export interface TierAppDeps {
   logger?: FastifyServerOptions['logger']; // tests: false
   webMode?: 'dev' | 'production'; // selects the CORS origin; default 'dev'
   extensions?: readonly TierExtension[]; // Phase 2 routes, registered after the core routes
+  /** Phase 5a: DEMO_YEAR_ENABLED (GET /demo-year reports it; default off), the rate-limit
+   *  multipliers of the public GET /demo-year (default 1) and the tier-signature skew a follower's
+   *  signed GET /demo-year is checked with (default 60 s). runTierService passes its env. */
+  env?: Partial<
+    Pick<
+      ServerEnv,
+      'demoYearEnabled' | 'rateLimitMultiplier' | 'localRateLimitMultiplier' | 'requestMaxSkewMs'
+    >
+  >;
 }
 
 const READ_ONLY = { isolation: 'repeatable read', readOnly: true } as const;
@@ -193,6 +216,62 @@ export function buildTierApp(deps: TierAppDeps): FastifyInstance {
     return withTransaction(
       pool,
       (client) => readTierElectionStatus(client, tier.id, electionId),
+      READ_ONLY,
+    );
+  });
+
+  // Phase 5a: this tier's demo year (spec 5.2): its DEMO_YEAR_ENABLED flag, its calendar year
+  // (America/Chicago), its current year and federal's signed year records it verified and stored
+  // (federal: the ones it signed). Public, like GET /counts.
+  const yearEnv = {
+    demoYearEnabled: deps.env?.demoYearEnabled ?? false,
+    rateLimitMultiplier: deps.env?.rateLimitMultiplier ?? 1,
+    localRateLimitMultiplier:
+      deps.env?.localRateLimitMultiplier ?? deps.env?.rateLimitMultiplier ?? 1,
+  };
+  const demoYearLimiter = clientRateLimiter(RATE_LIMITS.demoYearStatus, yearEnv);
+  // Every state and county polls federal's GET /demo-year at the start of each follow pass, all
+  // over loopback, so per client they would share one bucket (18 followers at a 5 s pass is 216
+  // calls a minute against 120). A follower's request carries its tier signature (peer-client
+  // signs every call): one that verifies against a state's or county's pinned key, inside the
+  // skew window and not replayed, is not counted. Anything else (a browser, a bad or replayed
+  // signature) is limited per client as before.
+  const maxSkewMs = deps.env?.requestMaxSkewMs ?? 60_000;
+  const followerReplays = new ReplayCache(maxSkewMs * 2);
+  const followerKeys = new Map<string, Uint8Array>();
+  for (const peer of listTiers(deps.jurisdictions)) {
+    if ((peer.kind === 'state' || peer.kind === 'county') && peer.publicKey !== null) {
+      followerKeys.set(peer.id, b64uToBytes(peer.publicKey, 32));
+    }
+  }
+  const isSignedFollower = (request: FastifyRequest): boolean => {
+    if (request.headers[TIER_HEADER] === undefined) return false;
+    const result = verifySignedRequest({
+      method: request.method,
+      path: request.url,
+      headers: request.headers,
+      body: new Uint8Array(0),
+      audience: tier.id,
+      nowMs: Date.now(),
+      maxSkewMs,
+      resolvePublicKey: (tierId) => followerKeys.get(tierId) ?? null,
+      replayCache: followerReplays,
+    });
+    return result.ok;
+  };
+  const now = deps.now ?? ((): Date => new Date());
+  app.get('/demo-year', async (request): Promise<DemoYearStatus> => {
+    if (!isSignedFollower(request)) {
+      enforceClientRateLimit(demoYearLimiter, request, deps.webMode ?? 'dev');
+    }
+    return withTransaction(
+      pool,
+      (client) =>
+        readDemoYearStatus(client, {
+          tier: { id: tier.id },
+          env: { demoYearEnabled: yearEnv.demoYearEnabled },
+          now,
+        }),
       READ_ONLY,
     );
   });

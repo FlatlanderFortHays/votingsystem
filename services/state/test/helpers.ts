@@ -166,6 +166,8 @@ export async function startRig(o: RigOptions): Promise<Rig> {
     reconciler: null,
     logger: false,
     extensions,
+    env,
+    ...(o.now ? { now: o.now } : {}),
   });
   await app.listen({ host: '127.0.0.1', port: 0 });
   const port = (app.server.address() as AddressInfo).port;

@@ -33,6 +33,19 @@ BEGIN
 END;
 $function$;
 
+CREATE OR REPLACE FUNCTION vs_demo_year_forward_only()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+  IF EXISTS (SELECT 1 FROM demo_year_records WHERE year >= NEW.year) THEN
+    RAISE EXCEPTION 'vs: demo year % is not after the newest stored year', NEW.year
+      USING ERRCODE = 'VS006';
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+
 CREATE OR REPLACE FUNCTION vs_election_record_check_link()
  RETURNS trigger
  LANGUAGE plpgsql
@@ -114,7 +127,7 @@ CREATE TABLE board_entries (
   CONSTRAINT board_entries_pkey PRIMARY KEY (seq),
   CONSTRAINT board_entries_entry_hash_key UNIQUE (entry_hash),
   CONSTRAINT board_entries_entry_hash_check CHECK (octet_length(entry_hash) = 32),
-  CONSTRAINT board_entries_entry_type_check CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text])),
+  CONSTRAINT board_entries_entry_type_check CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text, 'demo_year'::text])),
   CONSTRAINT board_entries_prev_hash_check CHECK (octet_length(prev_hash) = 32),
   CONSTRAINT board_entries_seq_check CHECK (seq >= 1),
   CONSTRAINT board_entries_sig_check CHECK (octet_length(sig) = 64)
@@ -474,6 +487,29 @@ CREATE TRIGGER spoiled_ballots_no_truncate BEFORE TRUNCATE ON spoiled_ballots FO
 GRANT SELECT, INSERT ON spoiled_ballots TO vote_app;
 
 
+-- Table demo_year_records
+CREATE TABLE demo_year_records (
+  year integer NOT NULL,
+  record jsonb NOT NULL,
+  record_hash bytea NOT NULL,
+  signature bytea NOT NULL,
+  board_seq bigint NOT NULL,
+  applied_at timestamp with time zone NOT NULL,
+  CONSTRAINT demo_year_records_pkey PRIMARY KEY (year),
+  CONSTRAINT demo_year_records_board_seq_key UNIQUE (board_seq),
+  CONSTRAINT demo_year_records_record_hash_key UNIQUE (record_hash),
+  CONSTRAINT demo_year_records_board_seq_fkey FOREIGN KEY (board_seq) REFERENCES board_entries(seq),
+  CONSTRAINT demo_year_records_check CHECK ((record ->> 'format'::text) = 'vs-demo-year/v1'::text AND (record ->> 'year'::text) = year::text),
+  CONSTRAINT demo_year_records_record_hash_check CHECK (octet_length(record_hash) = 32),
+  CONSTRAINT demo_year_records_signature_check CHECK (octet_length(signature) = 64),
+  CONSTRAINT demo_year_records_year_check CHECK (year >= 2000 AND year <= 2100)
+);
+CREATE TRIGGER demo_year_records_append_only BEFORE DELETE OR UPDATE ON demo_year_records FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER demo_year_records_forward_only BEFORE INSERT ON demo_year_records FOR EACH ROW EXECUTE FUNCTION vs_demo_year_forward_only();
+CREATE TRIGGER demo_year_records_no_truncate BEFORE TRUNCATE ON demo_year_records FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
+GRANT SELECT, INSERT ON demo_year_records TO vote_app;
+
+
 -- Table fingerprints
 CREATE TABLE fingerprints (
   state_id text NOT NULL,
@@ -482,13 +518,15 @@ CREATE TABLE fingerprints (
   status text DEFAULT 'clear'::text NOT NULL,
   created_at timestamp with time zone NOT NULL,
   updated_at timestamp with time zone NOT NULL,
+  registration_year integer NOT NULL,
   CONSTRAINT fingerprints_pkey PRIMARY KEY (state_id, statewide_id),
   CONSTRAINT fingerprints_fp_check CHECK (octet_length(fp) = 32),
+  CONSTRAINT fingerprints_registration_year_check CHECK (registration_year >= 2000 AND registration_year <= 2100),
   CONSTRAINT fingerprints_state_id_check CHECK (state_id ~ '^[a-z][a-z0-9-]{0,31}$'::text),
   CONSTRAINT fingerprints_statewide_id_check CHECK (statewide_id ~ '^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$'::text),
   CONSTRAINT fingerprints_status_check CHECK (status = ANY (ARRAY['clear'::text, 'duplicate'::text]))
 );
-CREATE INDEX fingerprints_by_fp ON fingerprints USING btree (fp);
+CREATE INDEX fingerprints_by_year_fp ON fingerprints USING btree (registration_year, fp);
 GRANT SELECT, INSERT ON fingerprints TO vote_app;
 GRANT UPDATE (status, updated_at) ON fingerprints TO vote_app;
 
@@ -573,3 +611,35 @@ CREATE TABLE election_ballot_options (
 CREATE TRIGGER election_ballot_options_append_only BEFORE DELETE OR UPDATE ON election_ballot_options FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
 CREATE TRIGGER election_ballot_options_no_truncate BEFORE TRUNCATE ON election_ballot_options FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
 GRANT SELECT, INSERT ON election_ballot_options TO vote_app;
+
+
+-- Table election_ballot_labels
+CREATE TABLE election_ballot_labels (
+  election_id text NOT NULL,
+  title text NOT NULL,
+  option_labels jsonb NOT NULL,
+  created_at timestamp with time zone NOT NULL,
+  CONSTRAINT election_ballot_labels_pkey PRIMARY KEY (election_id),
+  CONSTRAINT election_ballot_labels_election_id_fkey FOREIGN KEY (election_id) REFERENCES election_state(election_id),
+  CONSTRAINT election_ballot_labels_option_labels_check CHECK (jsonb_typeof(option_labels) = 'array'::text),
+  CONSTRAINT election_ballot_labels_title_check CHECK (char_length(title) >= 1 AND char_length(title) <= 80 AND title = btrim(title))
+);
+CREATE TRIGGER election_ballot_labels_append_only BEFORE DELETE OR UPDATE ON election_ballot_labels FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER election_ballot_labels_no_truncate BEFORE TRUNCATE ON election_ballot_labels FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
+GRANT SELECT, INSERT ON election_ballot_labels TO vote_app;
+
+
+-- Table demo_year_actions
+CREATE TABLE demo_year_actions (
+  id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
+  year integer NOT NULL,
+  principal_id uuid NOT NULL,
+  created_at timestamp with time zone NOT NULL,
+  CONSTRAINT demo_year_actions_pkey PRIMARY KEY (id),
+  CONSTRAINT demo_year_actions_year_key UNIQUE (year),
+  CONSTRAINT demo_year_actions_principal_id_fkey FOREIGN KEY (principal_id) REFERENCES principals(id),
+  CONSTRAINT demo_year_actions_year_fkey FOREIGN KEY (year) REFERENCES demo_year_records(year)
+);
+CREATE TRIGGER demo_year_actions_append_only BEFORE DELETE OR UPDATE ON demo_year_actions FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER demo_year_actions_no_truncate BEFORE TRUNCATE ON demo_year_actions FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
+GRANT SELECT, INSERT ON demo_year_actions TO vote_app;

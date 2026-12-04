@@ -11,6 +11,7 @@ import {
   TierIdSchema,
   UuidSchema,
 } from './primitives.js';
+import { YearSchema } from './year.js';
 
 export const StatusTokenSchema = B64u32Schema;
 export const ApplicationStatusSchema = z.enum([
@@ -27,7 +28,13 @@ export const RegistrarRejectReasonSchema = z.enum([
   'duplicate_application',
   'other',
 ]);
-export const StateRejectReasonSchema = z.enum(['dmv_no_match', 'already_registered']);
+// 'registration_year_passed' (Phase 5a): the application's registration year ended before it was
+// decided (a county approve, or the state's registry answer, after January 1st or Start next year).
+export const StateRejectReasonSchema = z.enum([
+  'dmv_no_match',
+  'already_registered',
+  'registration_year_passed',
+]);
 export const ReviewReasonSchema = z.enum(['same_name_and_dob', 'cross_state_match']);
 export const ApplicationReasonSchema = z.enum([
   'identity_not_verified',
@@ -38,12 +45,15 @@ export const ApplicationReasonSchema = z.enum([
   'already_registered',
   'same_name_and_dob',
   'cross_state_match',
+  'registration_year_passed',
 ]);
 
 // ---- county, public ----
 export const ApplicationRequestSchema = z.strictObject({
   countyId: TierIdSchema,
   identity: IdentityInputSchema,
+  // Phase 5a: the year the page registers for; absent: the county's current year (the old site).
+  registrationYear: YearSchema.optional(),
 });
 export const ApplicationCreatedSchema = z.strictObject({
   applicationId: UuidSchema,
@@ -107,6 +117,80 @@ export const VoterRegistrationViewSchema = z.strictObject({
   statewideId: StatewideIdSchema.nullable(),
 });
 
+// ---- county, Phase 5a: registration per year ----
+export const APPLICATION_REGISTRATION_FORMAT = 'vs-application-registration/v1';
+/** 'renewal': the registration renewed an account of an earlier year (same principal, passkeys). */
+export const AccountKindSchema = z.enum(['new', 'renewal']);
+// GET /applications/:id/registration (status token as Bearer). No PII.
+export const ApplicationRegistrationViewSchema = z
+  .strictObject({
+    format: z.literal(APPLICATION_REGISTRATION_FORMAT),
+    applicationId: UuidSchema,
+    countyId: TierIdSchema,
+    registrationYear: YearSchema,
+    status: ApplicationStatusSchema,
+    reason: ApplicationReasonSchema.nullable(),
+    account: AccountKindSchema.nullable(), // null unless status is registered or pending_review
+    passkeyEnrolled: z.boolean().nullable(), // null exactly when account is null
+    submittedAt: IsoTimestampSchema,
+    updatedAt: IsoTimestampSchema,
+  })
+  .superRefine((v, ctx) => {
+    if ((v.account === null) !== (v.passkeyEnrolled === null)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['passkeyEnrolled'],
+        message: 'passkeyEnrolled is null exactly when account is null',
+      });
+    }
+    if (v.account !== null && v.status !== 'registered' && v.status !== 'pending_review') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['account'],
+        message: 'account is shown only for a registered or pending_review application',
+      });
+    }
+  });
+
+export const VOTER_REGISTRATIONS_FORMAT = 'vs-voter-registrations/v1';
+export const MAX_VOTER_REGISTRATIONS = 20;
+// GET /voter/registrations (voter session): every application of this voter account, newest year
+// first.
+export const VoterRegistrationsViewSchema = z.strictObject({
+  format: z.literal(VOTER_REGISTRATIONS_FORMAT),
+  countyId: TierIdSchema,
+  currentYear: YearSchema, // the county's current year
+  registrations: z
+    .array(
+      z.strictObject({
+        applicationId: UuidSchema,
+        registrationYear: YearSchema,
+        status: ApplicationStatusSchema,
+        reason: ApplicationReasonSchema.nullable(),
+        statewideId: StatewideIdSchema.nullable(),
+      }),
+    )
+    .max(MAX_VOTER_REGISTRATIONS),
+});
+
+export const RECOVER_ACCOUNT_FORMAT = 'vs-recover-account/v1';
+export const RecoverAccountOutcomeSchema = z.enum(['recovered', 'code_issued', 'revoked_held']);
+// POST /registrar/applications/:id/recover-account (registrar). Body: RecoveryRequestSchema. No PII,
+// no id of the recovered application.
+export const RecoverAccountResponseSchema = z
+  .strictObject({
+    format: z.literal(RECOVER_ACCOUNT_FORMAT),
+    applicationId: UuidSchema, // the submitted application that proved the details (now rejected)
+    countyId: TierIdSchema,
+    registrationYear: YearSchema,
+    outcome: RecoverAccountOutcomeSchema,
+    enrollmentCode: EnrollmentCodeIssueSchema.nullable(), // shown once
+  })
+  .refine((r) => (r.enrollmentCode === null) === (r.outcome === 'revoked_held'), {
+    path: ['enrollmentCode'],
+    message: "a code is issued exactly when the outcome is not 'revoked_held'",
+  });
+
 // ---- county -> state (tier-signed) ----
 export const DmvVerifyRequestSchema = z.strictObject({
   countyId: TierIdSchema,
@@ -117,6 +201,7 @@ export const RegistryRequestSchema = z.strictObject({
   countyId: TierIdSchema,
   applicationId: UuidSchema,
   identity: IdentityInputSchema,
+  registrationYear: YearSchema, // Phase 5a: required (every tier restarts together)
 });
 export const RegistryResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({
@@ -173,6 +258,7 @@ export const FingerprintRequestSchema = z.strictObject({
   fp: B64u32Schema,
   /** HMAC-SHA256(K_states, lp("vs/fp-keycheck/v1")): lets federal see that all states share K_states. */
   keyCheck: B64u32Schema,
+  registrationYear: YearSchema, // Phase 5a: fingerprints match only within one year
 });
 export const FingerprintResponseSchema = z.strictObject({
   statewideId: StatewideIdSchema,
@@ -206,6 +292,11 @@ export type RecoveryRequest = z.infer<typeof RecoveryRequestSchema>;
 export type EnrollmentCodeIssue = z.infer<typeof EnrollmentCodeIssueSchema>;
 export type RegistrarActionResponse = z.infer<typeof RegistrarActionResponseSchema>;
 export type VoterRegistrationView = z.infer<typeof VoterRegistrationViewSchema>;
+export type AccountKind = z.infer<typeof AccountKindSchema>;
+export type ApplicationRegistrationView = z.infer<typeof ApplicationRegistrationViewSchema>;
+export type VoterRegistrationsView = z.infer<typeof VoterRegistrationsViewSchema>;
+export type RecoverAccountOutcome = z.infer<typeof RecoverAccountOutcomeSchema>;
+export type RecoverAccountResponse = z.infer<typeof RecoverAccountResponseSchema>;
 export type DmvVerifyRequest = z.infer<typeof DmvVerifyRequestSchema>;
 export type DmvVerifyResponse = z.infer<typeof DmvVerifyResponseSchema>;
 export type RegistryRequest = z.infer<typeof RegistryRequestSchema>;

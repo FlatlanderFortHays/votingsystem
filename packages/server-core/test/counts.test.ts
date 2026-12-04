@@ -2,6 +2,8 @@
 // ?election= ballot numbers from the ballots table, the 400 on unknown query parameters and the
 // rate limit. Runs on the county test database with the common migrations only; the registered
 // count comes from a fake RegisteredVotersQuery (the real ones are tested at county and state).
+// Phase 5a: the registered count is for one year: the election's (its stored manifest's year) with
+// ?election=, else the tier's current year.
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
@@ -13,15 +15,30 @@ import {
   type RegisteredVotersQuery,
 } from '../src/counts.js';
 import {
+  buildDemoYearRecord,
+  demoYearRecordHash,
+  electionRecordHash,
+  signDemoYearRecord,
+} from '@vs/crypto/election';
+import {
   buildTierApp,
   createBoardStore,
   createTierContext,
   parseServerEnv,
+  withTransaction,
   type Pool,
   type TierIdentity,
 } from '../src/index.js';
+import {
+  applyElectionRecord,
+  DEMO_YEAR_LOCK_KEY,
+  ELECTION_LOCK_KEY,
+  storeDemoYearRecord,
+  storeElectionManifest,
+} from '../src/lifecycle/index.js';
 import { insertTestBallot, resetTestDatabase } from './helpers/db.js';
 import { aliasN, randomIdentity, repoConfig, tcN } from './helpers/fixtures.js';
+import { FederalSim, identityOf, testIdentities } from './lifecycle/helpers.js';
 
 const cfg = repoConfig();
 
@@ -198,3 +215,114 @@ describe('GET /counts', { skip: underHarness() ? false : 'run through npm test' 
     assert.deepEqual(keys, ['asOf', 'counties', 'electionId', 'format', 'kind', 'tier']);
   });
 });
+
+describe(
+  'GET /counts: registered voters per year (Phase 5a)',
+  { skip: underHarness() ? false : 'run through npm test' },
+  () => {
+    const { cfg: keyed, identities } = testIdentities();
+    const federal = identityOf(identities, 'federal');
+    const pine = identityOf(identities, 'pine');
+    let pool: Pool;
+    let app: FastifyInstance;
+    const years: number[] = [];
+    const clock = { ms: Date.parse('2026-12-01T12:00:00.000Z') };
+    const byYear: RegisteredVotersQuery = async (_q, countyIds, year) => {
+      years.push(year);
+      return new Map(countyIds.map((id) => [id, year - 2000]));
+    };
+
+    /** Record 1 and a manifest for `electionId` at pine (version 2 with `year`, else 1). */
+    const holdManifest = async (electionId: string, year: number | null): Promise<void> => {
+      const sim = new FederalSim(keyed, federal, electionId);
+      if (year !== null) sim.v2 = { year };
+      sim.step();
+      sim.finalize();
+      await withTransaction(pool, async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock($1)', [ELECTION_LOCK_KEY]);
+        const signed = sim.records[0]!;
+        await applyElectionRecord(client, board, {
+          signed,
+          recordHash: electionRecordHash(signed.record),
+          appliedAt: new Date(clock.ms),
+        });
+        await storeElectionManifest(client, board, {
+          signed: sim.manifest!,
+          manifestHash: sim.manifestHash!,
+          storedAt: new Date(clock.ms),
+        });
+      });
+    };
+    const board = createBoardStore(pine);
+
+    before(async () => {
+      pool = await resetTestDatabase('county');
+      const tier = getTier(keyed, 'pine');
+      const env = parseServerEnv({
+        TIER_ID: 'pine',
+        DATABASE_URL: testDb('county').app,
+        RATE_LIMIT_MULTIPLIER: '100',
+        DEMO_YEAR_ENABLED: 'true',
+      });
+      const ctx = createTierContext({
+        tier,
+        jurisdictions: keyed,
+        identity: pine,
+        pool,
+        board,
+        env,
+        now: () => new Date(clock.ms),
+      });
+      app = buildTierApp({
+        tier,
+        jurisdictions: keyed,
+        identity: pine,
+        pool,
+        board,
+        reconciler: null,
+        logger: false,
+        extensions: [createCountsExtension(ctx, { registeredVoters: byYear })],
+      });
+      await app.ready();
+      await holdManifest('v1-election', null);
+      await holdManifest('v2-2027', 2027);
+    });
+    after(async () => {
+      await app?.close();
+      await pool?.end();
+    });
+
+    const registered = async (url: string): Promise<number | null> => {
+      const res = await app.inject({ method: 'GET', url });
+      assert.equal(res.statusCode, 200, res.body);
+      return TierCountsSchema.parse(res.json()).counties[0]?.registeredVoters ?? null;
+    };
+
+    it('without an election, or one with no manifest here: the current year', async () => {
+      assert.equal(await registered('/counts'), 26);
+      assert.equal(await registered('/counts?election=unknown-here'), 26);
+      assert.deepEqual(years.splice(0), [2026, 2026]);
+    });
+
+    it("with an election: its manifest's year (version 1 is 2026's)", async () => {
+      assert.equal(await registered('/counts?election=v2-2027'), 27);
+      assert.equal(await registered('/counts?election=v1-election'), 26);
+      assert.deepEqual(years.splice(0), [2027, 2026]);
+    });
+
+    it("federal's year record raises the current year; an election keeps its own year", async () => {
+      await withTransaction(pool, async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock($1)', [DEMO_YEAR_LOCK_KEY]);
+        const record = buildDemoYearRecord({ year: 2028, at: new Date(clock.ms).toISOString() });
+        await storeDemoYearRecord(client, board, {
+          signed: signDemoYearRecord(record, federal),
+          recordHash: demoYearRecordHash(record),
+          appliedAt: new Date(clock.ms),
+        });
+      });
+      assert.equal(await registered('/counts'), 28);
+      assert.equal(await registered('/counts?election=v2-2027'), 27);
+      assert.deepEqual(years.splice(0), [2028, 2027]);
+    });
+  },
+);

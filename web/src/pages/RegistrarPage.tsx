@@ -96,7 +96,7 @@ export function RegistrarPage() {
           <p>
             Sign in with your registrar passkey for {countyName(cfg, countyId)}. The first registrar
             of a county gets a one-time code from <code>npm run admin:bootstrap</code>, or from
-            Become a registrar under <Link to={PAGE_PATHS['manage-dev']}>Dev options</Link>, and
+            Become a registrar under <Link to={PAGE_PATHS['manage-dev']}>Staff roles</Link>, and
             creates a passkey on the <Link to={staffEnrollPath(countyId)}>staff enroll page</Link>.
           </p>
           {ended && (

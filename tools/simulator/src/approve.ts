@@ -1,6 +1,9 @@
 // One pass of the automatic simulated registrar (DESIGN 20; site restructure spec B3). As each
 // county's registrar, with the sessions setup made, it approves every submitted application the
-// simulator did not create (a person's own, from the website's Register to vote flow) and issues an
+// simulator did not create (a person's own, from the website's Register to vote flow) once it is
+// checked in (POST /sim/check-in, the wizard's simulated DMV check-in; Phase 5a spec 7.9) or, for a
+// site that never checks in, once it is SIM_AUTO_APPROVE.uncheckedApproveAfterMs old; never an
+// application used for "Lost your passkey?" (a recovery vehicle). It issues an
 // enrollment code (a) when the approval registered the applicant at once and (b) when the
 // applicant's own browser asked for one (a code request, mycode.ts). The codes are held in memory
 // only until they expire: never in sim-data, never logged, never in the status (only their count).
@@ -30,6 +33,7 @@ import {
 import { WrongSessionError, type ActorSession } from './actors.js';
 import { forEachLimited, type SimContext } from './context.js';
 import { InterruptedError, SimJobError } from './errors.js';
+import { isCheckedIn, pruneCheckIns } from './check-in.js';
 import { simErrorOf } from './jobs.js';
 import { simulatedLicences } from './register.js';
 import { SIM_ISSUED_CODES_FORMAT, SIM_ISSUED_CODES_MAX, SimDataError } from './store.js';
@@ -78,6 +82,8 @@ export interface ApprovalPassResult {
   pass: SimAutoApprovePass;
   /** A per-pass budget stopped the pass while work remained. */
   capHit: boolean;
+  /** A person's own application waits for its check-in or for the unchecked fallback age. */
+  waiting: boolean;
 }
 
 /** Drops expired manual codes (called whenever the status is read or a code is asked for). */
@@ -209,6 +215,8 @@ export async function runApprovalPass(
   pruneManualCodes(sim);
   pruneCodeRequests(sim);
   const startMs = sim.now().getTime();
+  pruneCheckIns(sim.checkIns, startMs);
+  pruneCheckIns(sim.recoveryVehicles, startMs);
   memory.issued ??= await readIssued(sim, startMs);
   const issued = memory.issued;
   for (const [id, e] of issued) if (e.expiresMs <= startMs) issued.delete(id);
@@ -225,12 +233,15 @@ export async function runApprovalPass(
   let approved = 0;
   let codesIssued = 0;
   let capHit = false;
+  let waiting = false;
   let problem: SimError | null = null;
   let heldAny = false;
   const budget = { approvals: A.maxApprovalsPerPass, codes: A.maxCodesPerPass };
   const issuedThisPass = new Set<string>();
   const simulatedIds = new Set(
-    [...sim.voters.values()].flatMap((list) => list.map((v) => v.applicationId)),
+    [...sim.voters.values()].flatMap((list) =>
+      list.flatMap((v) => v.registrations.map((r) => r.applicationId)),
+    ),
   );
   const licencesOf = (countyId: string): Set<string> => {
     let set = memory.licences.get(countyId);
@@ -274,10 +285,16 @@ export async function runApprovalPass(
       schema: RegistrarQueueSchema,
     });
 
-    // ---- 3b. approvals (oldest first) ----
+    // ---- 3b. approvals (oldest first): checked in, or old enough (the unchecked fallback) ----
     for (const app of queue.submitted) {
       if (!own(app)) continue;
       const id = app.applicationId;
+      if (sim.recoveryVehicles.has(id)) continue; // "Lost your passkey?": never approved
+      const old = Date.parse(app.submittedAt) <= sim.now().getTime() - A.uncheckedApproveAfterMs;
+      if (!isCheckedIn(sim, id, countyId) && !old) {
+        waiting = true;
+        continue;
+      }
       const back = memory.appBackoff.get(id);
       if (back !== undefined && back.untilMs > sim.now().getTime()) continue;
       if (budget.approvals <= 0) {
@@ -295,6 +312,7 @@ export async function runApprovalPass(
         });
         approved += 1;
         memory.appBackoff.delete(id);
+        sim.checkIns.delete(id);
         // Registered at once: the code comes with the approval; hold it for the applicant.
         if (answer.enrollmentCode !== null) hold(countyId, id, answer.enrollmentCode);
       } catch (error) {
@@ -475,7 +493,7 @@ export async function runApprovalPass(
       countiesSkipped,
     });
   }
-  return { pass, capHit };
+  return { pass, capHit, waiting };
 }
 
 /** Whether a code request is still open for a county the next pass will check. */

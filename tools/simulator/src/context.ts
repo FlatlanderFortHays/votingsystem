@@ -2,12 +2,12 @@
 // the voter cache the status view reads. Voter flows run through forEachLimited with
 // MAX_VOTER_FLOWS, and only one job runs at a time, so at most 8 are in flight overall. The
 // automatic simulated registrar (auto-approve.ts) shares the registrar sessions and the held codes.
-import type { JurisdictionsConfig, SimManualCode, SimMode, SimStatus } from '@vs/shared';
+import type { JurisdictionsConfig, SimManualCode, SimMode, SimYearView } from '@vs/shared';
 import type { RetrySchedule, VoteDriver, VoteRunResult, VotingClientEnv } from '@vs/voting-client';
 import type { ActorSession, WebIdentity } from './actors.js';
 import type { SimLog } from './log.js';
 import type { Random } from './popularity.js';
-import type { SimStore, SimVoter, SimVotesFile } from './store.js';
+import type { SimIndexEntry, SimStore, SimVoter, SimVotesFile } from './store.js';
 import type { TierClient } from './tiers.js';
 
 /** @vs/voting-client's runVote (the website's own flow); tests inject a stub. */
@@ -93,14 +93,45 @@ export interface SimContext {
   readonly codeRequests: Map<string, CodeRequest>;
   /** Starts the automatic simulated registrar's next pass early; a no-op without one. */
   nudgeApprover: () => void;
-  /** The newest election the simulator randomized. */
-  election: SimStatus['election'];
   /**
-   * Simulate voting's votes files as last read or written, by election id, then county id (only
-   * the newest election's and the one voting ran for are kept). The status reads counts from it.
+   * The simulator's elections (sim-data/elections-index.json as last read or written), newest
+   * first. The v5 status lists them; the frozen v4 status shows the newest as `election`.
+   */
+  elections: SimIndexEntry[];
+  /**
+   * Simulate voting's votes files as last read or written, by election id, then county id (loaded
+   * at startup for the newest SIM_VOTES_CACHED_AT_START elections, and kept for every election a
+   * vote job ran on). The status reads counts from it.
    */
   readonly votes: Map<string, Map<string, SimVotesFile>>;
+  /**
+   * The demo year as the simulator last read it from federal's GET /demo-year (Phase 5a spec 7.5):
+   * records verified against the PINNED federal key; current = max(calendar year, newest verified
+   * record) while federal's DEMO_YEAR_ENABLED is on.
+   */
+  year: SimYearView;
+  /**
+   * DMV check-ins (Phase 5a spec 7.9), by application id, oldest first: a person's own submitted
+   * application whose browser checked in (POST /sim/check-in, proved by its status token). Memory
+   * only, never logged; at most SIM_CHECK_IN.max, each dropped after SIM_CHECK_IN.ttlMs. The
+   * automatic simulated registrar approves these at once.
+   */
+  readonly checkIns: Map<string, CheckIn>;
+  /**
+   * Applications used for "Lost your passkey?" (POST /sim/recovery-check-in), by application id:
+   * the automatic simulated registrar never approves them (memory only, bounded like checkIns).
+   */
+  readonly recoveryVehicles: Map<string, CheckIn>;
 }
+
+/** A remembered check-in (or recovery vehicle): its county and when (sim.now() ms). */
+export interface CheckIn {
+  countyId: string;
+  atMs: number;
+}
+
+/** The newest N elections' votes files are loaded at startup (the v5 status shows their voting). */
+export const SIM_VOTES_CACHED_AT_START = 5;
 
 export interface CodeRequest {
   countyId: string;

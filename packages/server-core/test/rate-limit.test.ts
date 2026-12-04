@@ -38,6 +38,9 @@ describe('RATE_LIMITS / scaledRule', () => {
       mismatch: { max: 10, windowMs: 600_000 },
       ballotCheck: { max: 120, windowMs: 60_000 },
       roster: { max: 30, windowMs: 60_000 },
+      // Phase 5a: POST /demo-year (Start next year) and every tier's GET /demo-year.
+      demoYear: { max: 2, windowMs: 3_600_000 },
+      demoYearStatus: { max: 120, windowMs: 60_000 },
     });
     assert.deepEqual(VISITOR_TOTAL_LIMITS, {
       apply: { max: 60, windowMs: 600_000 },
@@ -47,6 +50,7 @@ describe('RATE_LIMITS / scaledRule', () => {
       cast: { max: 300, windowMs: 600_000 },
       spoiled: { max: 200, windowMs: 600_000 },
       mismatch: { max: 50, windowMs: 600_000 },
+      demoYear: { max: 4, windowMs: 3_600_000 },
     });
   });
 

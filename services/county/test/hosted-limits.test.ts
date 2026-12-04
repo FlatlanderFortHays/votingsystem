@@ -5,13 +5,14 @@
 // VISITOR_APPLICATION_LIMIT keeps part of it for the simulator. All visitors together also share one
 // apply bucket, so rotating /64s gains nothing (review F1).
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
 import type pg from 'pg';
 import { layoutOfCounty, regularIdentity } from '@vs/identities';
 import { RATE_LIMITS, VISITOR_TOTAL_LIMITS } from '@vs/server-core';
-import { ApplicationCreatedSchema, type IdentityInput } from '@vs/shared';
+import { ApplicationCreatedSchema, calendarYear, type IdentityInput } from '@vs/shared';
 import { underHarness } from '@vs/test-harness/env';
-import { plainIdentity, startTiers, superClient, type Tiers } from './helpers/tiers.js';
+import { moveYear, plainIdentity, startTiers, superClient, type Tiers } from './helpers/tiers.js';
 
 const LIMIT = 3;
 const VISITOR_LIMIT = 2;
@@ -47,6 +48,7 @@ describe('county hosted limits', { skip: underHarness() ? false : 'run through n
         LOCAL_RATE_LIMIT_MULTIPLIER: '1000',
         APPLICATION_LIMIT: String(LIMIT),
         VISITOR_APPLICATION_LIMIT: String(VISITOR_LIMIT),
+        DEMO_YEAR_ENABLED: 'true',
       },
     });
     pineLayout = layoutOfCounty(tiers.cfg, 'pine');
@@ -128,6 +130,33 @@ describe('county hosted limits', { skip: underHarness() ? false : 'run through n
       (await apply({ countyId: 'cedar', identity: nextIdentity() })).statusCode,
       400,
       'wrong_county before the limit',
+    );
+  });
+
+  it('Phase 5a: the limits count per registration year; a new year has room again', async () => {
+    // APPLICATION_LIMIT is full for this year (the test above). The demo moves on a year.
+    const Y = calendarYear(new Date());
+    assert.equal((await apply({ countyId: 'pine', identity: nextIdentity() })).statusCode, 409);
+    const federal = tiers.identities.get('federal');
+    assert.ok(federal);
+    await moveYear(tiers.pine, federal, Y + 1);
+    const res = await apply({ countyId: 'pine', identity: nextIdentity() });
+    assert.equal(res.statusCode, 201, res.body);
+    const id = ApplicationCreatedSchema.parse(res.json()).applicationId;
+    const { rows } = await db.query<{ registration_year: number }>(
+      'SELECT registration_year FROM applications WHERE id = $1',
+      [id],
+    );
+    assert.equal(rows[0]?.registration_year, Y + 1);
+    const byYear = await db.query<{ registration_year: number; n: number }>(
+      'SELECT registration_year, count(*)::int AS n FROM applications GROUP BY 1 ORDER BY 1',
+    );
+    assert.deepEqual(
+      byYear.rows.map((r) => [r.registration_year, r.n]),
+      [
+        [Y, LIMIT],
+        [Y + 1, 1],
+      ],
     );
   });
 
@@ -224,6 +253,23 @@ describe(
       assert.equal(await codes(), before + max, 'nothing written by the refused requests');
       // The simulator's registrar (local class, no header) has its own budget.
       assert.equal((await issue(id)).statusCode, 200);
+    });
+
+    it('Phase 5a: recover-account spends the same code budget (429 before the session)', async () => {
+      const recover = (ip: string, authorization: string = registrar) =>
+        tiers.pine.app.inject({
+          method: 'POST',
+          url: `/registrar/applications/${randomUUID()}/recover-account`,
+          payload: { identityReverified: true },
+          headers: { authorization, 'cf-connecting-ip': ip },
+          remoteAddress: '127.0.0.1',
+        });
+      // The client of the test above used its budget up: refused before anything else.
+      const spent = await recover('2001:db8:77::3', 'Bearer garbage');
+      assert.equal(spent.statusCode, 429, spent.body);
+      // A fresh client with the same (spent) registrar account: refused per account.
+      const account = await recover('2001:db8:79::1');
+      assert.equal(account.statusCode, 429, account.body);
     });
   },
 );

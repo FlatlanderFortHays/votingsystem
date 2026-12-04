@@ -510,3 +510,160 @@ describe('manifestHash', () => {
     assert.equal(manifestHash(built).length, 43);
   });
 });
+
+// Phase 5a: version 2 manifests carry the year, the election's own name and team names.
+describe('version 2 manifests (Phase 5a)', () => {
+  const VALE = { contestId: 'president', optionId: 'vale' };
+  const v2 = (over: Partial<Parameters<typeof buildManifest>[1]> = {}): ElectionManifest =>
+    buildManifest(cfg, {
+      electionId: ELECTION,
+      opensAt: OPENS,
+      closesAt: CLOSES,
+      trustees,
+      year: 2027,
+      ...over,
+    });
+
+  it('builds with the year, the title and renamed teams, and verifies', () => {
+    const m = v2({
+      title: '2027 Presidential Election',
+      includeOptional: [VALE],
+      optionLabels: [
+        { contestId: 'president', optionId: 'rivers', label: 'Red Team' },
+        { contestId: 'president', optionId: 'vale', label: 'Green Team' },
+      ],
+    });
+    assert.equal(m.version, 2);
+    if (m.version !== 2) return;
+    assert.equal(m.year, 2027);
+    assert.equal(m.title, '2027 Presidential Election');
+    assert.deepEqual(
+      m.contests[0]!.options.map((o) => o.label),
+      ['Red Team', 'Blair Summit', 'Casey Meadow', 'Skip this contest', 'Green Team'],
+    );
+    assert.equal(m.contests[1]!.options[0]!.label, 'Dana Frost'); // other contests: template
+    const check = verifySignedManifest(signManifest(m, federal), expected);
+    assert.equal(check.ok, true, check.ok ? '' : `${check.reason}: ${check.detail}`);
+  });
+
+  it('defaults: the template title and labels', () => {
+    const m = v2();
+    assert.equal(m.version, 2);
+    assert.equal(m.title, cfg.ballotTemplate.title);
+    assert.deepEqual(m.contests, built.contests);
+    assert.equal(verifySignedManifest(signManifest(m, federal), expected).ok, true);
+  });
+
+  it('invalid_labels: an option not on the ballot, a duplicate name', () => {
+    expectManifestError(
+      () => v2({ optionLabels: [{ contestId: 'president', optionId: 'vale', label: 'Green' }] }),
+      'invalid_labels',
+    );
+    expectManifestError(
+      () =>
+        v2({
+          optionLabels: [{ contestId: 'president', optionId: 'rivers', label: 'blair summit' }],
+        }),
+      'invalid_labels',
+    );
+    // includeOptional problems keep their own code.
+    expectManifestError(
+      () => v2({ includeOptional: [{ contestId: 'president', optionId: 'rivers' }] }),
+      'unknown_optional_option',
+    );
+  });
+
+  it('invalid_manifest: out-of-bounds text, or a title or labels without a year', () => {
+    expectManifestError(() => v2({ title: 'x'.repeat(81) }), 'invalid_manifest');
+    expectManifestError(
+      () =>
+        v2({ optionLabels: [{ contestId: 'president', optionId: 'rivers', label: 'Red\u202e' }] }),
+      'invalid_manifest',
+    );
+    expectManifestError(
+      () =>
+        buildManifest(cfg, {
+          electionId: ELECTION,
+          opensAt: OPENS,
+          closesAt: CLOSES,
+          trustees,
+          title: 'No year',
+        }),
+      'invalid_manifest',
+    );
+    expectManifestError(
+      () =>
+        buildManifest(cfg, {
+          electionId: ELECTION,
+          opensAt: OPENS,
+          closesAt: CLOSES,
+          trustees,
+          optionLabels: [],
+        }),
+      'invalid_manifest',
+    );
+  });
+
+  it('verification: renamed teams and a free title pass; the structure is pinned', () => {
+    const base = v2();
+    const resignedV2 = (mutate: (m: ElectionManifest) => void): SignedManifest => {
+      const m = structuredClone(base);
+      mutate(m);
+      return signManifest(m, federal);
+    };
+    const ok = verifySignedManifest(
+      resignedV2((m) => {
+        m.title = 'Any name at all';
+        m.contests[0]!.options[0]!.label = 'Someone Else';
+      }),
+      expected,
+    );
+    assert.equal(ok.ok, true, ok.ok ? '' : `${ok.reason}: ${ok.detail}`);
+    expectReject(
+      resignedV2((m) => {
+        m.contests[0]!.options.push({ optionId: 'mallory', label: 'Mallory' });
+      }),
+      'contests_mismatch',
+    );
+    expectReject(
+      resignedV2((m) => {
+        m.contests[0]!.options = m.contests[0]!.options.filter((o) => o.optionId !== 'summit');
+      }),
+      'contests_mismatch',
+    );
+    expectReject(
+      resignedV2((m) => {
+        m.contests[0]!.options.reverse();
+      }),
+      'contests_mismatch',
+    );
+    // Labels out of bounds or repeated fail parsing.
+    expectReject(
+      resignedV2((m) => {
+        m.contests[0]!.options[1]!.label = m.contests[0]!.options[0]!.label.toUpperCase();
+      }),
+      'malformed',
+    );
+    expectReject(
+      resignedV2((m) => {
+        m.contests[0]!.options[0]!.label = 'x'.repeat(41);
+      }),
+      'malformed',
+    );
+  });
+
+  it('a version 1 manifest with a renamed label or title is still refused', () => {
+    expectReject(
+      resigned((m) => {
+        m.contests[0]!.options[0]!.label = 'Red Team';
+      }),
+      'contests_mismatch',
+    );
+    expectReject(
+      resigned((m) => {
+        m.title = '2027 Presidential Election';
+      }),
+      'title_mismatch',
+    );
+  });
+});

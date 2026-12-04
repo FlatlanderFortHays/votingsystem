@@ -446,3 +446,130 @@ describe('election api client', () => {
     assert.match(describeError(missing), /missing trustee keys: aurora, pine/);
   });
 });
+
+describe('Phase 5a api calls', () => {
+  const AT = '2026-12-03T12:00:00.000Z';
+  const APP = randomUUID();
+
+  it('applies with and without a registration year', async () => {
+    const { fetch, calls } = mockFetch(() => json(201, created()));
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    await api.apply('pine', identity, 2027);
+    await api.apply('pine', identity);
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), {
+      countyId: 'pine',
+      identity,
+      registrationYear: 2027,
+    });
+    // Left out, the county uses its own current year (what the site before 5a sent).
+    assert.deepEqual(JSON.parse(calls[1]?.init.body as string), { countyId: 'pine', identity });
+  });
+
+  it('reads the registration view with the status token as a Bearer header only', async () => {
+    const view = {
+      format: 'vs-application-registration/v1',
+      applicationId: APP,
+      countyId: 'pine',
+      registrationYear: 2027,
+      status: 'registered',
+      reason: null,
+      account: 'renewal',
+      passkeyEnrolled: true,
+      submittedAt: AT,
+      updatedAt: AT,
+    };
+    const { fetch, calls } = mockFetch(() => json(200, view));
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    assert.deepEqual(await api.applicationRegistration('pine', APP, TOKEN), view);
+    assert.equal(calls[0]?.url, `/api/county/pine/applications/${APP}/registration`);
+    assert.equal(calls[0]?.init.method, 'GET');
+    assert.equal(headersOf(calls[0]!.init).authorization, `Bearer ${TOKEN}`);
+    assert.ok(!calls[0]?.url.includes(TOKEN));
+    // account is shown only for registered or pending_review (schema refine).
+    const { fetch: bad } = mockFetch(() => json(200, { ...view, status: 'submitted' }));
+    await rejectsWith(
+      createApiClient({ cfg, target: DEV, fetch: bad }).applicationRegistration('pine', APP, TOKEN),
+      (e) => assert.equal(e.code, 'bad_response'),
+    );
+  });
+
+  it("reads the voter's registrations with the session token", async () => {
+    const view = {
+      format: 'vs-voter-registrations/v1',
+      countyId: 'pine',
+      currentYear: 2027,
+      registrations: [
+        {
+          applicationId: APP,
+          registrationYear: 2027,
+          status: 'registered',
+          reason: null,
+          statewideId: null,
+        },
+      ],
+    };
+    const { fetch, calls } = mockFetch(() => json(200, view));
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    assert.deepEqual(await api.voterRegistrations('pine', TOKEN), view);
+    assert.equal(calls[0]?.url, '/api/county/pine/voter/registrations');
+    assert.equal(headersOf(calls[0]!.init).authorization, `Bearer ${TOKEN}`);
+  });
+
+  it("reads a tier's /demo-year without a token", async () => {
+    const view = {
+      format: 'vs-demo-year-status/v1',
+      tier: cfg.federal.id,
+      enabled: true,
+      calendarYear: 2026,
+      currentYear: 2026,
+      records: [],
+    };
+    const { fetch, calls } = mockFetch(() => json(200, view));
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    assert.deepEqual(await api.demoYear(cfg.federal.id), view);
+    assert.equal(calls[0]?.url, `/api/federal/demo-year`);
+    assert.equal(headersOf(calls[0]!.init).authorization, undefined);
+    const { fetch: bad } = mockFetch(() => json(200, { ...view, currentYear: 2025 }));
+    await rejectsWith(
+      createApiClient({ cfg, target: DEV, fetch: bad }).demoYear(cfg.federal.id),
+      (e) => assert.equal(e.code, 'bad_response'),
+    );
+  });
+
+  it('sends the election name and team names on create only when given', async () => {
+    const { fetch, calls } = mockFetch(() => json(400, { error: 'duplicate_label' }));
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    await rejectsWith(
+      api.createElection(TOKEN, {
+        electionId: 'e-1',
+        title: 'Spring',
+        optionLabels: [{ contestId: 'president', optionId: 'team-a', label: 'Blue' }],
+      }),
+      (e) => {
+        assert.equal(e.code, 'duplicate_label');
+        assert.match(describeError(e), /same name/);
+      },
+    );
+    await rejectsWith(api.createElection(TOKEN, { electionId: 'e-2' }), () => undefined);
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), {
+      electionId: 'e-1',
+      title: 'Spring',
+      optionLabels: [{ contestId: 'president', optionId: 'team-a', label: 'Blue' }],
+    });
+    assert.deepEqual(JSON.parse(calls[1]?.init.body as string), { electionId: 'e-2' });
+  });
+
+  it('describes the per-year error codes without repeating server text', () => {
+    for (const code of [
+      'year_not_current',
+      'registration_year_passed',
+      'election_year_passed',
+      'unknown_option_label',
+      'invalid_labels',
+      'year_changed',
+    ]) {
+      const text = describeError(new ApiError(409, code, 'server text'));
+      assert.ok(!text.includes('server text'), code);
+    }
+  });
+});

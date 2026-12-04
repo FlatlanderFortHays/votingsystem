@@ -1,7 +1,9 @@
 // The voter registration application (moved from the old Register page into the Register to vote
-// flow, site restructure A4.7): the sample-identity picker, the eight identity fields with their
-// validation, and the submit. The personal details are cleared from the form after a successful
-// submit; the caller gets only the county's answer (application id, status token, time).
+// flow, site restructure A4.7; Phase 5a: the voting wizard's "Your details" step): the
+// sample-identity picker, the eight identity fields with their validation, and the submit. Two
+// modes: `onSubmitted` submits the application to the county and hands back only the county's
+// answer; `onDetails` hands the validated details to the wizard, which submits them at its DMV
+// check-in step. Either way the personal details are cleared from the form afterwards.
 import { useId, useMemo, useState, type FormEvent, type RefObject } from 'react';
 import {
   IDENTITY_FIELDS,
@@ -108,12 +110,23 @@ const EMPTY_FORM: FormState = {
 export function ApplicationForm({
   countyId,
   onSubmitted,
+  onDetails,
   headingRef,
+  title = 'Application',
+  submitLabel = 'Submit application',
+  samples = true,
 }: {
   countyId: string;
-  onSubmitted: (created: ApplicationCreated) => void;
+  onSubmitted?: (created: ApplicationCreated) => void;
+  /** The wizard's mode: the validated details, nothing sent yet. */
+  onDetails?: (identity: IdentityInput) => void;
   /** The flow moves focus here when it returns to the form. */
   headingRef?: RefObject<HTMLHeadingElement | null>;
+  title?: string;
+  submitLabel?: string;
+  /** Offer "Use a sample identity" (default). Passkey recovery passes false: the samples are
+   *  shared by every visitor, so a random one there would recover someone else's account. */
+  samples?: boolean;
 }) {
   const { cfg, api } = useApp();
   const formId = useId();
@@ -154,10 +167,15 @@ export function ApplicationForm({
       setError('Please correct the highlighted fields.');
       return;
     }
+    if (onDetails !== undefined) {
+      setForm(EMPTY_FORM); // the wizard holds them in memory until its check-in step
+      onDetails(parsed.data satisfies IdentityInput);
+      return;
+    }
     try {
       const result = await api.submitApplication(countyId, parsed.data satisfies IdentityInput);
       setForm(EMPTY_FORM); // do not keep personal details around after submitting
-      onSubmitted(result);
+      onSubmitted?.(result);
     } catch (err) {
       setError(describeError(err));
     }
@@ -174,35 +192,37 @@ export function ApplicationForm({
   return (
     <section aria-labelledby={`${formId}-title`} className="panel">
       <h2 id={`${formId}-title`} ref={headingRef} tabIndex={-1}>
-        Application
+        {title}
       </h2>
 
-      <fieldset className="sample">
-        <legend>Use a sample identity</legend>
-        <p className="hint">
-          Fills the form with a made-up person from the simulated state DMV, so the registrar's DMV
-          check will match.
-        </p>
-        <div className="inline-fields">
-          <div className="field">
-            <label htmlFor={`${formId}-kind`}>Kind of sample</label>
-            <select
-              id={`${formId}-kind`}
-              value={kinds.includes(kind) ? kind : 'regular'}
-              onChange={(e) => setKind(e.target.value as SampleKind)}
-            >
-              {SAMPLE_KINDS.filter((k) => kinds.includes(k.kind)).map((k) => (
-                <option key={k.kind} value={k.kind}>
-                  {k.label}
-                </option>
-              ))}
-            </select>
+      {samples && (
+        <fieldset className="sample">
+          <legend>Use a sample identity</legend>
+          <p className="hint">
+            Fills the form with a made-up person from the simulated state DMV, so the registrar's
+            DMV check will match.
+          </p>
+          <div className="inline-fields">
+            <div className="field">
+              <label htmlFor={`${formId}-kind`}>Kind of sample</label>
+              <select
+                id={`${formId}-kind`}
+                value={kinds.includes(kind) ? kind : 'regular'}
+                onChange={(e) => setKind(e.target.value as SampleKind)}
+              >
+                {SAMPLE_KINDS.filter((k) => kinds.includes(k.kind)).map((k) => (
+                  <option key={k.kind} value={k.kind}>
+                    {k.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <button type="button" className="button-secondary" onClick={fillSample}>
+              Use a sample identity
+            </button>
           </div>
-          <button type="button" className="button-secondary" onClick={fillSample}>
-            Use a sample identity
-          </button>
-        </div>
-      </fieldset>
+        </fieldset>
+      )}
 
       <form onSubmit={onSubmit} noValidate>
         <div className="form-grid">
@@ -237,7 +257,7 @@ export function ApplicationForm({
         <ErrorAlert message={error} />
         <div className="actions">
           <button type="submit" disabled={submitting} aria-busy={submitting}>
-            {submitting ? 'Submitting…' : 'Submit application'}
+            {submitting ? 'Submitting…' : submitLabel}
           </button>
         </div>
       </form>

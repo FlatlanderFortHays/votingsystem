@@ -7,6 +7,13 @@
 // routes are therefore rate-limited per client, per registrar account and, for visitors of the
 // public site, for all visitors together (review F2); approve and reject act at most once per
 // application, so the application limit already bounds them.
+//
+// Phase 5a: an application is for one registration year. Approve refuses a future year (503
+// year_not_current: this county has not applied federal's year record yet) and rejects a passed
+// one (registration_year_passed, attributed to the registrar). recover-account is "Lost your
+// passkey?": a fresh application whose details match a registration of this county for the
+// current year re-proves the voter's identity; the registration's account then gets a recovery
+// code (its passkeys revoked) and the fresh application is rejected as a duplicate.
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   clientRateLimiter,
@@ -22,13 +29,18 @@ import {
   type Queryable,
   type SessionInfo,
 } from '@vs/server-core';
+import { readCurrentYear } from '@vs/server-core/lifecycle';
 import {
   DmvVerifyResponseSchema,
   EmptyRequestSchema,
+  identitiesMatch,
+  RECOVER_ACCOUNT_FORMAT,
   RecoveryRequestSchema,
   RegistryResponseSchema,
   RejectRequestSchema,
   type EnrollmentCodeIssue,
+  type RecoverAccountOutcome,
+  type RecoverAccountResponse,
   type RegistrarActionResponse,
   type RegistrarApplication,
   type RegistrarQueue,
@@ -103,6 +115,43 @@ async function approve(
   if (row === null) throw new HttpError(404, 'not_found');
   if (row.status !== 'submitted') throw new HttpError(409, 'invalid_status');
 
+  // 1b. The year (Phase 5a): a future year is retryable; a passed one is rejected for good.
+  const current = await readCurrentYear(ctx.pool, ctx);
+  if (row.registrationYear > current) {
+    throw new HttpError(
+      503,
+      'year_not_current',
+      `this county has not reached ${row.registrationYear} yet; try again in a few seconds`,
+    );
+  }
+  if (row.registrationYear < current) {
+    const view = await withTransaction(ctx.pool, async (client) => {
+      const at = ctx.now();
+      const changed = await decideSubmitted(client, {
+        id,
+        status: 'rejected',
+        reason: 'registration_year_passed',
+        registrarId: session.principalId,
+        at,
+      });
+      if (!changed) throw new HttpError(409, 'invalid_status');
+      await insertApplicationEvent(client, {
+        applicationId: id,
+        status: 'rejected',
+        reason: 'registration_year_passed',
+        actor: 'registrar',
+        registrarId: session.principalId,
+        at,
+      });
+      return viewOf(deps, client, id);
+    });
+    ctx.log('info', 'application rejected: registration_year_passed', {
+      applicationId: id,
+      registrationYear: row.registrationYear,
+    });
+    return { application: view, enrollmentCode: null, stateContacted: false };
+  }
+
   // 2. The DMV, at the state. Any failure: nothing written.
   const dmv = await peers.call(stateId, {
     method: 'POST',
@@ -156,7 +205,12 @@ async function approve(
   const registry = await peers.call(stateId, {
     method: 'POST',
     path: '/registry',
-    body: { countyId: ctx.tier.id, applicationId: id, identity: row.identity },
+    body: {
+      countyId: ctx.tier.id,
+      applicationId: id,
+      identity: row.identity,
+      registrationYear: row.registrationYear,
+    },
     schema: RegistryResponseSchema,
   });
   if (!registry.ok || registry.body.applicationId !== id) {
@@ -173,7 +227,8 @@ async function approve(
     };
   }
 
-  // 6. Apply the state's answer; a registered voter gets a principal and an enrollment code.
+  // 6. Apply the state's answer; a registered voter gets a principal and an enrollment code (a
+  // renewal was linked to its account by applyStateOutcome, so it gets none).
   const outcome = registry.body;
   return withTransaction(ctx.pool, async (client) => {
     await applyStateOutcome(client, id, outcome, {
@@ -192,6 +247,140 @@ async function approve(
       stateContacted: true,
     };
   });
+}
+
+/**
+ * POST /registrar/applications/:id/recover-account (Phase 5a, "Lost your passkey?"). One
+ * transaction, no state call. `:id` is a fresh submitted application of the current year; its
+ * details must match a registered (or held) application of this county and year. See the file
+ * header. Answers no PII and never the matched application's id.
+ */
+async function recoverAccount(
+  deps: CountyRegistrationDeps,
+  session: SessionInfo,
+  id: string,
+): Promise<RecoverAccountResponse> {
+  const { ctx, auth } = deps;
+  const result = await withTransaction(ctx.pool, async (client) => {
+    // 1. The application that proves the details.
+    const app = await lockForAction(client, id);
+    if (app.status !== 'submitted') throw new HttpError(409, 'invalid_status');
+    const current = await readCurrentYear(client, ctx);
+    if (app.registrationYear < current) {
+      throw new HttpError(
+        409,
+        'registration_year_passed',
+        `this application is for ${app.registrationYear}; this county is in ${current}`,
+      );
+    }
+    if (app.registrationYear > current) {
+      throw new HttpError(
+        503,
+        'year_not_current',
+        `this county has not reached ${app.registrationYear} yet; try again in a few seconds`,
+      );
+    }
+    // 2. The registration it matches: same licence, this county and year, every detail equal.
+    const { rows } = await client.query<{ id: string }>(
+      `SELECT id FROM applications
+        WHERE county_id = $1 AND licence_number = $2 AND registration_year = $3 AND id <> $4
+          AND status IN ('registered', 'pending_review')
+        ORDER BY submitted_at, id
+        FOR UPDATE`,
+      [ctx.tier.id, app.identity.licenceNumber, app.registrationYear, id],
+    );
+    let target: ApplicationRow | null = null;
+    for (const r of rows) {
+      const candidate = await loadApplication(client, r.id);
+      if (candidate !== null && identitiesMatch(candidate.identity, app.identity)) {
+        target = candidate;
+        break;
+      }
+    }
+    // The same answer whether the licence or another field differs.
+    if (target === null) {
+      throw new HttpError(
+        409,
+        'no_registration',
+        `no registration of this county for ${app.registrationYear} matches these details`,
+      );
+    }
+    // 3. The account. Lock order as everywhere in authn: the principal first.
+    let principalId = target.principalId;
+    if (principalId !== null) {
+      await client.query('SELECT 1 FROM principals WHERE id = $1 FOR NO KEY UPDATE', [principalId]);
+    }
+    const passkeys =
+      principalId === null
+        ? 0
+        : ((await auth.describePrincipals(client, [principalId])).get(principalId)
+            ?.activePasskeys ?? 0);
+    const at = ctx.now();
+    let outcome: RecoverAccountOutcome;
+    let code: IssuedEnrollmentCode | null = null;
+    if (target.status === 'registered' && principalId !== null && passkeys > 0) {
+      await auth.revokeAllPasskeys(client, { principalId, reason: 'recovery' });
+      code = await auth.issueEnrollmentCode(client, { principalId, purpose: 'recovery' });
+      outcome = 'recovered';
+    } else if (target.status === 'registered') {
+      if (principalId === null) {
+        principalId = (await auth.createPrincipal(client, { role: 'voter' })).principalId;
+        await setPrincipal(client, target.id, principalId, at);
+      }
+      code = await auth.issueEnrollmentCode(client, { principalId, purpose: 'initial' });
+      outcome = 'code_issued';
+    } else if (principalId !== null && passkeys > 0) {
+      // Held for review: revoke (e.g. a stolen device), but no code while held.
+      await auth.revokeAllPasskeys(client, { principalId, reason: 'recovery' });
+      outcome = 'revoked_held';
+    } else {
+      throw new HttpError(
+        409,
+        'held_for_review',
+        'this registration is held for review; a registrar must decide it first',
+      );
+    }
+    await insertApplicationEvent(client, {
+      applicationId: target.id,
+      action: outcome === 'code_issued' ? 'enrollment_code_issued' : 'passkey_recovery',
+      status: target.status,
+      reason: null,
+      actor: 'registrar',
+      registrarId: session.principalId,
+      at,
+    });
+    // 4. The proving application has done its job.
+    const rejected = await decideSubmitted(client, {
+      id,
+      status: 'rejected',
+      reason: 'duplicate_application',
+      registrarId: session.principalId,
+      at,
+    });
+    if (!rejected) throw new HttpError(409, 'invalid_status');
+    await insertApplicationEvent(client, {
+      applicationId: id,
+      status: 'rejected',
+      reason: 'duplicate_application',
+      actor: 'registrar',
+      registrarId: session.principalId,
+      at,
+    });
+    return { outcome, code, year: app.registrationYear };
+  });
+  ctx.log('info', 'account recovered by matching application', {
+    applicationId: id,
+    outcome: result.outcome,
+    registrarId: session.principalId,
+  });
+  return {
+    format: RECOVER_ACCOUNT_FORMAT,
+    applicationId: id,
+    countyId: ctx.tier.id,
+    registrationYear: result.year,
+    outcome: result.outcome,
+    enrollmentCode: toCodeIssue(result.code),
+  };
 }
 
 export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegistrationDeps): void {
@@ -313,6 +502,16 @@ export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegist
         registrarId: session.principalId,
       });
       return result;
+    },
+  );
+
+  app.post(
+    '/registrar/applications/:id/recover-account',
+    async (request): Promise<RecoverAccountResponse> => {
+      const session = await codeWriter(request);
+      const id = applicationIdParam(request.params);
+      parseOrBadRequest(RecoveryRequestSchema, request.body);
+      return recoverAccount(deps, session, id);
     },
   );
 

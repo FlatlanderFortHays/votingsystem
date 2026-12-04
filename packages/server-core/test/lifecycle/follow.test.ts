@@ -79,6 +79,8 @@ describe('election follow loop', { skip: underHarness() ? false : 'run through n
     stub.forceState = null;
     stub.unlisted.clear();
     stub.fail = null;
+    stub.yearRecords = [];
+    stub.yearStatus = undefined;
     stub.calls.length = 0;
   });
 
@@ -180,7 +182,12 @@ describe('election follow loop', { skip: underHarness() ? false : 'run through n
     stub.calls.length = 0;
     const idle = await sync(f);
     assert.deepEqual(idle.applied, []);
-    assert.deepEqual(stub.calls, ['/elections'], 'nothing new claimed: no detail call');
+    // Phase 5a: the year records come first in every pass.
+    assert.deepEqual(
+      stub.calls,
+      ['/demo-year', '/elections'],
+      'nothing new claimed: no detail call',
+    );
 
     s.step();
     await catchUp(f, s);
@@ -265,7 +272,12 @@ describe('election follow loop', { skip: underHarness() ? false : 'run through n
     serve(sim().advanceTo('OPEN').detail());
     stub.fail = 503;
     const r = await sync(f);
-    assert.deepEqual(r, { reachable: false, applied: [], refused: [] });
+    assert.deepEqual(r, {
+      demoYear: { reachable: false, applied: [], refused: [] },
+      reachable: false,
+      applied: [],
+      refused: [],
+    });
     assert.ok(f.logs.some((l) => l.level === 'warn' && /unreachable/.test(l.message)));
     assert.deepEqual(await lifecycleCounts(f.pool), {
       board: 0,
@@ -638,6 +650,81 @@ describe('election follow loop', { skip: underHarness() ? false : 'run through n
   for (const [what, change] of contestCases) {
     it(`refuses a manifest with ${what} (contests_mismatch), nothing stored`, async () => {
       const { f, r } = await manifestCase((s) => reSigned(s, change));
+      assertRefused(r, f, { what: 'manifest', reason: 'contests_mismatch', seq: null });
+    });
+  }
+
+  // ---- Phase 5a: version 2 manifests (the election's year, name and team names) ----
+
+  const RENAMED = {
+    year: 2026,
+    title: 'Spring Race',
+    optionLabels: [
+      { contestId: 'president', optionId: 'rivers', label: 'Team Rocket' },
+      { contestId: 'president', optionId: 'summit', label: 'Team Blue' },
+    ],
+  };
+
+  it('applies a version 2 manifest with a free name and renamed teams', async () => {
+    const f = await fresh('county');
+    const s = sim();
+    s.v2 = RENAMED;
+    s.advanceTo('OPEN');
+    serve(s.detail());
+    const r = await sync(f);
+    assert.deepEqual(r.refused, [], JSON.stringify(r.refused));
+    assert.deepEqual(await boardSummary(f.pool), FULL_OPEN_BOARD);
+    const m = (await readElectionHead(f.pool, ELECTION_ID))!.manifest!.signed.manifest;
+    assert.equal(m.version, 2);
+    assert.equal(m.title, 'Spring Race');
+    assert.deepEqual(
+      presidentOf(m).options.map((o) => o.label),
+      ['Team Rocket', 'Team Blue', 'Casey Meadow', 'Skip this contest'],
+    );
+  });
+
+  const v2Malformed: [string, (m: ElectionManifest) => void][] = [
+    [
+      'two labels equal ignoring case',
+      (m) => void (presidentOf(m).options[1]!.label = 'team rocket'),
+    ],
+    ['a 41-character label', (m) => void (presidentOf(m).options[0]!.label = 'x'.repeat(41))],
+    ['a bidi override in a label', (m) => void (presidentOf(m).options[0]!.label = 'A\u202EB')],
+    ['a control character in the name', (m) => void (m.title = 'Spring\u0007Race')],
+    ['no year', (m) => void delete (m as { year?: number }).year],
+  ];
+  for (const [what, change] of v2Malformed) {
+    it(`refuses a version 2 manifest with ${what} (malformed), nothing stored`, async () => {
+      const { f, r } = await manifestCase(() => {
+        // A federal-signed version 2 manifest for the same election, changed and signed again.
+        const v2 = sim();
+        v2.v2 = RENAMED;
+        v2.finalize();
+        return reSigned(v2, change);
+      });
+      // The detail embeds the manifest schema: the whole answer is refused as malformed.
+      assertRefused(r, f, { what: 'record', reason: 'malformed', seq: null });
+    });
+  }
+
+  const v2Structure: [string, (m: ElectionManifest) => void][] = [
+    ['reordered options', (m) => void presidentOf(m).options.reverse()],
+    [
+      'an added option',
+      (m) => void presidentOf(m).options.push({ optionId: 'mallory', label: 'Mallory' }),
+    ],
+    ['a removed required option', (m) => void presidentOf(m).options.splice(2, 1)],
+    ['a retitled contest', (m) => void (presidentOf(m).title = 'Supreme Leader')],
+  ];
+  for (const [what, change] of v2Structure) {
+    it(`refuses a version 2 manifest with ${what} (contests_mismatch): labels are free, structure is not`, async () => {
+      const { f, r } = await manifestCase(() => {
+        // A federal-signed version 2 manifest for the same election, changed and signed again.
+        const v2 = sim();
+        v2.v2 = RENAMED;
+        v2.finalize();
+        return reSigned(v2, change);
+      });
       assertRefused(r, f, { what: 'manifest', reason: 'contests_mismatch', seq: null });
     });
   }

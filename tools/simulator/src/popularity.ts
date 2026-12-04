@@ -7,6 +7,8 @@
 //      leader 1 -lean/2 (their margin moves by `lean` points), each clamped to [0, 100], then the
 //      county's shares are normalised to 100 again.
 // The leaders are the first two template options that are not optional (Team A and Team B).
+// Phase 5a (spec 7.2): New election gives the headline (first) contest's national shares itself
+// (the form's whole percents): that contest then draws no national shares, only the county leans.
 // The numbers stay in sim-data: no tier ever sees them.
 import {
   countyContestIds,
@@ -51,11 +53,16 @@ function normalise(shares: Record<string, number>): Record<string, number> {
 
 const clampPct = (n: number): number => Math.min(100, Math.max(0, n));
 
-/** Step 2: the popularity of every contest on this election's ballot. */
+/**
+ * Step 2: the popularity of every contest on this election's ballot. `national`: the shares of one
+ * contest given instead of drawn (optionId -> percent; normalised to 100; an option of the ballot
+ * missing from it gets 0).
+ */
 export function drawPopularity(
   cfg: JurisdictionsConfig,
   includeOptional: readonly OptionRef[],
   random: Random,
+  national?: { contestId: string; shares: Readonly<Record<string, number>> },
 ): ContestPopularity[] {
   const template = cfg.ballotTemplate.contests;
   const contests = templateContests(template, includeOptional);
@@ -69,21 +76,25 @@ export function drawPopularity(
       .map((o) => o.optionId);
     const raw: Record<string, number> = {};
     for (const option of contest.options) {
+      if (national !== undefined && national.contestId === contest.contestId) {
+        raw[option.optionId] = Math.max(0, national.shares[option.optionId] ?? 0);
+        continue;
+      }
       const [lo, hi] = leaders.includes(option.optionId) ? LEADER_SHARE : OTHER_SHARE;
       raw[option.optionId] = uniform(random, lo, hi);
     }
-    const national = normalise(raw);
+    const nationalShares = normalise(raw);
     const byCounty: Record<string, Record<string, number>> = {};
     for (const countyId of counties) {
       if (ballotOf.get(countyId)?.has(contest.contestId) !== true) continue;
       const lean = uniform(random, -MAX_LEAN, MAX_LEAN);
-      const shares = { ...national };
+      const shares = { ...nationalShares };
       const [a, b] = leaders;
       if (a !== undefined && shares[a] !== undefined) shares[a] = clampPct(shares[a] + lean / 2);
       if (b !== undefined && shares[b] !== undefined) shares[b] = clampPct(shares[b] - lean / 2);
       byCounty[countyId] = normalise(shares);
     }
-    return { contestId: contest.contestId, national, counties: byCounty };
+    return { contestId: contest.contestId, national: nationalShares, counties: byCounty };
   });
 }
 

@@ -56,13 +56,25 @@ export async function issueAlias(
   }
 }
 
-/** 403 not_registered unless the voter's application is `registered`. */
-export async function requireRegistered(q: Queryable, principalId: string): Promise<void> {
+/**
+ * 403 not_registered unless the voter's application for `year` (the election's year, Phase 5a:
+ * registration is per year) is `registered`. Only such a voter gets an alias and a voting key, so
+ * the roster is the per-year eligibility list (intake itself is anonymous).
+ */
+export async function requireRegisteredFor(
+  q: Queryable,
+  principalId: string,
+  year: number,
+): Promise<void> {
   const { rows } = await q.query<{ status: string }>(
-    'SELECT status FROM applications WHERE principal_id = $1',
-    [principalId],
+    'SELECT status FROM applications WHERE principal_id = $1 AND registration_year = $2',
+    [principalId, year],
   );
   if (rows[0]?.status !== 'registered') {
-    throw new HttpError(403, 'not_registered', 'only a registered voter can vote');
+    throw new HttpError(
+      403,
+      'not_registered',
+      `only a voter registered for ${year} can vote in this election`,
+    );
   }
 }

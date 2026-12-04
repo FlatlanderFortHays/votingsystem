@@ -175,6 +175,8 @@ export async function runTierService(
           : { level: env.logLevel },
       webMode: env.webMode,
       extensions,
+      env,
+      ...(options.now !== undefined ? { now: options.now } : {}),
     });
     app = tierApp;
     await tierApp.listen({ host: env.host, port: env.port ?? tier.devPort });

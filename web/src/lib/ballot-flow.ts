@@ -838,7 +838,9 @@ export function ballotFlowReducer(s: BallotFlowState, a: BallotFlowAction): Ball
 /** What a blocked ballot page says (detail, escaped, is shown under it when present). */
 export const BLOCKED_TEXT: Readonly<Record<BlockedReason, string>> = {
   signed_out: 'Sign in with your passkey first, then open the ballot again.',
-  not_registered: 'You are not registered to vote (yet), so you have no ballot in this election.',
+  not_registered:
+    "You are not registered for this election's year (yet), so you have no ballot in it. " +
+    'Registration is per year: register for its year, then come back.',
   not_open_yet:
     'Your county has not opened this election yet (it may still be catching up with federal). ' +
     'Try again in a moment.',

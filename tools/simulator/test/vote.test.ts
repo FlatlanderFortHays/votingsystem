@@ -16,6 +16,7 @@ import { randomBytes } from '@vs/crypto';
 import { bytesToB64u } from '@vs/crypto/ledger';
 import {
   SimJobViewSchema,
+  SimStatusV5Schema,
   SimStatusSchema,
   SimStatusV3Schema,
   SimVoteResultSchema,
@@ -243,6 +244,8 @@ async function rig(
     concurrency?: number;
     random?: () => number;
     autoApprove?: boolean;
+    year?: number; // the election files' year
+    voterYear?: Record<string, number>;
   },
   world = voteWorld(),
 ): Promise<Rig> {
@@ -253,6 +256,8 @@ async function rig(
   await world.seed(dirs.dataDir, {
     elections,
     enrolled: input.enrolled,
+    ...(input.year !== undefined ? { year: input.year } : {}),
+    ...(input.voterYear !== undefined ? { voterYear: input.voterYear } : {}),
     shares: input.shares ?? {
       president: {
         pine: { rivers: 100, summit: 0, meadow: 0, skip: 0 },
@@ -290,8 +295,8 @@ async function rig(
   };
 }
 
-async function simulateVoting(t: TestSim): Promise<SimJobView> {
-  const res = await simRequest(t, { method: 'POST', path: '/sim/vote', body: {} });
+async function simulateVoting(t: TestSim, body: Record<string, unknown> = {}): Promise<SimJobView> {
+  const res = await simRequest(t, { method: 'POST', path: '/sim/vote', body });
   assert.equal(res.statusCode, 202, res.body);
   const started = SimJobViewSchema.parse(res.json());
   assert.equal(started.kind, 'vote');
@@ -465,6 +470,96 @@ describe('Simulate voting: election and selection', () => {
       const v3 = SimStatusV3Schema.parse((await simRequest(r.t, { path: '/sim/status' })).json());
       assert.equal(v3.job, null);
       assertNoSecretsInLogs(r);
+    } finally {
+      await r.close();
+    }
+  });
+});
+
+describe('Simulate voting: an election id and the election year (Phase 5a)', () => {
+  it('votes in the election the request names, even when a newer one is open', async () => {
+    const r = await rig({ enrolled: { pine: 4 } });
+    try {
+      const job = await simulateVoting(r.t, { electionId: E_OLD });
+      assert.equal(result(job).electionId, E_OLD);
+      // The v5 job view names the election; the frozen v4 view does not.
+      const v5 = SimStatusV5Schema.parse(r.t.sim.statusV5());
+      assert.equal(v5.job?.kind, 'vote');
+      assert.equal(v5.job?.electionId, E_OLD);
+      assert.ok(v5.elections.find((e) => e.electionId === E_OLD)?.voting);
+      assert.equal(await r.store.readVotes(E_NEW, 'pine'), null);
+      // {} still means the newest OPEN one (the deployed site sends {}).
+      assert.equal(result(await simulateVoting(r.t)).electionId, E_NEW);
+      // Both elections keep their voting progress in the v5 status.
+      const after = SimStatusV5Schema.parse(r.t.sim.statusV5());
+      assert.ok(after.elections.every((e) => e.voting !== null));
+    } finally {
+      await r.close();
+    }
+  });
+
+  it('an election id the simulator did not make: 400 unknown_election, no job', async () => {
+    const r = await rig({ enrolled: { pine: 2 } });
+    try {
+      for (const path of ['/sim/vote', '/sim/close']) {
+        const res = await simRequest(r.t, {
+          method: 'POST',
+          path,
+          body: { electionId: 'sim-20990101-000000' },
+        });
+        assert.equal(res.statusCode, 400, res.body);
+        assert.equal(res.json().error, 'unknown_election');
+        const bad = await simRequest(r.t, { method: 'POST', path, body: { electionId: 'NO' } });
+        assert.equal(bad.statusCode, 400);
+        assert.equal(bad.json().error, 'bad_request');
+      }
+      assert.equal(r.t.sim.status().job, null);
+      assert.equal(r.stub.calls.length, 0);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it('a named election that is not OPEN: no_open_election, nothing cast', async () => {
+    const world = voteWorld();
+    world.addElection(E_OLD, 'CLOSED');
+    const r = await rig({ enrolled: { pine: 3 }, open: [E_NEW] }, world);
+    try {
+      const job = await simulateVoting(r.t, { electionId: E_OLD });
+      assert.equal(job.state, 'failed');
+      assert.equal(job.error?.code, 'no_open_election');
+      assert.equal(r.stub.calls.length, 0);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("only voters registered for the election's year (the signed manifest's) are eligible", async () => {
+    // A 2027 election (version 2 manifest): pine's voters renewed for 2027, cedar's only hold 2026.
+    const world = voteWorld();
+    world.addElection(E_NEW, 'OPEN', { year: 2027 });
+    const r = await rig(
+      {
+        enrolled: { pine: 10, cedar: 4 },
+        elections: [E_NEW],
+        open: [],
+        year: 2027,
+        voterYear: { pine: 2027, cedar: 2026 },
+      },
+      world,
+    );
+    try {
+      const res = result(await simulateVoting(r.t));
+      assert.equal(res.electionId, E_NEW);
+      assert.deepEqual(
+        res.counties.map((c) => [c.countyId, c.enrolled, c.target, c.voted]),
+        [
+          ['pine', 10, 7, 7],
+          ['cedar', 0, 0, 0],
+          ['harbor', 0, 0, 0],
+        ],
+      );
+      assert.ok(r.stub.calls.every((c) => c.countyId === 'pine'));
     } finally {
       await r.close();
     }

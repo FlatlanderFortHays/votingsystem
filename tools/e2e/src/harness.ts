@@ -130,6 +130,12 @@ export interface StartClusterOptions {
   /** Every tier's app logger writes its lines here (Phase 4b spec 7.1: the log scan); pair it
    *  with env LOG_LEVEL, which is 'silent' by default. */
   logSink?: (text: string) => void;
+  /** Phase 5a spec 8: merged after `env` into one tier's env, by tier id (e.g. DEMO_YEAR_ENABLED
+   *  off at one county). */
+  tierEnv?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** Phase 5a: start the shared clock at this instant (it then runs in real time), so a test can
+   *  pin the calendar year instead of depending on the real one. Default: real time. */
+  startAt?: Date;
 }
 
 const START_ORDER = ['federal', 'aurora', 'borealis', 'pine', 'cedar', 'harbor'] as const;
@@ -190,6 +196,7 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
   const syncIntervalMs = String(options.syncIntervalMs ?? 200);
   const tmp = await mkdtemp(join(tmpdir(), 'vs-e2e-'));
   const clock = new E2eClock();
+  if (options.startAt !== undefined) clock.offsetMs = options.startAt.getTime() - Date.now();
   const tiers = new Map<string, E2eTier>();
   const sink = options.logSink;
   const logStream = sink !== undefined ? { write: (chunk: string) => sink(chunk) } : undefined;
@@ -248,6 +255,7 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
         LOG_LEVEL: 'silent',
         VS_WEB_MODE: 'dev',
         ...options.env,
+        ...options.tierEnv?.[id],
       };
       let handle: TierServiceHandle | null = null;
       const tier: E2eTier = {
@@ -389,6 +397,8 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
                 path,
                 audience: options.audience ?? tierId,
                 body: method === 'POST' ? bytes : new Uint8Array(0),
+                // Real time: request signing and its skew check use Date.now(), never the
+                // shared (possibly pinned or advanced) clock.
                 nowMs: Date.now(),
               });
         if (method === 'POST') headers['content-type'] = 'application/json';

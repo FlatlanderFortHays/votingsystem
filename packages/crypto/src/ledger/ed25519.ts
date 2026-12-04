@@ -9,6 +9,7 @@ export const SIG_TAGS = {
   manifest: 'vs/sig/manifest/v1',
   request: 'vs/sig/request/v1',
   electionState: 'vs/sig/election-state/v1',
+  demoYear: 'vs/sig/demo-year/v1', // Phase 5a: federal's "Start next year" record
 } as const;
 export type SigTag = (typeof SIG_TAGS)[keyof typeof SIG_TAGS];
 

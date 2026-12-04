@@ -46,8 +46,8 @@ async function withClose(
   }
 }
 
-async function closeVoting(t: TestSim): Promise<SimJobView> {
-  const res = await simRequest(t, { method: 'POST', path: '/sim/close', body: {} });
+async function closeVoting(t: TestSim, body: Record<string, unknown> = {}): Promise<SimJobView> {
+  const res = await simRequest(t, { method: 'POST', path: '/sim/close', body });
   assert.equal(res.statusCode, 202, res.body);
   assert.equal(SimJobViewSchema.parse(res.json()).kind, 'close');
   await t.sim.idle();
@@ -97,6 +97,29 @@ describe('Close voting', () => {
         assert.equal(third.state, 'failed');
         assert.equal(third.error?.code, 'no_open_election');
         assert.equal(closeCalls(world).length, 2);
+      },
+    );
+  });
+
+  it('closes the election the request names (Phase 5a), not the newest', async () => {
+    await withClose(
+      (world) => {
+        world.addElection(E_OLD, 'OPEN');
+        world.addElection(E_NEW, 'OPEN');
+        return { elections: [E_OLD, E_NEW] };
+      },
+      {},
+      async (t, world) => {
+        const job = await closeVoting(t, { electionId: E_OLD });
+        assert.equal(job.state, 'succeeded', JSON.stringify(job.error));
+        assert.equal(SimCloseResultSchema.parse(job.result).electionId, E_OLD);
+        assert.equal(t.sim.statusV5().job?.electionId, E_OLD);
+        assert.deepEqual(closeCalls(world), [`federal POST /elections/${E_OLD}/close`]);
+        assert.equal(world.elections.get(E_NEW)?.detail.state, 'OPEN');
+        // Named again: it is not OPEN any more.
+        const again = await closeVoting(t, { electionId: E_OLD });
+        assert.equal(again.error?.code, 'no_open_election');
+        assert.equal(closeCalls(world).length, 1);
       },
     );
   });

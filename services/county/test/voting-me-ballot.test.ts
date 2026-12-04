@@ -1,6 +1,8 @@
 // GET /me/ballot (DESIGN 10.1; spec 4.8): only a registered voter with a session; 503 while the
 // election is not open here, 409 once closed or outside the window; one random 128-bit alias per
-// voter and election (10 parallel first calls make one row); the ballot view's fields.
+// voter and election (10 parallel first calls make one row); the ballot view's fields. Phase 5a:
+// the voter must be registered for the election's year (its manifest's; version 1 is 2026's), and
+// the election is checked before the registration.
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { AliasSchema } from '@vs/shared';
@@ -153,5 +155,56 @@ describe('GET /me/ballot', { skip: underHarness() ? false : 'run through npm tes
       [voter.principalId],
     );
     assert.equal(rows[0]?.n, 0);
+  });
+
+  // ---- Phase 5a: registration per year ----
+
+  it('a voter registered for 2026 votes in a version 1 election, not in a 2027 election (403)', async () => {
+    const y2027 = h.newSim('vote-2027');
+    y2027.year = 2027;
+    y2027.advanceTo('OPEN');
+    await h.syncAll();
+    const v2026 = await newVoter(h, { year: 2026 });
+    assert.equal((await myBallot(h, v2026)).electionId, ELECTION); // the existing (v1) election
+    const refused = await get(h.pine.app, '/me/ballot?election=vote-2027', v2026.token);
+    expectError(refused, 403, 'not_registered');
+    assert.match(
+      (refused.json() as { message: string }).message,
+      /only a voter registered for 2027 can vote in this election/,
+    );
+    // A 2027 registration: the 2027 election yes, the 2026 one no.
+    const v2027 = await newVoter(h, { year: 2027 });
+    assert.equal((await myBallot(h, v2027, 'vote-2027')).electionId, 'vote-2027');
+    expectError(
+      await get(h.pine.app, `/me/ballot?election=${ELECTION}`, v2027.token),
+      403,
+      'not_registered',
+    );
+    const { rows } = await h.pine.pool.query(
+      `SELECT election_id FROM alias_links WHERE principal_id = ANY($1::uuid[]) ORDER BY 1`,
+      [[v2026.principalId, v2027.principalId]],
+    );
+    assert.deepEqual(
+      rows.map((r: { election_id: string }) => r.election_id).sort(),
+      [ELECTION, 'vote-2027'].sort(),
+      'an alias only where the voter is registered for the year',
+    );
+  });
+
+  it('the election is checked before the registration (503 / 409 come first)', async () => {
+    const none = await newVoter(h, { status: null });
+    expectError(
+      await get(h.pine.app, '/me/ballot?election=nowhere-election', none.token),
+      503,
+      'election_not_open_yet',
+    );
+    h.newSim('vote-closed-5a').advanceTo('CLOSED');
+    await h.syncAll();
+    const fresh = await login(h, none.loginVa);
+    expectError(
+      await get(h.pine.app, '/me/ballot?election=vote-closed-5a', fresh),
+      409,
+      'election_closed',
+    );
   });
 });

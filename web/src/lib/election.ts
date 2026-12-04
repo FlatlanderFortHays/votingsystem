@@ -7,10 +7,12 @@ import {
   findTier,
   listTiers,
   listTrustees,
+  manifestYear,
   optionalOptionRefs,
   TrusteePublicKeySchema,
   type BallotTemplateContest,
   type ElectionDetail,
+  type ElectionManifest,
   type ElectionRecord,
   type ElectionState,
   type JurisdictionsConfig,
@@ -234,6 +236,83 @@ export function verifyFederalDetail(
       },
     };
   }
+}
+
+/** What a verified manifest says about the election (Phase 5a: its name, year and team names). */
+export interface ManifestFacts {
+  version: 1 | 2;
+  /** The election's name: free text chosen at create (version 2), else the template's title. */
+  title: string;
+  /** The election's year (eligibility): version 2 says it; version 1 is 2026's. */
+  year: number;
+  /** The first contest's options in ballot order (untrusted labels: render as text). */
+  teams: { optionId: string; label: string }[];
+  /** The first contest's title, e.g. "President". */
+  headline: string | null;
+}
+
+/**
+ * The facts of a manifest. Call it only with a manifest that verifySignedManifest accepted: its
+ * labels and name then passed the bounds (1 to 40 / 80 characters, no control or bidi characters,
+ * unique team names ignoring case) and its contest structure matches the site's config.
+ */
+export function manifestFacts(manifest: ElectionManifest): ManifestFacts {
+  const first = manifest.contests[0];
+  return {
+    version: manifest.version,
+    title: manifest.title,
+    year: manifestYear(manifest),
+    teams:
+      first === undefined
+        ? []
+        : first.options.map((o) => ({ optionId: o.optionId, label: o.label })),
+    headline: first?.title ?? null,
+  };
+}
+
+/** The facts of the manifest this browser verified, else null. */
+export function verifiedManifestFacts(v: FederalVerification): ManifestFacts | null {
+  return v.manifest?.ok === true ? manifestFacts(v.manifest.manifest) : null;
+}
+
+/** What the browser checked of a version 1 or version 2 manifest, in words. */
+export function manifestCheckText(facts: ManifestFacts): string {
+  return facts.version === 2
+    ? `Version 2: the name and team names were chosen when the election was created. They are ` +
+        `signed by federal and checked here for length and forbidden characters (no control or ` +
+        `direction-changing characters, no two teams with the same name); the contests, their ` +
+        `options and their order must match the site's config. Year ${facts.year}.`
+    : `Version 1 (before per-year registration): the title and team names must equal the site's ` +
+        `config exactly; it counts as a ${facts.year} election.`;
+}
+
+/** One trustee's slot as federal reports it, with its proof of knowledge checked in this browser. */
+export interface TrusteeProofRow {
+  trusteeId: string;
+  name: string;
+  uploaded: boolean;
+  /** verifyTrusteePublicKey(electionId, key) in this browser; false when not uploaded. */
+  proofOk: boolean;
+}
+
+/** Every configured trustee's key and whether its proof of knowledge verifies here. */
+export function trusteeProofRows(
+  cfg: JurisdictionsConfig,
+  detail: ElectionDetail,
+): TrusteeProofRow[] {
+  return listTrustees(cfg).map((t) => {
+    const slot = detail.trustees.find((s) => s.trusteeId === t.id);
+    const key = slot?.key ?? null;
+    let proofOk = false;
+    if (key !== null) {
+      try {
+        proofOk = key.trusteeId === t.id && verifyTrusteePublicKey(detail.electionId, key);
+      } catch {
+        proofOk = false;
+      }
+    }
+    return { trusteeId: t.id, name: t.name, uploaded: key !== null, proofOk };
+  });
 }
 
 /** The manifest hash the browser verified itself, or null. */

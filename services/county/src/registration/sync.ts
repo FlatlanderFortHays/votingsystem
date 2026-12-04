@@ -2,6 +2,9 @@
 // down after the registrar approved) and (b) pulls this county's registry events from its state by
 // cursor. Status propagation is pull-based: nothing ever pushes to a county. The loop never issues
 // enrollment codes; the registrar does that for applications that became registered here.
+// Phase 5a: a re-submission carries the application's registration year. A 503 year_not_current
+// (the state has not applied federal's year record yet) is a failed call, retried next pass; an
+// approved application whose year passed comes back rejected / registration_year_passed.
 import { withTransaction } from '@vs/server-core';
 import { RegistryEventsResponseSchema, RegistryResponseSchema } from '@vs/shared';
 import type { CountyRegistrationDeps } from './deps.js';
@@ -19,7 +22,12 @@ export async function resubmitApproved(deps: CountyRegistrationDeps): Promise<vo
     const result = await peers.call(stateId, {
       method: 'POST',
       path: '/registry',
-      body: { countyId: ctx.tier.id, applicationId: row.id, identity: row.identity },
+      body: {
+        countyId: ctx.tier.id,
+        applicationId: row.id,
+        identity: row.identity,
+        registrationYear: row.registrationYear,
+      },
       schema: RegistryResponseSchema,
     });
     if (!result.ok) {

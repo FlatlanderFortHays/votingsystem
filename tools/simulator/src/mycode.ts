@@ -16,6 +16,7 @@ import {
   SIM_MY_CODE_FORMAT,
   SimMyCodeRequestSchema,
   type ApplicationStatusView,
+  type SimMyCodeRequest,
   type SimMyCodeResponse,
 } from '@vs/shared';
 import { pruneManualCodes } from './approve.js';
@@ -33,17 +34,18 @@ const unavailable = (countyId: string): SimHttpError =>
   new SimHttpError(503, 'tier_unavailable', `${countyId} could not confirm the application now`);
 
 /**
- * Steps 2-6 of hosting spec 4.3 (the caller applied the per-client limit, step 1). `clientIp`: the
- * visitor's validated address in public mode (null in local mode). Throws SimHttpError: 400
- * bad_request / unknown_county, 404 not_found, 429 rate_limited, 503 tier_unavailable.
+ * The county's own confirmation of an application, asked with the applicant's status token (one
+ * try, MY_CODE_TIMEOUT_MS; in public mode on the visitor's behalf). Shared by POST /sim/my-code,
+ * /sim/check-in and /sim/recovery-check-in (Phase 5a spec 7.9). Throws SimHttpError: 400
+ * unknown_county, 404 not_found (unknown id and wrong token look the same, as at the county), 429
+ * rate_limited (the visitor's own status budget at the county), 503 tier_unavailable.
  */
-export async function releaseMyCode(
+export async function confirmApplication(
   sim: SimContext,
-  body: unknown,
+  request: SimMyCodeRequest,
   signal: AbortSignal,
-  clientIp: string | null = null,
-): Promise<SimMyCodeResponse> {
-  const request = parseBody(SimMyCodeRequestSchema, body);
+  clientIp: string | null,
+): Promise<{ applicationId: string; view: ApplicationStatusView }> {
   if (!listCountyIds(sim.cfg).includes(request.countyId)) {
     throw new SimHttpError(400, 'unknown_county', `${request.countyId} is not a county here`);
   }
@@ -70,7 +72,7 @@ export async function releaseMyCode(
       throw notFound(); // unknown id and wrong token look the same, as at the county
     }
     if (error instanceof TierError && error.status === 429 && clientIp !== null) {
-      // The visitor's own status budget at the county (shared with the Register page's checks).
+      // The visitor's own status budget at the county (shared with the wizard's checks).
       throw new SimHttpError(
         429,
         'rate_limited',
@@ -86,6 +88,22 @@ export async function releaseMyCode(
   if (view.applicationId.toLowerCase() !== applicationId || view.countyId !== request.countyId) {
     throw notFound();
   }
+  return { applicationId, view };
+}
+
+/**
+ * Steps 2-6 of hosting spec 4.3 (the caller applied the per-client limit, step 1). `clientIp`: the
+ * visitor's validated address in public mode (null in local mode). Throws SimHttpError: 400
+ * bad_request / unknown_county, 404 not_found, 429 rate_limited, 503 tier_unavailable.
+ */
+export async function releaseMyCode(
+  sim: SimContext,
+  body: unknown,
+  signal: AbortSignal,
+  clientIp: string | null = null,
+): Promise<SimMyCodeResponse> {
+  const request = parseBody(SimMyCodeRequestSchema, body);
+  const { applicationId, view } = await confirmApplication(sim, request, signal, clientIp);
 
   pruneManualCodes(sim);
   const held = sim.manualCodes.get(applicationId);

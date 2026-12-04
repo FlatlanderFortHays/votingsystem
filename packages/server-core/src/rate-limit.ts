@@ -51,6 +51,10 @@ export const RATE_LIMITS = {
   mismatch: { max: 10, windowMs: 600_000 },
   ballotCheck: { max: 120, windowMs: 60_000 },
   roster: { max: 30, windowMs: 60_000 },
+  // Phase 5a: federal POST /demo-year ("Start next year" disrupts every visitor of the demo) and
+  // every tier's public GET /demo-year (like GET /counts).
+  demoYear: { max: 2, windowMs: 3_600_000 },
+  demoYearStatus: { max: 120, windowMs: 60_000 },
 } as const satisfies Record<string, RateLimitRule>;
 
 /**
@@ -66,6 +70,7 @@ export const VISITOR_TOTAL_LIMITS = {
   cast: { max: 300, windowMs: 600_000 }, // per county, at every tier
   spoiled: { max: 200, windowMs: 600_000 }, // per county
   mismatch: { max: 50, windowMs: 600_000 }, // per tier
+  demoYear: { max: 4, windowMs: 3_600_000 }, // Phase 5a: Start next year, every visitor together
 } as const satisfies Record<string, RateLimitRule>;
 
 export function scaledRule(rule: RateLimitRule, multiplier: number): RateLimitRule {

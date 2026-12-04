@@ -5,6 +5,7 @@ import {
   ConfigError,
   countyContestIds,
   ElectionManifestSchema,
+  labelledBallotContests,
   listCountyIds,
   listTiers,
   listTrustees,
@@ -15,6 +16,8 @@ import {
   type ElectionManifest,
   type JurisdictionsConfig,
   type ManifestBallotStyle,
+  type ManifestContest,
+  type OptionLabelRef,
   type OptionRef,
   type SignedManifest,
   type TierPublicKey,
@@ -37,6 +40,7 @@ export type ManifestErrorCode =
   | 'trustees_mismatch' // trustee ids are not exactly the configured ones
   | 'invalid_trustee_key' // combineJointKey refused a key (PoK, duplicate, identity)
   | 'unknown_optional_option' // includeOptional names something the template cannot include
+  | 'invalid_labels' // optionLabels name an option not on the ballot, or two labels repeat
   | 'invalid_manifest'; // the result does not parse (e.g. opensAt >= closesAt)
 
 export class ManifestError extends Error {
@@ -102,6 +106,9 @@ function issuesText(error: {
  * The manifest federal signs (D§7 step 3). Throws ManifestError. `trustees` may come in any order;
  * the manifest lists them in config.trustees order, as { trusteeId, publicKey, pok } copies. The
  * contests are the ballot template with exactly the `includeOptional` optional options kept.
+ * Without `year`: a version 1 manifest (template title and labels; `title` or `optionLabels` then
+ * throw invalid_manifest). With `year` (Phase 5a): version 2, carrying the year, `title` (default
+ * the template's) and the labels with `optionLabels` applied (problems: invalid_labels).
  */
 export function buildManifest(
   cfg: JurisdictionsConfig,
@@ -111,8 +118,18 @@ export function buildManifest(
     closesAt: string;
     trustees: readonly TrusteePublicKeyWire[];
     includeOptional?: readonly OptionRef[]; // default []
+    year?: number; // set: version 2
+    title?: string; // version 2 only; default cfg.ballotTemplate.title
+    optionLabels?: readonly OptionLabelRef[]; // version 2 only; default: the template's labels
   },
 ): ElectionManifest {
+  const v2 = input.year !== undefined;
+  if (!v2 && (input.title !== undefined || input.optionLabels !== undefined)) {
+    throw new ManifestError(
+      'invalid_manifest',
+      'a title or option labels need a year (a version 2 manifest)',
+    );
+  }
   let exp: ManifestExpectations;
   try {
     exp = manifestExpectations(cfg, input.electionId);
@@ -121,9 +138,19 @@ export function buildManifest(
     throw error;
   }
 
-  let contests: ElectionManifest['contests'];
+  let contests: ManifestContest[];
   try {
-    contests = templateContests(exp.template, input.includeOptional ?? []);
+    if (v2) {
+      const labelled = labelledBallotContests(
+        exp.template,
+        input.includeOptional ?? [],
+        input.optionLabels ?? [],
+      );
+      if (!labelled.ok) throw new ManifestError('invalid_labels', labelled.detail);
+      contests = labelled.contests;
+    } else {
+      contests = templateContests(exp.template, input.includeOptional ?? []);
+    }
   } catch (error) {
     if (error instanceof ConfigError) {
       throw new ManifestError('unknown_optional_option', error.message);
@@ -166,9 +193,10 @@ export function buildManifest(
   }
 
   const parsed = ElectionManifestSchema.safeParse({
-    version: 1,
+    version: v2 ? 2 : 1,
     electionId: input.electionId,
-    title: exp.title,
+    title: v2 ? (input.title ?? exp.title) : exp.title,
+    ...(v2 ? { year: input.year } : {}),
     opensAt: input.opensAt,
     closesAt: input.closesAt,
     contests,
@@ -283,10 +311,14 @@ export function verifySignedManifest(
         detail: `manifest is for election ${manifest.electionId}, expected ${expected.electionId}`,
       };
     }
-    if (!sameJson(manifest.title, expected.title)) {
+    // Version 1: title and labels pinned to config. Version 2 (Phase 5a): the election's own name
+    // and team names, bounded by the schema; the contest structure is still pinned.
+    if (manifest.version === 1 && !sameJson(manifest.title, expected.title)) {
       return { ok: false, reason: 'title_mismatch', detail: 'the title differs from config' };
     }
-    const contestsMatch = matchTemplateContests(expected.template, manifest.contests);
+    const contestsMatch = matchTemplateContests(expected.template, manifest.contests, {
+      labels: manifest.version === 2 ? 'free' : 'template',
+    });
     if (!contestsMatch.ok) {
       return { ok: false, reason: 'contests_mismatch', detail: contestsMatch.detail };
     }

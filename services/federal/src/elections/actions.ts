@@ -4,6 +4,10 @@
 // signed manifest, open and close. Each action is one transaction under ELECTION_LOCK_KEY: the
 // checks, federal's signed lifecycle record and its board entry (through the same writers the
 // followers use), and one attributable election_admin_actions row (THREAT_MODEL R-1).
+// Phase 5a: create takes the election's name and team names (option labels; free text bounded by
+// the shared schemas, stored in election_ballot_labels); finalize signs a version 2 manifest
+// carrying them and federal's current year (the election's year, DESIGN 5, 10.1); open refuses an
+// election whose year has passed. The log line never carries a title or a label.
 import { verifyTrusteePublicKey } from '@vs/crypto/ballot';
 import {
   buildElectionRecord,
@@ -24,6 +28,7 @@ import {
 import {
   applyElectionRecord,
   ELECTION_LOCK_KEY,
+  readCurrentYear,
   readElectionHead,
   storeElectionManifest,
   type ElectionHead,
@@ -31,7 +36,9 @@ import {
 } from '@vs/server-core/lifecycle';
 import {
   ConfigError,
+  labelledBallotContests,
   listTrustees,
+  manifestYear,
   optionalOptionRefs,
   templateContests,
   TrusteePublicKeySchema,
@@ -39,10 +46,11 @@ import {
   type ElectionManifest,
   type FinalizeManifestRequest,
   type JurisdictionsConfig,
+  type OptionLabelRef,
   type OptionRef,
   type TrusteePublicKeyWire,
 } from '@vs/shared';
-import { readIncludeOptional } from './views.js';
+import { readBallotLabels, readIncludeOptional } from './views.js';
 
 export type ElectionAdminAction =
   'create' | 'start_ceremony' | 'trustee_key' | 'finalize' | 'open' | 'close';
@@ -93,11 +101,16 @@ async function runAction(
     }
     throw error;
   }
+  // Numeric detail fields only: a title is free text a visitor typed (Phase 5a), and the other
+  // string fields are in the audit row anyway.
+  const numeric = Object.fromEntries(
+    Object.entries(result.detail).filter(([, v]) => typeof v === 'number'),
+  );
   ctx.log('info', 'election admin action', {
     action,
     electionId: result.electionId,
     principalId: actor.principalId,
-    ...result.detail,
+    ...numeric,
   });
   return result.electionId;
 }
@@ -200,6 +213,18 @@ export async function createElection(
   }
   // Checked before the transaction: a bad request takes no lock and writes nothing.
   const includeOptional = normalizeIncludeOptional(ctx.jurisdictions, body.includeOptional);
+  const template = ctx.jurisdictions.ballotTemplate;
+  const labelled = labelledBallotContests(
+    template.contests,
+    includeOptional,
+    body.optionLabels ?? [],
+  );
+  if (!labelled.ok) throw new HttpError(400, labelled.code, labelled.detail);
+  const title = body.title ?? template.title;
+  // Every option on this ballot with its effective label (override or template), template order.
+  const optionLabels: OptionLabelRef[] = labelled.contests.flatMap((c) =>
+    c.options.map((o) => ({ contestId: c.contestId, optionId: o.optionId, label: o.label })),
+  );
   return runAction(ctx, actor, 'create', async (client, now) => {
     if ((await readElectionHead(client, electionId)) !== null) {
       throw new HttpError(409, 'election_exists', `election ${electionId} already exists`);
@@ -238,10 +263,17 @@ export async function createElection(
        VALUES ($1, $2::jsonb, $3)`,
       [electionId, JSON.stringify(includeOptional), now],
     );
+    await client.query(
+      `INSERT INTO election_ballot_labels (election_id, title, option_labels, created_at)
+       VALUES ($1, $2, $3::jsonb, $4)`,
+      [electionId, title, JSON.stringify(optionLabels), now],
+    );
     return {
       electionId,
       detail: {
         includeOptional: includeOptional.map((r) => `${r.contestId}/${r.optionId}`).join(','),
+        title, // the audit row is public data; runAction's log line leaves it out
+        labels: optionLabels.length,
       },
     };
   });
@@ -344,8 +376,11 @@ export function finalizeManifest(
     if (Date.parse(window.closesAt) <= now.getTime()) {
       throw new HttpError(400, 'bad_window', 'closesAt must be in the future');
     }
-    // The create request's choice (none for an election created before 0303).
+    // The create request's choice (none for an election created before 0303), its name and team
+    // names (none before 0304: the template's), and the election's year: federal's current year.
     const includeOptional = await readIncludeOptional(client, electionId);
+    const labels = await readBallotLabels(client, electionId);
+    const year = await readCurrentYear(client, ctx);
     let manifest: ElectionManifest;
     try {
       manifest = buildManifest(ctx.jurisdictions, {
@@ -354,8 +389,17 @@ export function finalizeManifest(
         closesAt: window.closesAt,
         trustees: rows.map((r) => TrusteePublicKeySchema.parse(r.trustee_key)),
         includeOptional,
+        year,
+        ...(labels === null ? {} : { title: labels.title, optionLabels: labels.optionLabels }),
       });
     } catch (error) {
+      if (error instanceof ManifestError && error.code === 'invalid_labels') {
+        throw new HttpError(
+          409,
+          'invalid_labels',
+          `the election's team names no longer fit the config's ballot template: ${error.message}`,
+        );
+      }
       if (error instanceof ManifestError && error.code === 'config_incomplete') {
         throw new HttpError(409, 'config_incomplete', error.message);
       }
@@ -374,7 +418,7 @@ export function finalizeManifest(
     await storeElectionManifest(client, ctx.board, { signed, manifestHash, storedAt: now });
     return {
       electionId,
-      detail: { manifestHash, opensAt: window.opensAt, closesAt: window.closesAt },
+      detail: { manifestHash, opensAt: window.opensAt, closesAt: window.closesAt, year },
     };
   });
 }
@@ -390,6 +434,17 @@ export function openElection(
     requireState(head, 'KEY_CEREMONY');
     if (head.manifest === null) {
       throw new HttpError(409, 'manifest_missing', 'finalize the manifest before opening');
+    }
+    // Phase 5a: an election belongs to its manifest's year; once the demo (or the calendar) moved
+    // past it, nobody could be registered for it any more. Nothing written.
+    const electionYear = manifestYear(head.manifest.signed.manifest);
+    const current = await readCurrentYear(client, ctx);
+    if (electionYear < current) {
+      throw new HttpError(
+        409,
+        'election_year_passed',
+        `this election belongs to ${electionYear}; the demo is now in ${current}`,
+      );
     }
     // The window is enforced by intake (Phase 4), not here.
     const manifestHash = head.manifest.manifestHash;

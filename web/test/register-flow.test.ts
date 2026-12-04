@@ -36,6 +36,7 @@ import {
   slowText,
   STATUS_CODE_NOTE,
   statusPollDelayMs,
+  toFlowView,
   type FlowApp,
   type FlowEvent,
   type FlowNames,
@@ -913,7 +914,7 @@ describe('outcome texts', () => {
     const reg = outcomeText({ status: 'rejected', reason: 'not_eligible' }, NAMES);
     assert.deepEqual(reg?.paragraphs, [
       'A registrar of Pine County rejected this application. In this demo anyone can act as a ' +
-        'registrar under Manage Election.',
+        "registrar (an election's page, Behind the scenes, Staff roles).",
       'You can apply again.',
     ]);
     const held = outcomeText({ status: 'pending_review', reason: 'same_name_and_dob' }, NAMES);
@@ -937,6 +938,89 @@ describe('outcome texts', () => {
       slowText('checks', NAMES),
       'The Northland or federal server is taking a while. These checks are retried ' +
         'automatically; you can keep this tab open or come back to it later.',
+    );
+  });
+});
+
+// ---- Phase 5a: the per-year registration view ----
+
+describe('the registration view (Phase 5a)', () => {
+  const regView = (over: Record<string, unknown> = {}) => ({
+    format: 'vs-application-registration/v1' as const,
+    applicationId: APP_ID,
+    countyId: 'pine',
+    registrationYear: 2027,
+    status: 'registered' as const,
+    reason: null,
+    account: 'renewal' as const,
+    passkeyEnrolled: true,
+    submittedAt: AT,
+    updatedAt: LATER,
+    ...over,
+  });
+  const checking = (): FlowState =>
+    flowReducer(initialFlowState(null, T0), { type: 'submitted', created, nowMs: T0 });
+
+  it('keeps the year and the account kind, without the format field', () => {
+    const v = toFlowView(regView());
+    assert.deepEqual(v, {
+      applicationId: APP_ID,
+      countyId: 'pine',
+      status: 'registered',
+      reason: null,
+      submittedAt: AT,
+      updatedAt: LATER,
+      registrationYear: 2027,
+      account: 'renewal',
+      passkeyEnrolled: true,
+    });
+  });
+
+  it('a renewal that kept a passkey is "renewed": no code step', () => {
+    assert.equal(outcomeOf(toFlowView(regView())), 'renewed');
+    const next = flowReducer(checking(), {
+      type: 'status',
+      view: toFlowView(regView()),
+      nowMs: T0 + 1,
+    });
+    assert.equal(next.step, 'renewed');
+    assert.equal(markerEffect('checking', next), 'save_enrolled');
+  });
+
+  it('a new account, or a renewal without a passkey, goes to the code step', () => {
+    for (const over of [
+      { account: 'new', passkeyEnrolled: false },
+      { account: 'renewal', passkeyEnrolled: false },
+    ]) {
+      const v = toFlowView(regView(over));
+      assert.equal(outcomeOf(v), 'registered');
+      assert.equal(
+        flowReducer(checking(), { type: 'status', view: v, nowMs: T0 + 1 }).step,
+        'code',
+      );
+    }
+    // The plain status view (no account) still works as before.
+    assert.equal(outcomeOf(view('registered')), 'registered');
+  });
+
+  it('a registration year that passed stops the flow with its own step and text', () => {
+    const v = toFlowView(
+      regView({
+        status: 'rejected',
+        reason: 'registration_year_passed',
+        account: null,
+        passkeyEnrolled: null,
+      }),
+    );
+    assert.equal(outcomeOf(v), 'year_passed');
+    const next = flowReducer(checking(), { type: 'status', view: v, nowMs: T0 + 1 });
+    assert.equal(next.step, 'year_passed');
+    assert.equal(markerEffect('checking', next), 'clear');
+    assert.equal(outcomeText(v, NAMES)?.title, 'This registration year has ended');
+    // The state answered it: the state step is the one marked failed.
+    assert.deepEqual(
+      progressSteps(v, NAMES).map((p) => p.mark),
+      ['done', 'done', 'failed', 'pending', 'pending'],
     );
   });
 });

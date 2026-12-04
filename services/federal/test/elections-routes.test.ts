@@ -482,7 +482,15 @@ describe(
         ],
       );
       assert.ok(rows.every((r) => r.principal_id === admin.principalId));
-      assert.deepEqual(rows[0]?.detail, { includeOptional: '' });
+      // Phase 5a: the create row also names the election (public data) and counts its labels.
+      assert.deepEqual(rows[0]?.detail, {
+        includeOptional: '',
+        title: rig.cfg.ballotTemplate.title,
+        labels: rig.cfg.ballotTemplate.contests.reduce(
+          (n, c) => n + c.options.filter((o) => o.optional !== true).length,
+          0,
+        ),
+      });
       assert.deepEqual(rows[1]?.detail, { seq: 2 });
       assert.deepEqual(rows[2]?.detail, {
         trusteeId: keys[0]!.trusteeId,
@@ -492,13 +500,21 @@ describe(
         'closesAt',
         'manifestHash',
         'opensAt',
+        'year',
       ]);
       assert.deepEqual(rows[10]?.detail, { seq: 4 });
       const vale = await rig.db.query<{ detail: unknown }>(
         "SELECT detail FROM election_admin_actions WHERE election_id = $1 AND action = 'create'",
         [VALE],
       );
-      assert.deepEqual(vale.rows[0]?.detail, { includeOptional: 'president/vale' });
+      assert.deepEqual(vale.rows[0]?.detail, {
+        includeOptional: 'president/vale',
+        title: rig.cfg.ballotTemplate.title,
+        labels: rig.cfg.ballotTemplate.contests.reduce(
+          (n, c) => n + c.options.filter((o) => o.optional !== true).length,
+          1, // vale
+        ),
+      });
     });
 
     it('the admin log line carries principalId and never a token', async () => {
@@ -694,10 +710,12 @@ describe(
         (await post('/elections', { electionId: id, includeOptional: [VALE_REF] })).statusCode,
         201,
       );
-      // As if created before 0303: the superuser removes the row past the append-only trigger.
+      // As if created before 0303 (and so before 0304): the superuser removes the rows past the
+      // append-only triggers.
       await rig.db.query('SET session_replication_role = replica');
       try {
         await rig.db.query('DELETE FROM election_ballot_options WHERE election_id = $1', [id]);
+        await rig.db.query('DELETE FROM election_ballot_labels WHERE election_id = $1', [id]);
       } finally {
         await rig.db.query('RESET session_replication_role');
       }
@@ -833,6 +851,255 @@ describe(
         listTiers(rig.cfg).map((t) => t.id),
         FOUR,
       );
+    });
+  },
+);
+
+describe(
+  'federal election routes: names, team names and the year (Phase 5a)',
+  { skip: underHarness() ? false : 'run through npm test' },
+  () => {
+    const NAME = 'Spring Mayor’s Race';
+    let rig: ElectionsRig;
+    let authorization: string;
+    before(async () => {
+      rig = await startElectionsRig({ env: { DEMO_YEAR_ENABLED: 'true' } });
+      ({ authorization } = await rig.admin());
+    });
+    after(async () => {
+      await rig?.close();
+    });
+    const post = (url: string, body: unknown = {}) =>
+      rig.inject('POST', url, { authorization, body });
+    const nothingFor = async (id: string): Promise<void> => {
+      const { rows } = await rig.db.query(
+        `SELECT 1 FROM election_state WHERE election_id = $1
+         UNION ALL SELECT 1 FROM election_ballot_labels WHERE election_id = $1`,
+        [id],
+      );
+      assert.equal(rows.length, 0);
+    };
+    const labelsOf = (d: ElectionDetail, contestId: string): string[] =>
+      d
+        .manifest!.manifest.contests.find((c) => c.contestId === contestId)!
+        .options.map((o) => o.label);
+
+    it('create with a name and team names: stored, the detail title is the name, the log has neither', async () => {
+      const id = 'phase5-named';
+      const created = await post('/elections', {
+        electionId: id,
+        includeOptional: [VALE_REF],
+        title: NAME,
+        optionLabels: [
+          { contestId: 'president', optionId: 'rivers', label: 'Team Rocket 🚀' },
+          { contestId: 'president', optionId: 'vale', label: 'Équipe C' },
+        ],
+      });
+      assert.equal(created.statusCode, 201, created.body);
+      assert.equal(ElectionDetailSchema.parse(created.json()).title, NAME);
+      const { rows } = await rig.db.query<{ title: string; option_labels: unknown }>(
+        'SELECT title, option_labels FROM election_ballot_labels WHERE election_id = $1',
+        [id],
+      );
+      assert.equal(rows[0]?.title, NAME);
+      const stored = rows[0]?.option_labels as {
+        contestId: string;
+        optionId: string;
+        label: string;
+      }[];
+      // Every option on this ballot, template order, with its effective label.
+      assert.deepEqual(
+        stored.filter((r) => r.contestId === 'president'),
+        [
+          { contestId: 'president', optionId: 'rivers', label: 'Team Rocket 🚀' },
+          { contestId: 'president', optionId: 'summit', label: 'Blair Summit' },
+          { contestId: 'president', optionId: 'meadow', label: 'Casey Meadow' },
+          { contestId: 'president', optionId: 'skip', label: 'Skip this contest' },
+          { contestId: 'president', optionId: 'vale', label: 'Équipe C' },
+        ],
+      );
+      assert.equal(
+        stored.length,
+        rig.cfg.ballotTemplate.contests.reduce(
+          (n, c) => n + c.options.filter((o) => o.optional !== true).length,
+          1,
+        ),
+      );
+      const audit = await rig.db.query<{ detail: Record<string, unknown> }>(
+        "SELECT detail FROM election_admin_actions WHERE election_id = $1 AND action = 'create'",
+        [id],
+      );
+      assert.equal(audit.rows[0]?.detail['title'], NAME);
+      assert.equal(audit.rows[0]?.detail['labels'], stored.length);
+
+      // Finalize: a version 2 manifest with the year, the name and the team names.
+      const d = await ceremony(rig, authorization, id);
+      const m = d.manifest!.manifest;
+      assert.equal(m.version, 2);
+      assert.equal(m.version === 2 ? m.year : null, 2026);
+      assert.equal(m.title, NAME);
+      assert.deepEqual(labelsOf(d, 'president'), [
+        'Team Rocket 🚀',
+        'Blair Summit',
+        'Casey Meadow',
+        'Skip this contest',
+        'Équipe C',
+      ]);
+      assert.deepEqual(labelsOf(d, 'governor-aurora'), [
+        'Dana Frost',
+        'Ellis Glacier',
+        'Skip this contest',
+      ]);
+      const check = verifySignedManifest(d.manifest, manifestExpectations(rig.cfg, id));
+      assert.ok(check.ok, JSON.stringify(check));
+      const finalize = await rig.db.query<{ detail: Record<string, unknown> }>(
+        "SELECT detail FROM election_admin_actions WHERE election_id = $1 AND action = 'finalize'",
+        [id],
+      );
+      assert.equal(finalize.rows[0]?.detail['year'], 2026);
+
+      const all = JSON.stringify(rig.logs);
+      for (const text of [NAME, 'Team Rocket', 'Équipe C']) {
+        assert.ok(!all.includes(text), `no log line carries "${text}"`);
+      }
+    });
+
+    it('without a name or labels: the template title and labels, still a version 2 manifest', async () => {
+      const id = 'phase5-plain';
+      assert.equal((await post('/elections', { electionId: id })).statusCode, 201);
+      const d = await ceremony(rig, authorization, id);
+      assert.equal(d.title, rig.cfg.ballotTemplate.title);
+      assert.equal(d.manifest!.manifest.version, 2);
+      assert.equal(d.manifest!.manifest.title, rig.cfg.ballotTemplate.title);
+      assert.deepEqual(labelsOf(d, 'president'), [
+        'Alex Rivers',
+        'Blair Summit',
+        'Casey Meadow',
+        'Skip this contest',
+      ]);
+    });
+
+    it('an election with no 0304 row finalizes with the template title and labels', async () => {
+      const id = 'phase5-pre-0304';
+      assert.equal(
+        (
+          await post('/elections', {
+            electionId: id,
+            title: 'Gone Before Finalize',
+            optionLabels: [{ contestId: 'president', optionId: 'summit', label: 'Renamed' }],
+          })
+        ).statusCode,
+        201,
+      );
+      await rig.db.query('SET session_replication_role = replica');
+      try {
+        await rig.db.query('DELETE FROM election_ballot_labels WHERE election_id = $1', [id]);
+      } finally {
+        await rig.db.query('RESET session_replication_role');
+      }
+      const got = ElectionDetailSchema.parse((await rig.inject('GET', `/elections/${id}`)).json());
+      assert.equal(got.title, rig.cfg.ballotTemplate.title);
+      const d = await ceremony(rig, authorization, id);
+      assert.equal(d.manifest!.manifest.title, rig.cfg.ballotTemplate.title);
+      assert.deepEqual(labelsOf(d, 'president'), [
+        'Alex Rivers',
+        'Blair Summit',
+        'Casey Meadow',
+        'Skip this contest',
+      ]);
+    });
+
+    it('400 unknown_option_label: an option not on this ballot; nothing written', async () => {
+      for (const optionLabels of [
+        [{ contestId: 'president', optionId: 'vale', label: 'Team C' }], // optional, not included
+        [{ contestId: 'president', optionId: 'nobody', label: 'Team X' }],
+        [{ contestId: 'mayor', optionId: 'rivers', label: 'Team X' }],
+      ]) {
+        const res = await post('/elections', { electionId: 'phase5-bad-ref', optionLabels });
+        assert.equal(res.statusCode, 400, res.body);
+        assert.equal(errorOf(res).error, 'unknown_option_label');
+      }
+      await nothingFor('phase5-bad-ref');
+    });
+
+    it('400 duplicate_label: two labels of one contest equal ignoring case; nothing written', async () => {
+      for (const optionLabels of [
+        [{ contestId: 'president', optionId: 'rivers', label: 'blair summit' }],
+        [
+          { contestId: 'president', optionId: 'rivers', label: 'Team A' },
+          { contestId: 'president', optionId: 'summit', label: 'TEAM A' },
+        ],
+      ]) {
+        const res = await post('/elections', { electionId: 'phase5-dup', optionLabels });
+        assert.equal(res.statusCode, 400, res.body);
+        assert.equal(errorOf(res).error, 'duplicate_label');
+      }
+      // The same label in two different contests is fine.
+      const ok = await post('/elections', {
+        electionId: 'phase5-dup-ok',
+        optionLabels: [
+          { contestId: 'president', optionId: 'rivers', label: 'Team A' },
+          { contestId: 'governor-aurora', optionId: 'frost', label: 'Team A' },
+        ],
+      });
+      assert.equal(ok.statusCode, 201, ok.body);
+      await nothingFor('phase5-dup');
+    });
+
+    it('400 bad_request: a name or label out of bounds, or a ref listed twice', async () => {
+      const ref = (label: string) => [{ contestId: 'president', optionId: 'rivers', label }];
+      for (const body of [
+        { title: 'x'.repeat(81) },
+        { title: '' },
+        { title: ' Padded' },
+        { title: 'Bidi \u202E override' },
+        { title: 'Line\nbreak' },
+        { optionLabels: ref('y'.repeat(41)) },
+        { optionLabels: ref('Zero\u200Bwidth') },
+        { optionLabels: ref('Tab\there') },
+        { optionLabels: ref('') },
+        {
+          optionLabels: [
+            { contestId: 'president', optionId: 'rivers', label: 'One' },
+            { contestId: 'president', optionId: 'rivers', label: 'Two' },
+          ],
+        },
+      ]) {
+        const res = await post('/elections', { electionId: 'phase5-bounds', ...body });
+        assert.equal(res.statusCode, 400, JSON.stringify(body));
+        assert.equal(errorOf(res).error, 'bad_request');
+      }
+      await nothingFor('phase5-bounds');
+      // 40 characters (an astral emoji counts once) and an 80-character name are fine.
+      const ok = await post('/elections', {
+        electionId: 'phase5-bounds-ok',
+        title: 'n'.repeat(80),
+        optionLabels: ref(`${'z'.repeat(39)}🗳`),
+      });
+      assert.equal(ok.statusCode, 201, ok.body);
+    });
+
+    it('the year moved after finalize: open refuses 409 election_year_passed, nothing signed', async () => {
+      const id = 'phase5-stale';
+      assert.equal((await post('/elections', { electionId: id })).statusCode, 201);
+      const d = await ceremony(rig, authorization, id);
+      assert.equal(d.manifest!.manifest.version === 2 ? d.manifest!.manifest.year : null, 2026);
+      const moved = await post('/demo-year', { year: 2027, confirm: true });
+      assert.equal(moved.statusCode, 201, moved.body);
+      const res = await post(`/elections/${id}/open`);
+      assert.equal(res.statusCode, 409, res.body);
+      assert.equal(errorOf(res).error, 'election_year_passed');
+      const { rows } = await rig.db.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM election_records WHERE election_id = $1',
+        [id],
+      );
+      assert.equal(rows[0]?.n, 2);
+      // An election finalized now belongs to 2027 and opens.
+      const fresh = 'phase5-fresh';
+      assert.equal((await post('/elections', { electionId: fresh })).statusCode, 201);
+      const f = await ceremony(rig, authorization, fresh);
+      assert.equal(f.manifest!.manifest.version === 2 ? f.manifest!.manifest.year : null, 2027);
+      assert.equal((await post(`/elections/${fresh}/open`)).statusCode, 200);
     });
   },
 );

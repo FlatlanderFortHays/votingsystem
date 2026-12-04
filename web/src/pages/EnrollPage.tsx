@@ -35,8 +35,8 @@ const LEADS: Record<EnrollAudience, string> = {
     'after a lost passkey. Your device then creates a passkey for this site, protected by your ' +
     'PIN, fingerprint or face. Codes work once and expire 15 minutes after they are issued.',
   staff:
-    'Enter the one-time code from Become a registrar or Become election admin (Manage Election, ' +
-    'Dev options), or from npm run admin:bootstrap. Your device then creates a passkey for this ' +
+    'Enter the one-time code from Become a registrar or Become election admin (Behind the ' +
+    'scenes, Staff roles), or from npm run admin:bootstrap. Your device then creates a passkey for this ' +
     'site, protected by your PIN, fingerprint or face. Codes work once and expire 15 minutes ' +
     'after they are issued.',
 };

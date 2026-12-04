@@ -81,8 +81,10 @@ describe('entry hash vectors', () => {
 
   test('entry types match the shared schema', () => {
     assert.deepEqual([...BOARD_ENTRY_TYPES], BoardEntryTypeSchema.options);
-    assert.equal(BOARD_ENTRY_TYPES.length, 11);
+    assert.equal(BOARD_ENTRY_TYPES.length, 12);
     assert.equal(BOARD_ENTRY_TYPES[10], 'alias_links_deleted');
+    assert.equal(BOARD_ENTRY_TYPES[11], 'demo_year'); // Phase 5a
+    assert.equal(isBoardEntryType('demo_year'), true);
     assert.equal(isBoardEntryType('ballot_cast'), true);
     assert.equal(isBoardEntryType('alias_links_deleted'), true);
     assert.equal(isBoardEntryType('ballot'), false);

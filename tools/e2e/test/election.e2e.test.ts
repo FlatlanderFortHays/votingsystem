@@ -55,6 +55,8 @@ import {
 import { runElectionSync, type ElectionSyncReport } from '@vs/server-core/lifecycle';
 import {
   BoardPageSchema,
+  calendarYear,
+  DemoYearStatusSchema,
   ElectionDetailSchema,
   ElectionListSchema,
   getTier,
@@ -1402,6 +1404,34 @@ describe(
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
+    });
+
+    test('13. Phase 5a: with DEMO_YEAR_ENABLED off, Start next year is refused and no tier moves', async () => {
+      const year = calendarYear(c.clock.now());
+      for (const id of ALL_TIERS) {
+        const res = await c.request(id, 'GET', '/demo-year');
+        expectOk(res);
+        const view = DemoYearStatusSchema.parse(res.body);
+        assert.equal(view.tier, id);
+        assert.equal(view.enabled, false, id);
+        assert.equal(view.calendarYear, year, id);
+        assert.equal(view.currentYear, year, id);
+        assert.deepEqual(view.records, [], id);
+      }
+      expectError(
+        await admin('/demo-year', { year: year + 1, confirm: true }),
+        409,
+        'demo_year_disabled',
+      );
+      const rows = await c.sql('federal', 'SELECT 1 FROM demo_year_records');
+      assert.equal(rows.length, 0);
+      // The elections made here carry the year in their signed manifest (version 2).
+      const detail = await federalDetail(WITH_VALE);
+      assert.equal(detail.manifest?.manifest.version, 2);
+      assert.equal(
+        detail.manifest?.manifest.version === 2 ? detail.manifest.manifest.year : null,
+        year,
+      );
     });
   },
 );

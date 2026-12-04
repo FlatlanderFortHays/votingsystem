@@ -260,7 +260,36 @@ describe('federal election API schemas', () => {
     });
     bad(CreateElectionRequestSchema, { electionId: 'e2e-phase3', includeOptional: null });
     bad(CreateElectionRequestSchema, { electionId: '-bad' });
-    bad(CreateElectionRequestSchema, { electionId: 'e2e-phase3', title: 'x' });
+    // Phase 5a: title and optionLabels are optional free text (labels.ts); other fields refused.
+    ok(CreateElectionRequestSchema, { electionId: 'e2e-phase3', title: 'x' });
+    bad(CreateElectionRequestSchema, { electionId: 'e2e-phase3', name: 'x' });
+    ok(CreateElectionRequestSchema, {
+      electionId: 'e2e-phase3',
+      includeOptional: [{ contestId: 'president', optionId: 'team-c' }],
+      title: '2027 Presidential Election',
+      optionLabels: [
+        { contestId: 'president', optionId: 'team-a', label: 'Red Team' },
+        { contestId: 'president', optionId: 'team-c', label: 'Green Team' },
+      ],
+    });
+    // The same option labelled twice; bounds of the free text.
+    bad(CreateElectionRequestSchema, {
+      electionId: 'e2e-phase3',
+      optionLabels: [
+        { contestId: 'president', optionId: 'team-a', label: 'Red' },
+        { contestId: 'president', optionId: 'team-a', label: 'Blue' },
+      ],
+    });
+    bad(CreateElectionRequestSchema, { electionId: 'e2e-phase3', title: '' });
+    bad(CreateElectionRequestSchema, { electionId: 'e2e-phase3', title: 'x'.repeat(81) });
+    bad(CreateElectionRequestSchema, {
+      electionId: 'e2e-phase3',
+      optionLabels: [{ contestId: 'president', optionId: 'team-a', label: 'x'.repeat(41) }],
+    });
+    bad(CreateElectionRequestSchema, {
+      electionId: 'e2e-phase3',
+      optionLabels: [{ contestId: 'president', optionId: 'team-a', label: 'a\u202eb' }],
+    });
     ok(FinalizeManifestRequestSchema, { opensAt: T0, closesAt: T1 });
     bad(FinalizeManifestRequestSchema, { opensAt: T1, closesAt: T0 });
     bad(FinalizeManifestRequestSchema, { opensAt: T0, closesAt: T0 });

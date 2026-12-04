@@ -6,8 +6,10 @@
 // already_registered, a namesake left in pending_review for a human, Become a registrar, and the
 // repair of what a stopped run leaves behind (a simulated application whose answer was lost; a
 // passkey the county holds but sim-data never saved), all over the tiers' public HTTP APIs with
-// their own background sync loops. The randomize flow is in randomize.test.ts (a stub federal) and
-// the integrator's simulator.e2e.test.ts. Only ever runs on the throwaway `npm test` cluster.
+// their own background sync loops. Phase 5a: each person's application is checked in (POST
+// /sim/check-in) as the voting wizard does, so the simulated registrar approves it at once. The
+// create flow is in create.test.ts (a stub federal) and the integrator's simulator.e2e.test.ts.
+// Only ever runs on the throwaway `npm test` cluster.
 import assert from 'node:assert/strict';
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -93,6 +95,14 @@ async function apply(countyId: string, identity: IdentityInput): Promise<Applica
   const created = ApplicationCreatedSchema.parse(res.body);
   secretsSeen.push(created.statusToken);
   peopleSeen.push(plain(identity));
+  // The wizard's "DMV check-in (simulated)" (Phase 5a): approved at once, not after 20 s.
+  const checkIn = await post('/sim/check-in', {
+    countyId,
+    applicationId: created.applicationId,
+    statusToken: created.statusToken,
+  });
+  assert.equal(checkIn.status, 200, JSON.stringify(checkIn.json));
+  assert.equal((checkIn.json as { checkedIn?: boolean }).checkedIn, true);
   return created;
 }
 
@@ -496,7 +506,7 @@ describe(
       const file = SimVotersFileSchema.parse(JSON.parse(await readFile(path, 'utf8')));
       const voter0 = file.voters.find((v) => v.k === 0);
       assert.ok(voter0?.credential);
-      voter0.status = 'registered';
+      assert.equal(voter0.registrations.at(-1)?.status, 'registered');
       voter0.credential = null;
       await writeFile(path, JSON.stringify(file));
 
@@ -518,7 +528,7 @@ describe(
       // Voter 0's unknown passkey was revoked and a new one enrolled.
       const keys = await c.sql<{ status: string; n: string }>(
         second,
-        `SELECT p.status, count(*) AS n FROM passkeys p JOIN applications a ON a.principal_id = p.principal_id WHERE a.id = '${voter0.applicationId}' GROUP BY p.status ORDER BY p.status`,
+        `SELECT p.status, count(*) AS n FROM passkeys p JOIN applications a ON a.principal_id = p.principal_id WHERE a.id = '${voter0.registrations.at(-1)?.applicationId}' GROUP BY p.status ORDER BY p.status`,
       );
       assert.deepEqual(
         keys.map((k) => [k.status, Number(k.n)]),
@@ -544,7 +554,7 @@ describe(
         );
         const layout = layoutOfCounty(c.cfg, countyId);
         for (const v of file.voters) {
-          forbidden.push(v.statusToken);
+          for (const r of v.registrations) forbidden.push(r.statusToken);
           if (v.credential !== null) forbidden.push(v.credential.secretKey);
           const id = simulatedVoterIdentity(layout, countyId, v.k);
           // The long identity values (short digit strings could occur inside a UUID by chance).

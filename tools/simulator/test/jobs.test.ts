@@ -4,12 +4,18 @@
 // sim-data accounts or bootstrap codes fails as bootstrap_unavailable.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { SimJobViewSchema, SimStatusSchema, type SimJobView } from '@vs/shared';
+import {
+  drawElectionForm,
+  SimJobViewSchema,
+  SimJobViewV5Schema,
+  SimStatusSchema,
+  type SimJobView,
+} from '@vs/shared';
 import { JobRunner, simErrorOf } from '../src/jobs.js';
 import { SimJobError } from '../src/errors.js';
 import { SimDataError } from '../src/store.js';
 import { TierError } from '../src/tiers.js';
-import { simRequest, startTestSim, waitFor } from './helpers.js';
+import { fixtureConfig, simRequest, startTestSim, waitFor } from './helpers.js';
 
 const noLog = (): void => undefined;
 
@@ -25,9 +31,9 @@ describe('JobRunner', () => {
       await gate;
       return { kind: 'setup', admin: true, registrars: 3 };
     });
-    assert.equal(SimJobViewSchema.parse(view).state, 'running');
+    assert.equal(SimJobViewV5Schema.parse(view).state, 'running');
     assert.throws(
-      () => runner.start('register', async () => ({ kind: 'register', counties: [] })),
+      () => runner.start('register', async () => ({ kind: 'register', year: 2026, counties: [] })),
       {
         name: 'JobRunningError',
       },
@@ -38,7 +44,7 @@ describe('JobRunner', () => {
     assert.equal(mid.done, 1);
     assert.equal(mid.total, 3);
     release();
-    const end = SimJobViewSchema.parse(await finished);
+    const end = SimJobViewV5Schema.parse(await finished);
     assert.equal(end.state, 'succeeded');
     assert.deepEqual(end.result, { kind: 'setup', admin: true, registrars: 3 });
     assert.ok(end.finishedAt);
@@ -47,7 +53,7 @@ describe('JobRunner', () => {
     const failed = await runner.start('register', async () => {
       throw new SimJobError('setup_failed', 'pine refused the login');
     }).finished;
-    assert.equal(SimJobViewSchema.parse(failed).state, 'failed');
+    assert.equal(SimJobViewV5Schema.parse(failed).state, 'failed');
     assert.deepEqual(failed.error, { code: 'setup_failed', message: 'pine refused the login' });
     assert.equal(failed.result, null);
   });
@@ -70,7 +76,7 @@ describe('JobRunner', () => {
 
   it('close() aborts the running job, which ends interrupted, and refuses new jobs', async () => {
     const runner = new JobRunner({ now: () => new Date(), log: noLog });
-    const { finished } = runner.start('randomize', async (control) => {
+    const { finished } = runner.start('create', async (control) => {
       await new Promise<void>((_resolve, reject) => {
         control.signal.addEventListener('abort', () => reject(new Error('aborted')));
       });
@@ -115,6 +121,9 @@ describe('simulator jobs over /sim', () => {
         ['/sim/register', {}],
         ['/sim/vote', {}],
         ['/sim/close', {}],
+        // Phase 5a
+        ['/sim/elections', drawElectionForm(fixtureConfig(), 2026, () => 0.5)],
+        ['/sim/next-year', { year: 2027, confirm: true }],
       ] as const) {
         const res = await simRequest(t, { method: 'POST', path, body });
         assert.equal(res.statusCode, 409, path);

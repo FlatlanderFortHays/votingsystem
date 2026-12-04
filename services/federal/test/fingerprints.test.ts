@@ -1,6 +1,8 @@
 // POST /fingerprints and GET /fingerprints/flags (spec 1.2, 9.3, 11.7): clear, cross-state
 // duplicates flag both sides (THREAT_MODEL S10), idempotent re-send, conflicts, and that only
-// states, signing for themselves, are heard.
+// states, signing for themselves, are heard. Phase 5a: matching is per registration year (the same
+// fp in two years never matches), a re-send with another year is a conflict, and a year after
+// federal's current year is 503 year_not_current.
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
@@ -21,6 +23,7 @@ import {
   type TierIdentity,
 } from '@vs/server-core';
 import {
+  calendarYear,
   FingerprintFlagsResponseSchema,
   FingerprintResponseSchema,
   getTier,
@@ -70,14 +73,22 @@ describe('federal fingerprints', { skip: underHarness() ? false : 'run through n
 
   // Every state's K_states key-check value (the same key everywhere).
   const KEY_CHECK = bytesToB64u(randomBytes(32));
+  // Real clock, DEMO_YEAR_ENABLED off: federal's current year is the calendar year.
+  const Y = calendarYear(new Date());
   const send = async (
     who: PeerClient,
-    body: { stateId: string; statewideId: string; fp: string; keyCheck?: string },
+    body: {
+      stateId: string;
+      statewideId: string;
+      fp: string;
+      keyCheck?: string;
+      registrationYear?: number;
+    },
   ) =>
     who.call('federal', {
       method: 'POST',
       path: '/fingerprints',
-      body: { keyCheck: KEY_CHECK, ...body },
+      body: { keyCheck: KEY_CHECK, registrationYear: Y, ...body },
       schema: FingerprintResponseSchema,
     });
   const flags = async (who: PeerClient, after = 0, limit = 200) => {
@@ -258,7 +269,13 @@ describe('federal fingerprints', { skip: underHarness() ? false : 'run through n
     const unsigned = await fetch(`http://127.0.0.1:${port}/fingerprints`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ stateId: 'aurora', statewideId: swid(8), fp, keyCheck: KEY_CHECK }),
+      body: JSON.stringify({
+        stateId: 'aurora',
+        statewideId: swid(8),
+        fp,
+        keyCheck: KEY_CHECK,
+        registrationYear: Y,
+      }),
     });
     assert.equal(unsigned.status, 401);
     const { rows } = await db.query('SELECT 1 FROM fingerprints WHERE statewide_id = ANY($1)', [
@@ -288,5 +305,89 @@ describe('federal fingerprints', { skip: underHarness() ? false : 'run through n
       ['aurora', 'borealis'],
     );
     assert.ok((await flags(borealis)).flags.every((f) => !ids2.includes(f.id)));
+  });
+
+  // ---- Phase 5a: per registration year ----
+
+  it('the same fp in two different years never matches: both clear, no flag', async () => {
+    const fp = bytesToB64u(randomBytes(32));
+    const flagsBefore = (await db.query('SELECT 1 FROM fingerprint_flags')).rows.length;
+    const a = await send(aurora, {
+      stateId: 'aurora',
+      statewideId: swid(30),
+      fp,
+      registrationYear: Y - 1,
+    });
+    assert.ok(a.ok, JSON.stringify(a));
+    assert.equal(a.body.status, 'clear');
+    const b = await send(borealis, { stateId: 'borealis', statewideId: swid(31), fp });
+    assert.ok(b.ok, JSON.stringify(b));
+    assert.equal(b.body.status, 'clear');
+    const { rows } = await db.query<{ statewide_id: string; registration_year: number }>(
+      `SELECT statewide_id, registration_year FROM fingerprints
+        WHERE statewide_id = ANY($1) ORDER BY statewide_id`,
+      [[swid(30), swid(31)]],
+    );
+    assert.deepEqual(
+      rows.map((r) => [r.statewide_id, r.registration_year]),
+      [
+        [swid(30), Y - 1],
+        [swid(31), Y],
+      ],
+    );
+    assert.equal((await db.query('SELECT 1 FROM fingerprint_flags')).rows.length, flagsBefore);
+    // Within one year the same fp in two states is still a duplicate (S10).
+    const c = await send(aurora, { stateId: 'aurora', statewideId: swid(32), fp });
+    assert.ok(c.ok, JSON.stringify(c));
+    assert.equal(c.body.status, 'duplicate');
+  });
+
+  it('a re-send with another year is a conflict; nothing changes', async () => {
+    const fp = bytesToB64u(randomBytes(32));
+    const first = await send(aurora, { stateId: 'aurora', statewideId: swid(33), fp });
+    assert.ok(first.ok);
+    const other = await send(aurora, {
+      stateId: 'aurora',
+      statewideId: swid(33),
+      fp,
+      registrationYear: Y - 1,
+    });
+    assert.ok(!other.ok);
+    assert.equal(other.status, 409);
+    assert.equal(other.errorCode, 'fingerprint_conflict');
+    const { rows } = await db.query<{ registration_year: number }>(
+      'SELECT registration_year FROM fingerprints WHERE statewide_id = $1',
+      [swid(33)],
+    );
+    assert.deepEqual(
+      rows.map((r) => r.registration_year),
+      [Y],
+    );
+  });
+
+  it('a year after federal current year is 503 year_not_current (retryable); a past year is fine', async () => {
+    const fp = bytesToB64u(randomBytes(32));
+    const future = await send(aurora, {
+      stateId: 'aurora',
+      statewideId: swid(34),
+      fp,
+      registrationYear: Y + 1,
+    });
+    assert.ok(!future.ok);
+    assert.equal(future.status, 503);
+    assert.equal(future.errorCode, 'year_not_current');
+    assert.equal(
+      (await db.query('SELECT 1 FROM fingerprints WHERE statewide_id = $1', [swid(34)])).rows
+        .length,
+      0,
+    );
+    const past = await send(aurora, {
+      stateId: 'aurora',
+      statewideId: swid(34),
+      fp,
+      registrationYear: Y - 3,
+    });
+    assert.ok(past.ok, JSON.stringify(past));
+    assert.equal(past.body.status, 'clear');
   });
 });

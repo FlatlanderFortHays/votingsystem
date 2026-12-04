@@ -7,9 +7,10 @@
 // - No pass at all (no tier call, lastPass and totals untouched) while no county registrar session
 //   exists: setup belongs to the jobs, never to this loop. It checks again after idleIntervalMs.
 // - The next pass is due activeIntervalMs after a pass that approved or issued something, hit a
-//   per-pass budget or left a code request open, else idleIntervalMs after it. A code request
-//   (nudge(), from POST /sim/my-code) brings it forward, never sooner than nudgeMinGapMs after the
-//   previous pass ended. An unexpected (non-tier) error logs once per streak and waits
+//   per-pass budget, left a code request open or saw a person's own application waiting for its
+//   check-in (Phase 5a), else idleIntervalMs after it. A code request or a check-in (nudge(), from
+//   POST /sim/my-code or /sim/check-in) brings it forward, never sooner than nudgeMinGapMs after
+//   the previous pass ended. An unexpected (non-tier) error logs once per streak and waits
 //   countyBackoffMaxMs.
 // - It takes no lock a job waits for and never delays or refuses a job start: it runs alongside
 //   Randomize and Simulate registration. That is safe because it never runs setup, never enrolls,
@@ -179,14 +180,17 @@ export class AutoApprover {
       throw error;
     }
     this.#failing = false;
-    const { pass, capHit } = result;
+    const { pass, capHit, waiting } = result;
     this.#lastPass = pass;
     this.#totals.passes += 1;
     this.#totals.approved += pass.approved;
     this.#totals.codesIssued += pass.codesIssued;
     this.#lastEnd = Date.now();
     const busy =
-      pass.approved + pass.codesIssued > 0 || capHit || openCodeRequests(this.#sim, this.#memory);
+      pass.approved + pass.codesIssued > 0 ||
+      capHit ||
+      waiting ||
+      openCodeRequests(this.#sim, this.#memory);
     let delay = busy ? this.#timings.activeIntervalMs : this.#timings.idleIntervalMs;
     if (this.#nudgedDuringPass) delay = Math.min(delay, this.#timings.nudgeMinGapMs);
     this.#schedule(delay);

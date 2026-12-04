@@ -15,6 +15,7 @@ import {
 } from '@vs/identities';
 import type { PeerClient } from '@vs/server-core';
 import {
+  calendarYear,
   FingerprintResponseSchema,
   IDENTITY_FIELDS,
   RegistryEventsResponseSchema,
@@ -49,6 +50,9 @@ function plain(f: FakeIdentity): IdentityInput {
 
 describe('state registry', { skip: underHarness() ? false : 'run through npm test' }, () => {
   const { cfg, identities } = testIdentities();
+  // Every tier here runs on the real clock with DEMO_YEAR_ENABLED off: its current year is the
+  // calendar year (registry-year.test.ts moves years).
+  const Y = calendarYear(new Date());
   const pineLayout = layoutOfCounty(cfg, 'pine');
   const ports = new Map<string, number>();
   let aurora: Rig;
@@ -67,7 +71,7 @@ describe('state registry', { skip: underHarness() ? false : 'run through npm tes
     const r = await as.call('aurora', {
       method: 'POST',
       path: '/registry',
-      body: { countyId, applicationId, identity },
+      body: { countyId, applicationId, identity, registrationYear: Y },
       schema: RegistryResponseSchema,
     });
     assert.ok(r.ok, JSON.stringify(r));
@@ -118,7 +122,7 @@ describe('state registry', { skip: underHarness() ? false : 'run through npm tes
     assert.equal(rows.length, 1);
     assert.equal(rows[0].status, 'registered');
     assert.equal(rows[0].application_id, applicationId);
-    const fp = computeFingerprint(STATES_KEY, identity);
+    const fp = computeFingerprint(STATES_KEY, identity, Y);
     assert.deepEqual(Uint8Array.from(rows[0].fp as Buffer), fp);
 
     // Federal holds only (state, statewide id, fp, status).
@@ -221,8 +225,9 @@ describe('state registry', { skip: underHarness() ? false : 'run through npm tes
       body: {
         stateId: 'borealis',
         statewideId: 'B0RE-0000-0000-0001',
-        fp: bytesToB64u(computeFingerprint(STATES_KEY, harborMover)),
+        fp: bytesToB64u(computeFingerprint(STATES_KEY, harborMover, Y)),
         keyCheck: bytesToB64u(statesKeyCheck(STATES_KEY)),
+        registrationYear: Y,
       },
       schema: FingerprintResponseSchema,
     });
@@ -314,6 +319,7 @@ describe('state registry', { skip: underHarness() ? false : 'run through npm tes
       countyId: 'cedar',
       applicationId: randomUUID(),
       identity: plain(regularIdentity(pineLayout, 'pine', 14)),
+      registrationYear: Y,
     };
     const mismatch = await rawSigned({
       port: aurora.port,

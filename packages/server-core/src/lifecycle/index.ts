@@ -13,3 +13,14 @@ export type { ElectionHead, StoredElectionManifest, StoredElectionRecord } from 
 export { readTierElectionStatus } from './status.js';
 export { createElectionFollowExtension, runElectionSync } from './follow.js';
 export type { ElectionSyncReport, RecordAppliedHook } from './follow.js';
+export {
+  DEMO_YEAR_LOCK_KEY,
+  listDemoYearRecords,
+  readCurrentYear,
+  readDemoYearStatus,
+  readElectionYear,
+  readNewestStoredYear,
+  runDemoYearSync,
+  storeDemoYearRecord,
+} from './demo-year.js';
+export type { DemoYearClock, DemoYearSyncReport, StoredDemoYearRecord } from './demo-year.js';

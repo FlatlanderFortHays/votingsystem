@@ -7,8 +7,11 @@
 // Randomize counted only when the job actually starts, all per client (an IPv6 /64) except the
 // global Randomize limit. Phase 4b: GET /sim/status/v4 shares the status limit with the frozen v3
 // /sim/status; Simulate voting and Close voting are 4 per hour per client and 12 per hour in total,
-// counted only when the job starts. No tier is reachable: jobs fail fast, which is all the limits
-// need.
+// counted only when the job starts. Phase 5a: GET /sim/status/v5 shares the status limit; POST
+// /sim/elections counts with Randomize; Start next year is 2 per hour per client and 4 per hour in
+// total (counted only when the job starts); the DMV check-in (30 per 10 minutes) and the recovery
+// check-in (10 per 10 minutes) count every attempt; the multiplier scales the per-client ones only.
+// No tier is reachable: jobs fail fast, which is all the limits need.
 import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
 import { after, before, describe, it } from 'node:test';
@@ -17,8 +20,10 @@ import {
   ErrorBodySchema,
   SIM_PUBLIC_LIMITS,
   SimJobViewSchema,
+  SimJobViewV5Schema,
   SimStatusSchema,
   SimStatusV3Schema,
+  SimStatusV5Schema,
 } from '@vs/shared';
 import { SIM_BODY_LIMIT } from '../src/index.js';
 import {
@@ -302,11 +307,19 @@ describe('public simulator gate', () => {
     assertGrant(res, 'v4');
     const status = SimStatusSchema.parse(res.json());
     assert.equal(status.mode, 'public');
-    assert.deepEqual(status.limits, {
-      ...SIM_PUBLIC_LIMITS,
-      grantsTotal: 500,
-      keptElections: 5,
-    });
+    // The frozen v4 document: exactly its own eleven rates (Phase 5a's are only in v5).
+    const {
+      checkInPerClient: _c,
+      recoveryPerClient: _r,
+      nextYearPerClient: _n,
+      nextYearGlobal: _g,
+      ...v4Rates
+    } = SIM_PUBLIC_LIMITS;
+    assert.deepEqual(status.limits, { ...v4Rates, grantsTotal: 500, keptElections: 5 });
+    const v5 = SimStatusV5Schema.parse(
+      (await publicRequest(t, { path: '/sim/status/v5', client: 77 })).json(),
+    );
+    assert.deepEqual(v5.limits, { ...SIM_PUBLIC_LIMITS, grantsTotal: 500, keptElections: 5 });
     assert.equal(status.access.available, false);
     assert.equal(status.codesWaiting, 0);
     assert.equal(status.autoApprove.state, 'off');
@@ -406,8 +419,26 @@ describe('public simulator limits', () => {
         grantsTotal: 500,
         keptElections: 5,
       });
+      const v5 = SimStatusV5Schema.parse(
+        (await publicRequest(t, { path: '/sim/status/v5', client: 5 })).json(),
+      );
+      assert.deepEqual(
+        [
+          v5.limits?.checkInPerClient,
+          v5.limits?.recoveryPerClient,
+          v5.limits?.nextYearPerClient,
+          v5.limits?.nextYearGlobal,
+        ],
+        [
+          { max: 90, windowS: 600 },
+          { max: 30, windowS: 600 },
+          { max: 6, windowS: 3600 },
+          SIM_PUBLIC_LIMITS.nextYearGlobal,
+        ],
+      );
       // Enforced too: one NAT address of a class gets three times the status polls.
-      for (let i = 1; i < 3 * SIM_PUBLIC_LIMITS.statusPerClient.max; i++) {
+      // (two already used: the v4 and v5 reads above)
+      for (let i = 2; i < 3 * SIM_PUBLIC_LIMITS.statusPerClient.max; i++) {
         const res = await publicRequest(t, { path: '/sim/status', client: 5 });
         if (res.statusCode !== 200) assert.fail(`request ${i}: ${res.statusCode}`);
       }
@@ -565,6 +596,93 @@ describe('public simulator limits', () => {
         client: 2,
       });
       expectError(other, 503, 'tier_unavailable', 'another client');
+    } finally {
+      await t.close();
+    }
+  });
+  it('POST /sim/next-year: 2 per hour per client and 4 per hour in total, counted only when a job starts', async () => {
+    assert.deepEqual(SIM_PUBLIC_LIMITS.nextYearPerClient, { max: 2, windowS: 3600 });
+    assert.deepEqual(SIM_PUBLIC_LIMITS.nextYearGlobal, { max: 4, windowS: 3600 });
+    const clock = testClock(NOW);
+    // No tier, no bootstrap codes: every job fails at once.
+    const t = await startTestSim({ mode: 'public', now: clock.now });
+    const body = { year: 2027, confirm: true };
+    const start = (client: number, b: unknown = body) =>
+      publicRequest(t, { method: 'POST', path: '/sim/next-year', client, body: b });
+    const startAndFinish = async (client: number): Promise<void> => {
+      const res = await start(client);
+      assert.equal(res.statusCode, 202, `client ${client}: ${res.body}`);
+      const view = SimJobViewV5Schema.parse(res.json());
+      assert.equal(view.kind, 'next_year');
+      assertGrant(res, 'next-year');
+      await t.sim.idle();
+      // The deployed site's v4 status never sees this kind of job.
+      const v4 = SimStatusSchema.parse((await publicRequest(t, { path: '/sim/status/v4' })).json());
+      assert.equal(v4.job, null);
+    };
+    try {
+      // A bad body (no confirm) costs nothing.
+      for (let i = 0; i < 4; i++) {
+        expectError(await start(1, { year: 2027 }), 400, 'bad_request', 'no confirm');
+      }
+      for (let i = 0; i < 2; i++) await startAndFinish(1);
+      const denied = await start(1);
+      expectError(denied, 429, 'rate_limited', 'third next-year');
+      assert.equal(denied.headers['retry-after'], '3600');
+      assert.match(ErrorBodySchema.parse(denied.json()).message ?? '', /from your address/);
+      for (let i = 0; i < 2; i++) await startAndFinish(2);
+      const global = await start(3);
+      expectError(global, 429, 'rate_limited', 'global next-year');
+      assert.match(ErrorBodySchema.parse(global.json()).message ?? '', /shared demo/);
+      clock.advance(3600 * 1000);
+      await startAndFinish(3);
+    } finally {
+      await t.close();
+    }
+  });
+
+  for (const [path, max] of [
+    ['/sim/check-in', SIM_PUBLIC_LIMITS.checkInPerClient.max],
+    ['/sim/recovery-check-in', SIM_PUBLIC_LIMITS.recoveryPerClient.max],
+  ] as const) {
+    it(`POST ${path}: ${max} per 10 minutes per client, every attempt counted`, async () => {
+      const t = await startTestSim({ mode: 'public', now: () => NOW });
+      try {
+        const body = {
+          countyId: 'pine',
+          applicationId: '00000000-0000-4000-8000-000000000001',
+          statusToken: 'T0kenT0kenT0kenT0kenT0kenT0kenT0kenT0kenT0A',
+        };
+        for (let i = 0; i < max; i++) {
+          // Bad bodies, unknown counties and unreachable counties all count.
+          const b = i % 3 === 0 ? { x: 1 } : i % 3 === 1 ? { ...body, countyId: 'nowhere' } : body;
+          const res = await publicRequest(t, { method: 'POST', path, body: b });
+          assert.ok([400, 503].includes(res.statusCode), `${i}: ${res.statusCode}`);
+          assertGrant(res, path);
+        }
+        const denied = await publicRequest(t, { method: 'POST', path, body });
+        expectError(denied, 429, 'rate_limited', `${path} over`);
+        assert.equal(denied.headers['retry-after'], '600');
+        const other = await publicRequest(t, { method: 'POST', path, body, client: 2 });
+        expectError(other, 503, 'tier_unavailable', 'another client');
+      } finally {
+        await t.close();
+      }
+    });
+  }
+
+  it('GET /sim/status/v5 shares the status limit with v3 and v4', async () => {
+    const t = await startTestSim({ mode: 'public', now: () => NOW });
+    try {
+      const n = SIM_PUBLIC_LIMITS.statusPerClient.max;
+      for (let i = 0; i < n; i++) {
+        const path = ['/sim/status', '/sim/status/v4', '/sim/status/v5'][i % 3] as string;
+        const res = await publicRequest(t, { path, client: 9 });
+        if (res.statusCode !== 200) assert.fail(`request ${i}: ${res.statusCode}`);
+      }
+      for (const path of ['/sim/status', '/sim/status/v4', '/sim/status/v5']) {
+        expectError(await publicRequest(t, { path, client: 9 }), 429, 'rate_limited', path);
+      }
     } finally {
       await t.close();
     }

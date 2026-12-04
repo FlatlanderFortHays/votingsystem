@@ -2,26 +2,35 @@
 // fresh test key that publishes signed manifests and lifecycle records (the real buildManifest /
 // signManifest / buildElectionRecord), the federal admin's and the registrars' passkey and login
 // routes, voter logins at the counties, an empty registrar queue (for the automatic simulated
-// registrar) and every follower's /election-status. The ballot flow itself is NOT here: the tests
-// inject a runVote stub, as @vs/voting-client's own tests cover the flow and the integrator's e2e
-// runs the real one against real tiers.
+// registrar) and every follower's /election-status. Phase 5a: every tier's GET /demo-year
+// (federal's signed year records; a follower holds the ones it "applied"), federal's GET /elections
+// list and POST /demo-year (Start next year, with federal's refusals), and v2 sim-data (voters
+// registered per year, election files with a name, year and teams). The ballot flow itself is NOT
+// here: the tests inject a runVote stub, as @vs/voting-client's own tests cover the flow and the
+// integrator's e2e runs the real one against real tiers.
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { PublicKeyCredentialCreationOptionsJSON } from '@simplewebauthn/server';
 import { generateTrusteeKey } from '@vs/crypto/ballot';
 import {
+  buildDemoYearRecord,
   buildElectionRecord,
   buildManifest,
   manifestHash,
+  signDemoYearRecord,
   signElectionRecord,
   signerFromSecretKey,
   signManifest,
 } from '@vs/crypto/election';
 import { bytesToB64u, ed25519Keygen } from '@vs/crypto/ledger';
 import {
+  calendarYear,
+  DEMO_YEAR_STATUS_FORMAT,
   listCountyIds,
+  listTiers,
   listTrustees,
   parseJurisdictionsConfig,
   SIM_VOTER_IDENTITY_OFFSET,
+  type SignedDemoYearRecord,
   type ElectionDetail,
   type ElectionRecord,
   type ElectionState,
@@ -45,6 +54,14 @@ export interface VoteWorldOptions {
   lagging?: ReadonlySet<string>;
   /** Followers that report CLOSED with a record signed by another key. */
   forged?: ReadonlySet<string>;
+  /** Federal's DEMO_YEAR_ENABLED (default true). */
+  demoYearEnabled?: boolean;
+  /** Followers that never apply a new year record (their /demo-year stays behind). */
+  yearLagging?: ReadonlySet<string>;
+  /** Followers whose /demo-year shows the new year with a record signed by another key. */
+  yearForged?: ReadonlySet<string>;
+  /** Federal answers POST /demo-year with this 409 code instead of signing. */
+  refuseYear?: string;
 }
 
 const json = (status: number, body: unknown): Response =>
@@ -84,6 +101,32 @@ export function voteWorld(options: VoteWorldOptions = {}) {
   /** session token -> { county, login credential id } (voters only) */
   const voterTokens = new Map<string, { countyId: string; credentialId: string }>();
   const at = (): string => NOW.toISOString();
+  /** Federal's stored year records (ascending) and which followers applied which. */
+  const yearRecords: SignedDemoYearRecord[] = [];
+  const yearEnabled = options.demoYearEnabled ?? true;
+
+  const demoYearStatus = (tierId: string): Response => {
+    const isFed = tierId === cfg.federal.id;
+    let records = yearRecords;
+    if (!isFed && options.yearLagging?.has(tierId)) records = [];
+    if (!isFed && options.yearForged?.has(tierId)) {
+      records = yearRecords.map((r) => signDemoYearRecord(r.record, otherSigner));
+    }
+    const cal = calendarYear(NOW);
+    const newest = yearEnabled ? (records.at(-1)?.record.year ?? null) : null;
+    return json(200, {
+      format: DEMO_YEAR_STATUS_FORMAT,
+      tier: tierId,
+      enabled: yearEnabled,
+      calendarYear: cal,
+      currentYear: Math.max(cal, newest ?? cal),
+      records,
+    });
+  };
+  /** Federal signs a year record (as POST /demo-year would), for tests that set the year. */
+  const startYear = (year: number): void => {
+    yearRecords.push(signDemoYearRecord(buildDemoYearRecord({ year, at: at() }), signer));
+  };
 
   const advance = (e: WorldElection, manifest: string | null, with_ = signer): void => {
     const prev: ElectionRecord | null = e.records.at(-1)?.record ?? null;
@@ -98,8 +141,15 @@ export function voteWorld(options: VoteWorldOptions = {}) {
     e.detail.state = record.to;
   };
 
-  /** A whole election at federal up to `state` (DRAFT .. CLOSED), as the admin would make it. */
-  const addElection = (electionId: string, state: ElectionState = 'OPEN'): WorldElection => {
+  /**
+   * A whole election at federal up to `state` (DRAFT .. CLOSED), as the admin would make it. With
+   * `year`, a version 2 manifest for that year (Phase 5a); else a version 1 manifest (2026's).
+   */
+  const addElection = (
+    electionId: string,
+    state: ElectionState = 'OPEN',
+    v2?: { year: number },
+  ): WorldElection => {
     const e: WorldElection = {
       detail: {
         electionId,
@@ -126,6 +176,7 @@ export function voteWorld(options: VoteWorldOptions = {}) {
       closesAt: new Date(NOW.getTime() + 7 * 86_400_000).toISOString(),
       trustees,
       includeOptional: [],
+      ...(v2 !== undefined ? { year: v2.year } : {}),
     });
     e.detail.manifest = signManifest(manifest, signer);
     e.detail.manifestHash = manifestHash(manifest);
@@ -236,7 +287,35 @@ export function voteWorld(options: VoteWorldOptions = {}) {
     if (method === 'GET' && status !== null && !isFederal) {
       return followerStatus(tierId, status[1] as string);
     }
+    if (method === 'GET' && path === '/demo-year') return demoYearStatus(tierId);
     if (!isFederal) return err(404, 'not_found');
+
+    // ---- federal: Start next year and the election list ----
+    if (method === 'POST' && path === '/demo-year') {
+      if (body.confirm !== true) return err(400, 'bad_request');
+      if (!yearEnabled) return err(409, 'demo_year_disabled');
+      if (options.refuseYear !== undefined) return err(409, options.refuseYear);
+      if ([...elections.values()].some((e) => e.detail.state === 'OPEN')) {
+        return err(409, 'election_open');
+      }
+      const cal = calendarYear(NOW);
+      const current = Math.max(cal, yearRecords.at(-1)?.record.year ?? cal);
+      if (body.year !== current + 1) return err(409, 'demo_year_not_next');
+      startYear(body.year as number);
+      return demoYearStatus(tierId);
+    }
+    if (method === 'GET' && path === '/elections') {
+      return json(200, {
+        tier: tierId,
+        elections: [...elections.values()].map((e) => ({
+          electionId: e.detail.electionId,
+          state: e.detail.state,
+          manifestHash: e.detail.manifestHash,
+          createdAt: e.detail.createdAt,
+          updatedAt: e.detail.updatedAt,
+        })),
+      });
+    }
 
     // ---- federal elections ----
     const one = /^\/elections\/([a-z0-9-]+)$/.exec(path);
@@ -266,6 +345,10 @@ export function voteWorld(options: VoteWorldOptions = {}) {
     input: {
       elections: readonly string[];
       enrolled: Readonly<Record<string, number>>;
+      /** The election files' year (default 2026). */
+      year?: number;
+      /** The year each county's voters are registered for (default 2026). */
+      voterYear?: Readonly<Record<string, number>>;
       shares?: Readonly<Record<string, Readonly<Record<string, Record<string, number>>>>>;
     },
   ): Promise<Map<string, SimVoter[]>> => {
@@ -276,6 +359,12 @@ export function voteWorld(options: VoteWorldOptions = {}) {
         format: SIM_ELECTION_FORMAT,
         electionId,
         createdAt: new Date(NOW.getTime() - (input.elections.length - i) * 60_000).toISOString(),
+        title: cfg.ballotTemplate.title,
+        year: input.year ?? 2026,
+        teams: [
+          { optionId: 'rivers', label: 'Alex Rivers' },
+          { optionId: 'summit', label: 'Blair Summit' },
+        ],
         includeOptional: [],
         contests: Object.entries(input.shares ?? {}).map(([contestId, counties]) => ({
           contestId,
@@ -287,7 +376,7 @@ export function voteWorld(options: VoteWorldOptions = {}) {
     const out = new Map<string, SimVoter[]>();
     for (const countyId of listCountyIds(cfg)) {
       const voters = Array.from({ length: input.enrolled[countyId] ?? 0 }, (_, k) =>
-        enrolledVoter(countyId, k),
+        enrolledVoter(countyId, k, input.voterYear?.[countyId] ?? 2026),
       );
       await store.writeVoters(countyId, voters);
       out.set(countyId, voters);
@@ -296,19 +385,27 @@ export function voteWorld(options: VoteWorldOptions = {}) {
     return out;
   };
 
-  /** One enrolled simulated voter whose login passkey this world accepts. */
-  const enrolledVoter = (countyId: string, k: number): SimVoter => {
+  /**
+   * One enrolled simulated voter whose login passkey this world accepts, registered for `year`
+   * (default 2026).
+   */
+  const enrolledVoter = (countyId: string, k: number, year = 2026): SimVoter => {
     const credential = makeCredential();
     principals.set(credential.credentialId, { tierId: countyId, role: 'voter' });
     return {
       k,
       identityIndex: SIM_VOTER_IDENTITY_OFFSET + k,
-      applicationId: randomUUID(),
-      statusToken: b64(5),
-      status: 'enrolled',
-      reason: null,
       credential,
-      updatedAt: at(),
+      registrations: [
+        {
+          year,
+          applicationId: randomUUID(),
+          statusToken: b64(5),
+          status: 'registered',
+          reason: null,
+          updatedAt: at(),
+        },
+      ],
     };
   };
 
@@ -323,6 +420,9 @@ export function voteWorld(options: VoteWorldOptions = {}) {
     enrolledVoter,
     voterTokens,
     principals,
+    yearRecords,
+    startYear,
+    followers: listTiers(cfg).filter((t) => t.kind !== 'federal'),
   };
 }
 

@@ -1,11 +1,14 @@
 // '@vs/federal/extension': federal's routes beyond the core: cross-state fingerprints and their
 // flags (Phase 2), and the election lifecycle (Phase 3: public reads, admin actions, the key
-// ceremony and the federal-signed manifest).
+// ceremony and the federal-signed manifest), and Phase 5a's "Start next year" (POST /demo-year,
+// federal's signed year record).
 import type { FastifyInstance } from 'fastify';
 import type { AuthService, TierContext, TierExtension } from '@vs/server-core';
+import { registerDemoYearRoutes } from './demo-year.js';
 import { registerElectionRoutes } from './elections/routes.js';
 import { registerFingerprintRoutes } from './fingerprints.js';
 
+export { startNextYear } from './demo-year.js';
 export { FINGERPRINT_LOCK_KEY } from './fingerprints.js';
 
 export function createFederalFingerprintExtension(ctx: TierContext): TierExtension {
@@ -31,6 +34,7 @@ export function createFederalElectionExtension(
     name: 'federal-elections',
     register(app: FastifyInstance): void {
       registerElectionRoutes(app, ctx, deps.auth);
+      registerDemoYearRoutes(app, ctx, deps.auth);
     },
   };
 }

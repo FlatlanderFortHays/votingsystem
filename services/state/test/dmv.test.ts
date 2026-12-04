@@ -14,7 +14,7 @@ import {
   regularIdentity,
   type FakeIdentity,
 } from '@vs/identities';
-import { IDENTITY_FIELDS, type IdentityInput } from '@vs/shared';
+import { calendarYear, IDENTITY_FIELDS, type IdentityInput } from '@vs/shared';
 import { underHarness } from '@vs/test-harness/env';
 import { DMV_NO_MATCH_LIMIT } from '../src/extension.js';
 import {
@@ -251,6 +251,7 @@ describe('state DMV', { skip: underHarness() ? false : 'run through npm test' },
           countyId: 'pine',
           applicationId: randomUUID(),
           identity: guess(n),
+          registrationYear: calendarYear(new Date()),
         });
         assert.equal((r.body as { reason: string }).reason, 'dmv_no_match');
       }
@@ -264,6 +265,7 @@ describe('state DMV', { skip: underHarness() ? false : 'run through npm test' },
         countyId: 'pine',
         applicationId: randomUUID(),
         identity: victim,
+        registrationYear: calendarYear(new Date()),
       });
       assert.equal(reg.status, 429);
       // Another county is unaffected.
@@ -292,7 +294,12 @@ describe('state DMV', { skip: underHarness() ? false : 'run through npm test' },
       audience: 'aurora',
       method: 'POST',
       path: '/registry',
-      body: { countyId: 'cedar', applicationId: randomUUID(), identity: cedar },
+      body: {
+        countyId: 'cedar',
+        applicationId: randomUUID(),
+        identity: cedar,
+        registrationYear: calendarYear(new Date()),
+      },
     });
     assert.equal(reg.status, 503, JSON.stringify(reg.body));
     assert.equal((reg.body as { error: string }).error, 'dmv_unavailable');

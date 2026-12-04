@@ -17,11 +17,17 @@ export {
   OTHER_SHARE,
 } from './popularity.js';
 export type { ContestPopularity, Random } from './popularity.js';
-export { simElectionId, trusteeCheck } from './randomize.js';
+export { simElectionId, trusteeCheck } from './create.js';
+export type { CreateExpectations, TrusteeCheckResult } from './create.js';
 export {
   readJsonFile,
   SIM_DIR_MODE,
   SIM_ELECTION_FORMAT,
+  SIM_ELECTION_V1_FORMAT,
+  SIM_ELECTIONS_INDEX_FORMAT,
+  SIM_VOTERS_V1_FORMAT,
+  SimElectionsIndexFileSchema,
+  SimRegistrationSchema,
   SIM_FILE_MODE,
   SIM_GRANTS_FILE_FORMAT,
   SIM_STATE_FORMAT,
@@ -38,6 +44,8 @@ export {
 } from './store.js';
 export type {
   SimElectionFile,
+  SimIndexEntry,
+  SimRegistration,
   SimGrantsFile,
   SimStateFile,
   SimVoteEntry,
@@ -47,4 +55,5 @@ export type {
 } from './store.js';
 export type { RunVoteFn } from './context.js';
 export { toStatusV3 } from './status-v3.js';
+export { toJobViewV4, toStatusV4 } from './status-v4.js';
 export { SIM_BODY_LIMIT } from './server.js';

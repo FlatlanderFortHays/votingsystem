@@ -9,8 +9,12 @@
 // applicant's own code through POST /sim/my-code, Become a registrar / election admin, the proxy's
 // refusals and that no secret reaches any log. Phase 4b: that visitor signs in, gets an alias,
 // makes a voting passkey and casts one ballot to the three tiers through the proxy with
-// @vs/voting-client (the website's logic); no alias, tc or voting key reaches a log. Only ever
-// runs on the throwaway `npm test` cluster.
+// @vs/voting-client (the website's logic); no alias, tc or voting key reaches a log. Phase 5a: the
+// visitor's application checks in (POST /sim/check-in) as the voting wizard does; then, through the
+// proxy, /sim/status/v5, federal's /demo-year, the county's /applications/:id/registration,
+// "Lost your passkey?" (POST /sim/recovery-check-in), New election (POST /sim/elections) and Start
+// next year (POST /sim/next-year), with the frozen v3 and v4 status documents still parsing. Only
+// ever runs on the throwaway `npm test` cluster.
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
@@ -35,8 +39,14 @@ import {
   SimAccessGrantSchema,
   SimJobViewSchema,
   SimMyCodeResponseSchema,
+  SimCheckInResponseSchema,
+  SimJobViewV5Schema,
+  SimRecoveryResponseSchema,
   SimStatusSchema,
   SimStatusV3Schema,
+  SimStatusV5Schema,
+  ApplicationRegistrationViewSchema,
+  DemoYearStatusSchema,
   TierCountsSchema,
   TierElectionStatusSchema,
   VoterRegistrationViewSchema,
@@ -75,6 +85,7 @@ const V = {
   registrar: 4, // Become a registrar
   electionAdmin: 5, // Become election admin
   stranger: 6, // the refusals
+  wizard: 7, // Phase 5a: New election, Start next year, the recovery check-in
 } as const;
 
 let c: E2eCluster;
@@ -88,6 +99,7 @@ let electionId = ''; // the Randomize election
 // The registered visitor (V.voter): login passkey and session, kept for the ballot test.
 let voterVa: VirtualAuthenticator | null = null;
 let voterToken = '';
+let voterApp: { applicationId: string; statusToken: string } | null = null;
 
 // Everything written to stdout/stderr while this file runs (passed through unchanged).
 const captured: string[] = [];
@@ -287,6 +299,7 @@ describe(
             RATE_LIMIT_MULTIPLIER: '1',
             LOCAL_RATE_LIMIT_MULTIPLIER: '1000',
             APPLICATION_LIMIT: '2000',
+            DEMO_YEAR_ENABLED: 'true', // as `npm run host` forces it (Phase 5a)
           },
         });
         assert.equal(c.cfg.web.production.origin, PROD_ORIGIN);
@@ -425,7 +438,8 @@ describe(
         const r = randomize.result as SimRandomizeResult;
         assert.equal(r.kind, 'randomize');
         electionId = r.electionId;
-        assert.equal(randomize.total, 13); // public mode: the closing/pruning step
+        // Phase 5a: twelve steps in both modes (closing the previous elections is step 12).
+        assert.equal(randomize.total, 12);
         const followers = listTiers(c.cfg).filter((t) => t.kind !== 'federal');
         assert.deepEqual(r.followers, { open: followers.length, total: followers.length });
         for (const t of followers) {
@@ -461,6 +475,20 @@ describe(
         assert.equal(applied.status, 201, JSON.stringify(applied.body));
         const app = ApplicationCreatedSchema.parse(applied.body);
         secrets.push(app.statusToken);
+        voterApp = { applicationId: app.applicationId, statusToken: app.statusToken };
+
+        // Phase 5a: the voting wizard's "DMV check-in (simulated)" step, through the proxy.
+        const checkIn = await call('POST', SIM_PATHS.checkIn, {
+          visitor: V.voter,
+          body: {
+            countyId: 'pine',
+            applicationId: app.applicationId,
+            statusToken: app.statusToken,
+          },
+        });
+        assert.equal(checkIn.status, 200, JSON.stringify(checkIn.body));
+        assert.equal(checkIn.headers.get('access-control-allow-origin'), PROD_ORIGIN);
+        assert.equal(SimCheckInResponseSchema.parse(checkIn.body).checkedIn, true);
 
         // No button: the simulated registrar approves it within seconds (in-process wait, then the
         // state's and federal's checks; neither spends the visitor's status budget).
@@ -752,6 +780,133 @@ describe(
         assert.ok(
           simLogs.some((l) => l.includes('access granted') && l.includes(adminGrant.principalId)),
         );
+      },
+    );
+
+    it(
+      'Phase 5a through the proxy: status v5, the year, the registration view, recovery, New election, Start next year',
+      { timeout: 300_000 },
+      async () => {
+        assert.ok(voterApp, 'the registration test ran');
+        const v5res = await call('GET', SIM_PATHS.statusV5, { visitor: V.wizard });
+        assert.equal(v5res.status, 200, JSON.stringify(v5res.body));
+        assert.equal(v5res.headers.get('access-control-allow-origin'), PROD_ORIGIN);
+        const v5 = SimStatusV5Schema.parse(v5res.body);
+        assert.equal(v5.mode, 'public');
+        assert.ok(v5.limits);
+        assert.equal(v5.year.enabled, true);
+        const year = v5.year.current;
+
+        const demoYear = await call('GET', '/api/federal/demo-year', { visitor: V.wizard });
+        assert.equal(demoYear.status, 200, JSON.stringify(demoYear.body));
+        const federalYear = DemoYearStatusSchema.parse(demoYear.body);
+        assert.equal(federalYear.enabled, true);
+        assert.equal(federalYear.currentYear, year);
+        const pineYear = await call('GET', '/api/county/pine/demo-year', { visitor: V.wizard });
+        assert.equal(DemoYearStatusSchema.parse(pineYear.body).tier, 'pine');
+
+        const registration = await call(
+          'GET',
+          `/api/county/pine/applications/${voterApp.applicationId}/registration`,
+          { visitor: V.voter, token: voterApp.statusToken },
+        );
+        assert.equal(registration.status, 200, JSON.stringify(registration.body));
+        const view = ApplicationRegistrationViewSchema.parse(registration.body);
+        assert.equal(view.registrationYear, year);
+        assert.equal(view.account, 'new');
+        assert.equal(view.passkeyEnrolled, true);
+
+        // "Lost your passkey?": the same details again, then the recovery check-in.
+        const layout = layoutOfCounty(c.cfg, 'pine');
+        const vehicle = await call('POST', '/api/county/pine/applications', {
+          visitor: V.voter,
+          body: {
+            countyId: 'pine',
+            identity: plainIdentity(regularIdentity(layout, 'pine', 5)),
+            registrationYear: year,
+          },
+        });
+        assert.equal(vehicle.status, 201, JSON.stringify(vehicle.body));
+        const recoveryApp = ApplicationCreatedSchema.parse(vehicle.body);
+        secrets.push(recoveryApp.statusToken);
+        const recovered = await call('POST', SIM_PATHS.recoveryCheckIn, {
+          visitor: V.voter,
+          body: {
+            countyId: 'pine',
+            applicationId: recoveryApp.applicationId,
+            statusToken: recoveryApp.statusToken,
+          },
+        });
+        assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
+        assert.equal(recovered.headers.get('access-control-allow-origin'), PROD_ORIGIN);
+        const recovery = SimRecoveryResponseSchema.parse(recovered.body);
+        assert.equal(recovery.outcome, 'recovered');
+        assert.ok(recovery.enrollmentCode);
+        secrets.push(recovery.enrollmentCode.code);
+        const fresh = new VirtualAuthenticator({ origin: PROD_ORIGIN, rpId: prodRpId });
+        assert.equal(
+          await enroll('/api/county/pine', fresh, recovery.enrollmentCode.code, V.voter),
+          'voter',
+        );
+        await login('/api/county/pine', fresh, V.voter);
+
+        // New election from the form (a v5 job view), through the proxy.
+        const created = await call('POST', SIM_PATHS.elections, {
+          visitor: V.wizard,
+          body: {
+            title: 'Proxy Test Election',
+            options: [
+              { optionId: 'rivers', label: 'Team North', percent: 50 },
+              { optionId: 'summit', label: 'Team South', percent: 40 },
+              { optionId: 'meadow', label: 'Casey Meadow', percent: 5 },
+              { optionId: 'skip', label: 'Skip this contest', percent: 5 },
+            ],
+          },
+        });
+        assert.equal(created.status, 202, JSON.stringify(created.body));
+        const createJob = SimJobViewV5Schema.parse(created.body);
+        assert.equal(createJob.kind, 'create');
+        await waitFor(
+          () =>
+            sim.statusV5().job?.jobId === createJob.jobId &&
+            sim.statusV5().job?.state !== 'running',
+          150_000,
+        );
+        const createdJob = sim.statusV5().job;
+        assert.equal(createdJob?.state, 'succeeded', JSON.stringify(createdJob?.error));
+        assert.ok(createdJob?.result?.kind === 'create');
+        assert.equal(createdJob.result.year, year);
+
+        // Start next year (it closes the open election first).
+        const next = await call('POST', SIM_PATHS.nextYear, {
+          visitor: V.wizard,
+          body: { year: year + 1, confirm: true },
+        });
+        assert.equal(next.status, 202, JSON.stringify(next.body));
+        const nextJob = SimJobViewV5Schema.parse(next.body);
+        assert.equal(nextJob.kind, 'next_year');
+        await waitFor(
+          () =>
+            sim.statusV5().job?.jobId === nextJob.jobId && sim.statusV5().job?.state !== 'running',
+          150_000,
+        );
+        const moved = sim.statusV5().job;
+        assert.equal(moved?.state, 'succeeded', JSON.stringify(moved?.error));
+        assert.ok(moved?.result?.kind === 'next_year');
+        assert.equal(moved.result.year, year + 1);
+        assert.equal(moved.result.followers.current, moved.result.followers.total);
+        const after = SimStatusV5Schema.parse(
+          (await call('GET', SIM_PATHS.statusV5, { visitor: V.wizard })).body,
+        );
+        assert.equal(after.year.current, year + 1);
+        assert.ok(after.voters.every((v) => v.registered === 0));
+
+        // The deployed site's documents (v3, v4) are unchanged and still parse.
+        const { status } = await simStatus(V.wizard);
+        assert.equal(status.job, null, 'a next_year job is not shown to the old site');
+        const v3 = await call('GET', SIM_PATHS.status, { visitor: V.wizard });
+        assert.equal(v3.status, 200);
+        SimStatusV3Schema.parse(v3.body);
       },
     );
 

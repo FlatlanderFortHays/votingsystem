@@ -47,6 +47,7 @@ describe('parseServerEnv', () => {
       ballotSeqLimit: null,
       rosterPushEnabled: true,
       rosterPushIntervalMs: 5_000,
+      demoYearEnabled: false,
     });
   });
 
@@ -86,6 +87,7 @@ describe('parseServerEnv', () => {
       BALLOT_SEQ_LIMIT: '20',
       ROSTER_PUSH_ENABLED: 'false',
       ROSTER_PUSH_INTERVAL_MS: '2000',
+      DEMO_YEAR_ENABLED: 'true',
     });
     assert.equal(env.host, 'localhost');
     assert.equal(env.port, 0);
@@ -123,6 +125,20 @@ describe('parseServerEnv', () => {
     assert.equal(env.ballotSeqLimit, 20);
     assert.equal(env.rosterPushEnabled, false);
     assert.equal(env.rosterPushIntervalMs, 2000);
+    assert.equal(env.demoYearEnabled, true);
+  });
+
+  it('DEMO_YEAR_ENABLED (Phase 5a) is off unless exactly "true"; anything else is refused', () => {
+    assert.equal(parseServerEnv(BASE).demoYearEnabled, false);
+    assert.equal(parseServerEnv({ ...BASE, DEMO_YEAR_ENABLED: '' }).demoYearEnabled, false);
+    assert.equal(parseServerEnv({ ...BASE, DEMO_YEAR_ENABLED: 'false' }).demoYearEnabled, false);
+    assert.equal(parseServerEnv({ ...BASE, DEMO_YEAR_ENABLED: 'true' }).demoYearEnabled, true);
+    for (const bad of ['1', 'yes', 'TRUE', 'on']) {
+      assert.throws(
+        () => parseServerEnv({ ...BASE, DEMO_YEAR_ENABLED: bad }),
+        /DEMO_YEAR_ENABLED: must be true or false/,
+      );
+    }
   });
 
   it('BALLOT_SEQ_LIMIT spans 1..1_000_000 (the seq range); unset means no limit', () => {

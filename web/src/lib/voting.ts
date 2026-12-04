@@ -54,7 +54,9 @@ export const VOTING_MESSAGES: Readonly<Record<string, string>> = {
   outside_window: 'The voting window of this election is not open right now.',
   county_not_in_scope: 'This tier does not hold ballots for this county.',
   // GET /me/ballot and the voting passkey (county)
-  not_registered: 'You are not registered to vote (yet), so you cannot vote in this election.',
+  not_registered:
+    "You are not registered for this election's year (yet), so you cannot vote in it. Register " +
+    'for its year in the voting wizard; your passkey keeps working.',
   no_alias: 'Your county has no ballot alias for you yet. Reload the ballot page and try again.',
   voting_key_limit:
     'You have already created the most voting passkeys allowed for this election (10).',

@@ -42,6 +42,8 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
         "application's lock were bypassed.",
       'Anyone can recompute every hash and signature (`verifyChain`), so an edit made by someone ' +
         'with full database access is still detected (THREAT_MODEL S03).',
+      "Twelve entry types (a CHECK); `demo_year` (Phase 5a) carries federal's signed " +
+        '"Start next year" record word for word.',
     ],
   },
   ballots: {
@@ -178,12 +180,17 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
   applications: {
     holds:
       'Voter registration applications. This is where personal data lives: name, date of birth, ' +
-      'address, licence number and last four SSN digits (all fictional in this project).',
+      'address, licence number and last four SSN digits (all fictional in this project). ' +
+      'Registration is per year (`registration_year`, Phase 5a): a voter applies again every year, ' +
+      "and a renewal links the new year's row to the same account (principal) and passkeys, so one " +
+      'account holds at most one application per year.',
     protection: [
       'Personal data stays at the county and its state: it never reaches the board or federal.',
       "The applicant's status token is stored only as a hash (`status_token_hash`).",
-      "The app role can update only the decision fields, never the applicant's identity.",
+      "The app role can update only the decision fields, never the applicant's identity or the " +
+        "application's year.",
       'CHECKs tie every status to the reasons it allows, so a row cannot claim an impossible state.',
+      'Rows of past years are kept, marked by year; nothing is purged.',
     ],
   },
   application_events: {
@@ -210,11 +217,14 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
   registrations: {
     holds:
       "The state's authoritative voter registry, with each voter's statewide id. `name_key` finds " +
-      'in-state duplicates; `fp` is the keyed fingerprint sent to federal for the cross-state check.',
+      'in-state duplicates; `fp` is the keyed fingerprint sent to federal for the cross-state check. ' +
+      'Per year (`registration_year`, Phase 5a): a licence number is unique within a year, and a ' +
+      'renewal gets a new random statewide id every year.',
     protection: [
       '`fp` is an HMAC under K_states, a key only the states hold, so federal cannot reverse it to ' +
-        'an identity (DESIGN §5).',
-      'The app role can update only the status fields.',
+        'an identity (DESIGN §5). From 2027 on the year is part of its input, so the same person ' +
+        'has a different `fp` every year.',
+      'The app role can update only the status fields, never the year.',
     ],
   },
   registry_events: {
@@ -229,10 +239,13 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
   fingerprints: {
     holds:
       "Federal's cross-state duplicate check: one keyed fingerprint per state registration, with the " +
-      'state and statewide id.',
+      'state, statewide id and registration year.',
     protection: [
       'Federal holds no personal data: only fingerprints it cannot reverse, because it never has ' +
         'K_states.',
+      'Matched only within one year (the year is in the HMAC input and in the match key, ' +
+        '`fingerprints_by_year_fp`), so federal cannot link one person across years ' +
+        '(THREAT_MODEL S43); cross-state duplicates within a year are still caught.',
     ],
   },
   fingerprint_flags: {
@@ -312,6 +325,36 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
     holds: 'Which optional ballot options (for example Team C) an election includes.',
     protection: ['Public, no personal data.'],
   },
+  election_ballot_labels: {
+    holds:
+      "Each election's name and team names, chosen when it was created (Phase 5a): `title`, and " +
+      '`option_labels` with every option on its ballot as `{ contestId, optionId, label }`.',
+    protection: [
+      'Public free text, no personal data. Bounded by the create request schema (1-40 characters ' +
+        'per name, 1-80 for the title, no control or bidi characters, unique per contest ignoring ' +
+        'case), and checked again by every verifier from the signed manifest.',
+      'Append-only (`VS001`): one row per election, never changed.',
+    ],
+  },
+  demo_year_records: {
+    holds:
+      "Federal's signed records that move the demo to a later year (Start next year, Phase 5a), " +
+      "at every tier, each with this tier's `demo_year` board entry.",
+    protection: [
+      'Stored only after the signature is verified against the pinned federal key.',
+      'Forward only: a record for a year that is not after every stored one is refused (`VS006`).',
+      'Append-only (`VS001`).',
+      'Ignored while `DEMO_YEAR_ENABLED` is off at this tier: its current year is then the calendar ' +
+        'year.',
+    ],
+  },
+  demo_year_actions: {
+    holds: 'Federal only: which election admin started which demo year (Phase 5a).',
+    protection: [
+      'Every "Start next year" leaves an attributable row, like the election admin actions.',
+      'Append-only (`VS001`).',
+    ],
+  },
 };
 
 export const FUNCTION_NOTES: Readonly<Record<string, string>> = {
@@ -332,6 +375,9 @@ export const FUNCTION_NOTES: Readonly<Record<string, string>> = {
     '`VS001` otherwise).',
   vs_alias_links_insert_guard:
     'Refuses a new alias link unless the election is OPEN at this county (SQLSTATE `VS005`).',
+  vs_demo_year_forward_only:
+    'Refuses a demo year record unless its year is after every stored one (SQLSTATE `VS006`), so ' +
+    'the demo year only moves forward. It fires for the owner role too.',
   vs_alias_links_delete_guard:
     'Refuses deleting an alias link unless the election is CLOSED or later and its CLOSED record ' +
     'is stored (SQLSTATE `VS004`). It fires for the owner role too.',

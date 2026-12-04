@@ -246,6 +246,7 @@ const boardBodies: Record<BoardEntryType, unknown> = {
     contests: [{ contestId: 'sheriff-pine', options: [{ optionId: 'spruce', count: 3 }] }],
   },
   alias_links_deleted: { electionId: 'demo-2026', countyId: 'pine', deleted: 12, at: T1 },
+  demo_year: { record: { format: 'vs-demo-year/v1', year: 2027, at: T1 }, signature: SIG },
 };
 const wireEntry = (entryType: BoardEntryType, body: unknown) => ({
   seq: 1,

@@ -1,10 +1,11 @@
 // Close voting (DESIGN 7, 20; Phase 4b spec 6.3): the simulator, as the federal election admin,
-// closes the newest OPEN simulator election through federal's admin API (`POST
-// /elections/:id/close {confirm: true}`, sent once), then watches every state and county follow:
-// a follower counts as closed when it reports CLOSED or later and the federal record it applied
-// verifies against the pinned federal key. A follower that is still behind when followTimeoutMs
-// runs out is not a failure (the follow loop catches up); the result says how many followed. Each
-// county, applying CLOSED, deletes every alias-to-voter link of the election (THREAT_MODEL S24).
+// closes the simulator election the request names (Phase 5a; else the newest OPEN one) through
+// federal's admin API (`POST /elections/:id/close {confirm: true}`, sent once), then watches every
+// state and county follow: a follower counts as closed when it reports CLOSED or later and the
+// federal record it applied verifies against the pinned federal key. A follower that is still
+// behind when followTimeoutMs runs out is not a failure (the follow loop catches up); the result
+// says how many followed. Each county, applying CLOSED, deletes every alias-to-voter link of the
+// election (THREAT_MODEL S24).
 import { manifestExpectations, verifyElectionRecordSignature } from '@vs/crypto/election';
 import {
   ElectionDetailSchema,
@@ -39,7 +40,11 @@ export function followerClosed(
   return sig.ok && sig.record.electionId === electionId && CLOSED_OR_LATER.has(sig.record.to);
 }
 
-export async function runClose(sim: SimContext, control: JobControl): Promise<SimCloseResult> {
+export async function runClose(
+  sim: SimContext,
+  control: JobControl,
+  request: { electionId?: string } = {},
+): Promise<SimCloseResult> {
   const signal = control.signal;
   let step = 0;
   const advance = (text: string): void => {
@@ -54,8 +59,9 @@ export async function runClose(sim: SimContext, control: JobControl): Promise<Si
   if (admin === null) throw new SimJobError('setup_failed', 'no federal admin session');
 
   advance('Finding the open election');
-  const election = await findOpenElection(sim, signal);
-  const electionId = election.electionId;
+  const election = await findOpenElection(sim, signal, request.electionId);
+  const electionId = election.file.electionId;
+  control.election(electionId);
 
   throwIfAborted(signal);
   advance('Closing the election');

@@ -1,6 +1,7 @@
 // The state's registered-voter count per county for GET /counts (Phase 4a spec 4.3): only
 // 'registered' registry rows count, per county of its scope, on the real state tables; and the
-// route answers them in config order.
+// route answers them in config order. Phase 5a: the count is per registration year (the election's
+// year from its stored manifest, else the tier's current year).
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -14,7 +15,7 @@ import {
   type Pool,
 } from '@vs/server-core';
 import { createCountsExtension } from '@vs/server-core/counts';
-import { getTier, TierCountsSchema } from '@vs/shared';
+import { calendarYear, getTier, TierCountsSchema } from '@vs/shared';
 import { testDb, underHarness } from '@vs/test-harness/env';
 import { stateRegisteredVoters } from '../src/counts.js';
 import { identityOf, resetAndMigrate, STATE_DIRS, superClient, testIdentities } from './helpers.js';
@@ -22,16 +23,22 @@ import { identityOf, resetAndMigrate, STATE_DIRS, superClient, testIdentities } 
 type Status = 'pending_federal' | 'registered' | 'pending_review';
 
 let serial = 0;
-async function insertRegistration(countyId: string, status: Status): Promise<void> {
+const Y = calendarYear(new Date());
+
+async function insertRegistration(
+  countyId: string,
+  status: Status,
+  year: number = Y,
+): Promise<void> {
   serial += 1;
   const client = await superClient('state');
   try {
     await client.query(
       `INSERT INTO registrations (statewide_id, county_id, application_id, given_name,
          family_name, date_of_birth, address_line1, city, postal_code, licence_number, ssn4,
-         name_key, fp, status, review_reason, created_at, updated_at)
+         name_key, fp, status, review_reason, created_at, updated_at, registration_year)
        VALUES ($1, $2, $3, 'Test', 'Person', '1980-01-01', '1 Test St', 'Pine Falls', '12345',
-         $4, '1234', 'test person', $5, $6, $7, now(), now())`,
+         $4, '1234', 'test person', $5, $6, $7, now(), now(), $8)`,
       [
         `ABCD-EFGH-JKMN-${String(serial).padStart(4, '0')}`,
         countyId,
@@ -40,6 +47,7 @@ async function insertRegistration(countyId: string, status: Status): Promise<voi
         Buffer.alloc(32, serial),
         status,
         status === 'pending_review' ? 'cross_state_match' : null,
+        year,
       ],
     );
   } finally {
@@ -62,6 +70,9 @@ describe('state GET /counts', { skip: underHarness() ? false : 'run through npm 
     await insertRegistration('cedar', 'pending_review');
     await insertRegistration('cedar', 'registered');
     await insertRegistration('cedar', 'pending_federal');
+    // Other years never count in this year's numbers.
+    await insertRegistration('pine', 'registered', Y - 1);
+    await insertRegistration('cedar', 'registered', Y + 1);
 
     const tier = getTier(cfg, 'aurora');
     const identity = identityOf(identities, 'aurora');
@@ -85,12 +96,20 @@ describe('state GET /counts', { skip: underHarness() ? false : 'run through npm 
     await pool?.end();
   });
 
-  it('counts only registered registry rows, per county', async () => {
-    const counts = await stateRegisteredVoters(pool, ['pine', 'cedar', 'harbor']);
+  it('counts only registered registry rows of the asked year, per county', async () => {
+    const counts = await stateRegisteredVoters(pool, ['pine', 'cedar', 'harbor'], Y);
     assert.equal(counts.get('pine'), 2);
     assert.equal(counts.get('cedar'), 1);
     assert.equal(counts.has('harbor'), false);
-    assert.deepEqual([...(await stateRegisteredVoters(pool, ['cedar']))], [['cedar', 1]]);
+    assert.deepEqual([...(await stateRegisteredVoters(pool, ['cedar'], Y))], [['cedar', 1]]);
+    assert.deepEqual(
+      [...(await stateRegisteredVoters(pool, ['pine', 'cedar'], Y - 1))],
+      [['pine', 1]],
+    );
+    assert.deepEqual(
+      [...(await stateRegisteredVoters(pool, ['pine', 'cedar'], Y + 1))],
+      [['cedar', 1]],
+    );
   });
 
   it('the route answers every county of the state in config order', async () => {

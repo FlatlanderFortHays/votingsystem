@@ -3,7 +3,8 @@
 // signed manifest and signed records are the evidence; state and manifestHash are convenience
 // copies nobody has to trust. includeOptional (the create request's choice of optional ballot
 // options, 0303) is unsigned too: verifiers read the choice off the signed manifest instead
-// (matchTemplateContests).
+// (matchTemplateContests). Phase 5a: ElectionDetail.title is the election's own name (0304's
+// election_ballot_labels), else the template's; the team names are read off the signed manifest.
 import { z } from 'zod';
 import { listElectionRecords, readElectionHead } from '@vs/server-core/lifecycle';
 import type { Queryable } from '@vs/server-core';
@@ -11,12 +12,15 @@ import {
   listTrustees,
   MAX_ELECTION_LIST,
   MAX_OPTION_REFS,
+  ElectionTitleSchema,
+  OptionLabelRefSchema,
   OptionRefSchema,
   TrusteePublicKeySchema,
   type ElectionDetail,
   type ElectionState,
   type ElectionSummary,
   type JurisdictionsConfig,
+  type OptionLabelRef,
   type OptionRef,
   type TrusteeSlot,
 } from '@vs/shared';
@@ -38,6 +42,29 @@ export async function readIncludeOptional(q: Queryable, electionId: string): Pro
   );
   const row = rows[0];
   return row === undefined ? [] : StoredIncludeOptionalSchema.parse(row.include_optional);
+}
+
+const StoredOptionLabelsSchema = z.array(OptionLabelRefSchema).max(MAX_OPTION_REFS);
+
+/**
+ * The election's name and team names chosen at create (every option on its ballot, template
+ * order). null for an election with no election_ballot_labels row (created before 0304: the
+ * template's title and labels). A row that does not parse throws (a 500).
+ */
+export async function readBallotLabels(
+  q: Queryable,
+  electionId: string,
+): Promise<{ title: string; optionLabels: OptionLabelRef[] } | null> {
+  const { rows } = await q.query<{ title: string; option_labels: unknown }>(
+    'SELECT title, option_labels FROM election_ballot_labels WHERE election_id = $1',
+    [electionId],
+  );
+  const row = rows[0];
+  if (row === undefined) return null;
+  return {
+    title: ElectionTitleSchema.parse(row.title),
+    optionLabels: StoredOptionLabelsSchema.parse(row.option_labels),
+  };
 }
 
 /** null: no record 1 here (an unknown election). */
@@ -67,9 +94,10 @@ export async function readElectionDetail(
           uploadedAt: row.uploaded_at.toISOString(),
         };
   });
+  const labels = await readBallotLabels(q, electionId);
   return {
     electionId,
-    title: cfg.ballotTemplate.title,
+    title: labels?.title ?? cfg.ballotTemplate.title,
     includeOptional: await readIncludeOptional(q, electionId),
     state: head.state,
     createdAt: first.signed.record.at,

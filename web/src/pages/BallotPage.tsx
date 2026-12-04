@@ -1,5 +1,5 @@
-// Vote -> the ballot (DESIGN 8.4, 8.5, 10.4-10.6, 15; Phase 4b spec 5.4), at
-// /vote/ballot?county=&election=. Drives the pure reducer of lib/ballot-flow.ts with the @vs/voting-client functions, in exactly
+// Vote -> the ballot (DESIGN 8.4, 8.5, 10.4-10.6, 15; Phase 4b spec 5.4; Phase 5a: the "Ballot" and
+// "Receipt" steps of the voting wizard, as the BallotFlow component). Drives the pure reducer of lib/ballot-flow.ts with the @vs/voting-client functions, in exactly
 // the order runVote uses (the simulator runs the same code): load and verify the ballot (the
 // county's alias and manifest, federal's signed manifest and records against the pinned federal
 // key), create the separate voting passkey on first use, pick the choice, encrypt it here, show
@@ -10,7 +10,7 @@
 // never holds the choice, and leaving the page aborts every request.
 import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from 'react';
 import { b64uToBytes, formatTrackingCode } from '@vs/crypto';
-import { ElectionIdSchema } from '@vs/shared';
+import { votingKeyUserName } from '@vs/shared';
 import {
   AbortedError,
   auditPrepared,
@@ -45,7 +45,6 @@ import {
   CopyButton,
   ErrorAlert,
   NotDeployedNotice,
-  PageTitle,
   formatTime,
   useFocusOnChange,
   useTierDeployed,
@@ -70,15 +69,16 @@ import {
   withMyBallot,
   type BallotFlowAction,
   type BallotFlowState,
+  type BallotStep,
 } from '../lib/ballot-flow.js';
 import { checkLineBad, checkLineText } from '../lib/check-vote.js';
 import { describeError } from '../lib/messages.js';
 import { fixedDelay } from '../lib/polling.js';
-import { checkVotePath, PAGE_PATHS, signInPath } from '../lib/routes.js';
-import { countyChoices, countyName, stateNameOfCounty } from '../lib/tiers.js';
+import { checkVotePath } from '../lib/routes.js';
+import { countyName, stateNameOfCounty } from '../lib/tiers.js';
 import { isPasskeyNotAllowed, tierLineLabels, votingEnv, webRpId } from '../lib/voting.js';
 import { createVotingPasskey, passkeysSupported, signWithVotingKey } from '../lib/webauthn.js';
-import { Link, useLocation } from '../router.js';
+import { Link } from '../router.js';
 import { usePolling } from '../use-polling.js';
 import { useSession } from '../use-session.js';
 
@@ -88,60 +88,33 @@ const NOT_ALLOWED_TEXT =
   'The voting passkey prompt was cancelled or timed out, or this device has no voting passkey ' +
   'for this election. Try again, or create a new voting passkey (it replaces the old one).';
 
-export function BallotPage() {
-  const { cfg } = useApp();
-  const { search } = useLocation();
-  const countyParam = search.get('county');
-  const electionParam = search.get('election');
-  const countyOk = countyChoices(cfg).some((c) => c.id === countyParam);
-  const electionOk = ElectionIdSchema.safeParse(electionParam).success;
-
-  if (!countyOk || !electionOk || countyParam === null || electionParam === null) {
-    return (
-      <>
-        <PageTitle>Your ballot</PageTitle>
-        <Alert tone="error" title="This ballot link is not valid">
-          <p>
-            Open your ballot from your list of open elections:{' '}
-            <Link to={PAGE_PATHS['vote-sign-in']}>Already registered</Link>.
-          </p>
-        </Alert>
-      </>
-    );
-  }
-  return (
-    <BallotForCounty
-      key={`${countyParam}/${electionParam}`}
-      countyId={countyParam}
-      electionId={electionParam}
-    />
-  );
+/** What the voting wizard learns from the ballot and how it takes the voter elsewhere. */
+export interface BallotFlowProps {
+  countyId: string;
+  electionId: string;
+  /** The ballot moved to another step ('finished' = the receipt). */
+  onStep?: (step: BallotStep) => void;
+  /** "Back to your elections". */
+  onBack: () => void;
+  /** "Sign in": the session ended (or there was none). */
+  onSignIn: () => void;
 }
 
-function BallotForCounty({ countyId, electionId }: { countyId: string; electionId: string }) {
-  const deployed = useTierDeployed(countyId);
-  if (!deployed) {
-    return (
-      <>
-        <PageTitle>Your ballot</PageTitle>
-        <NotDeployedNotice />
-      </>
-    );
-  }
+/** The ballot of one election at one county (the caller validated both ids). */
+export function BallotFlow(props: BallotFlowProps) {
+  const deployed = useTierDeployed(props.countyId);
+  if (!deployed) return <NotDeployedNotice />;
   if (!passkeysSupported()) {
     return (
-      <>
-        <PageTitle>Your ballot</PageTitle>
-        <Alert tone="warning" title="Passkeys are not available">
-          <p>This browser does not support passkeys, which voting needs.</p>
-        </Alert>
-      </>
+      <Alert tone="warning" title="Passkeys are not available">
+        <p>This browser does not support passkeys, which voting needs.</p>
+      </Alert>
     );
   }
-  return <Ballot countyId={countyId} electionId={electionId} />;
+  return <Ballot key={`${props.countyId}/${props.electionId}`} {...props} />;
 }
 
-function Ballot({ countyId, electionId }: { countyId: string; electionId: string }) {
+function Ballot({ countyId, electionId, onStep, onBack, onSignIn }: BallotFlowProps) {
   const { cfg, target } = useApp();
   const env = useMemo(() => votingEnv(cfg, target), [cfg, target]);
   const rpId = webRpId(cfg, target);
@@ -160,6 +133,11 @@ function Ballot({ countyId, electionId }: { countyId: string; electionId: string
   const names = { county: countyName(cfg, countyId), state: stateNameOfCounty(cfg, countyId) };
   const labels = tierLineLabels(cfg, countyId);
   const headingRef = useFocusOnChange<HTMLHeadingElement>(state.step);
+  const stepRef = useRef(onStep);
+  stepRef.current = onStep;
+  useEffect(() => {
+    stepRef.current?.(state.step);
+  }, [state.step]);
 
   /**
    * No (more) session: "sign in", unless federal's verified records say voting has closed (the
@@ -227,7 +205,6 @@ function Ballot({ countyId, electionId }: { countyId: string; electionId: string
 
   return (
     <>
-      <PageTitle>Your ballot</PageTitle>
       {ctx !== null && <BallotHeader ctx={ctx} countyName={names.county} />}
       <section className="panel ballot-step" aria-labelledby="ballot-step-title">
         <h2 id="ballot-step-title" ref={headingRef} tabIndex={-1}>
@@ -245,6 +222,8 @@ function Ballot({ countyId, electionId }: { countyId: string; electionId: string
           signal={() => abort.current.signal}
           failed={failed}
           checking={checking || !settled}
+          onBack={onBack}
+          onSignIn={onSignIn}
         />
       </section>
       <SecurityChecklist checks={checks} />
@@ -285,6 +264,8 @@ interface StepProps {
   signal: () => AbortSignal;
   failed: (err: unknown) => boolean;
   checking: boolean;
+  onBack: () => void;
+  onSignIn: () => void;
 }
 
 function StepBody(p: StepProps) {
@@ -302,8 +283,9 @@ function StepBody(p: StepProps) {
       return (
         <Blocked
           state={state}
-          countyId={p.countyId}
           onRetry={() => p.dispatch({ type: 'retry_load' })}
+          onBack={p.onBack}
+          onSignIn={p.onSignIn}
         />
       );
     case 'key':
@@ -330,12 +312,14 @@ type StateOf<K extends BallotFlowState['step']> = Extract<BallotFlowState, { ste
 
 function Blocked({
   state,
-  countyId,
   onRetry,
+  onBack,
+  onSignIn,
 }: {
   state: StateOf<'blocked'>;
-  countyId: string;
   onRetry: () => void;
+  onBack: () => void;
+  onSignIn: () => void;
 }) {
   return (
     <>
@@ -349,9 +333,13 @@ function Blocked({
             Try again
           </button>
         )}
-        <Link to={signInPath(countyId)}>
+        <button
+          type="button"
+          className="button-secondary"
+          onClick={state.reason === 'signed_out' ? onSignIn : onBack}
+        >
           {state.reason === 'signed_out' ? 'Sign in' : 'Back to your elections'}
-        </Link>
+        </button>
       </div>
     </>
   );
@@ -396,7 +384,7 @@ function KeyStep(p: StepProps & { state: StateOf<'key'> }) {
         databases before the passkey counts.
       </p>
       <p className="hint">
-        Your device names it "Vote key · {state.ctx.title}". You can create at most{' '}
+        Your device names it "{votingKeyUserName(state.ctx.manifest)}". You can create at most{' '}
         {state.ctx.votingKeysLeft} more for this election.
       </p>
       <div aria-live="polite">

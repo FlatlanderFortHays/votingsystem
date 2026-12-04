@@ -4,6 +4,7 @@
 import type { AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import pg from 'pg';
+import { buildDemoYearRecord, demoYearRecordHash, signDemoYearRecord } from '@vs/crypto/election';
 import { ed25519Keygen } from '@vs/crypto/ledger';
 import { createFederalFingerprintExtension } from '@vs/federal/extension';
 import { FEDERAL_MIGRATION_DIRS } from '@vs/federal/migrations';
@@ -15,6 +16,7 @@ import {
   identityFromSecretKey,
   parseServerEnv,
   runMigrations,
+  withTransaction,
   type Pool,
   type TierContext,
   type TierExtension,
@@ -29,6 +31,7 @@ import {
   type JurisdictionsConfig,
 } from '@vs/shared';
 import { loadJurisdictionsConfig, TEST_CONFIG_PATH } from '@vs/shared/node';
+import { DEMO_YEAR_LOCK_KEY, storeDemoYearRecord } from '@vs/server-core/lifecycle';
 import { createStateRegistryExtension, seedDmvRecords } from '@vs/state/extension';
 import { STATE_MIGRATION_DIRS } from '@vs/state/migrations';
 import { superuserUrlFor, testDb, type TestDbKind } from '@vs/test-harness/env';
@@ -115,6 +118,8 @@ export interface TiersOptions {
   pineFetch?: typeof fetch;
   /** Env overrides for pine (e.g. RATE_LIMIT_MULTIPLIER). */
   pineEnv?: Record<string, string>;
+  /** Env overrides for every tier (pine's pineEnv on top), e.g. DEMO_YEAR_ENABLED. */
+  env?: Record<string, string>;
   now?: () => Date;
   startState?: boolean; // default true
   startFederal?: boolean; // default true
@@ -168,6 +173,8 @@ async function startTier(o: {
     reconciler: null,
     logger: false,
     extensions,
+    env,
+    ...(o.now ? { now: o.now } : {}),
   });
   await app.listen({ host: '127.0.0.1', port: 0 });
   const port = (app.server.address() as AddressInfo).port;
@@ -223,7 +230,7 @@ export async function startTiers(options: TiersOptions = {}): Promise<Tiers> {
       holder.auth = auth;
       return [auth.extension, createCountyRegistrationExtension(ctx, { auth })];
     },
-    ...(options.pineEnv ? { env: options.pineEnv } : {}),
+    env: { ...options.env, ...options.pineEnv },
     ...(options.pineFetch ? { fetch: options.pineFetch } : {}),
     ...extra,
   });
@@ -246,6 +253,7 @@ export async function startTiers(options: TiersOptions = {}): Promise<Tiers> {
         identity: identity('aurora'),
         ports,
         makeExtensions: (ctx) => [createStateRegistryExtension(ctx, { statesKey: STATES_KEY })],
+        ...(options.env ? { env: options.env } : {}),
         ...extra,
       });
       return tiers.aurora;
@@ -258,6 +266,7 @@ export async function startTiers(options: TiersOptions = {}): Promise<Tiers> {
         identity: identity('federal'),
         ports,
         makeExtensions: (ctx) => [createFederalFingerprintExtension(ctx)],
+        ...(options.env ? { env: options.env } : {}),
         ...extra,
       });
       return tiers.federal;
@@ -285,4 +294,26 @@ export async function startTiers(options: TiersOptions = {}): Promise<Tiers> {
 export async function runOnce(tier: Tier | null): Promise<void> {
   if (tier === null) throw new Error('tier is not running');
   for (const ext of tier.extensions) await ext.runOnce?.();
+}
+
+/**
+ * Phase 5a: moves a tier to `year` the way its follow pass does after verifying federal's record
+ * (a record signed with the federal identity, stored with its board entry). The tier must run with
+ * DEMO_YEAR_ENABLED=true for its current year to follow.
+ */
+export async function moveYear(
+  tier: { pool: Pool; ctx: TierContext },
+  federal: TierIdentity,
+  year: number,
+  at: Date = new Date(),
+): Promise<void> {
+  const record = buildDemoYearRecord({ year, at: at.toISOString() });
+  await withTransaction(tier.pool, async (client) => {
+    await client.query('SELECT pg_advisory_xact_lock($1)', [DEMO_YEAR_LOCK_KEY]);
+    await storeDemoYearRecord(client, tier.ctx.board, {
+      signed: signDemoYearRecord(record, federal),
+      recordHash: demoYearRecordHash(record),
+      appliedAt: at,
+    });
+  });
 }

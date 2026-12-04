@@ -1,15 +1,19 @@
-// Randomize election (Phase 4a spec 7.4) against a stub federal built with the real
-// buildManifest / signManifest / buildElectionRecord and a test signer, plus stub followers. It
-// checks the call sequence, the time-based id and its -2 suffix, the trustee keygen through the
-// trustee CLI, the popularity file, and the trustees' check before Open: a federal that swaps a
-// trustee key or drops a requested optional option is refused and the election is never opened,
-// and so is one that shows a state or county another manifest (equivocation), or one whose
-// followers never confirm the manifest.
-// Public mode (hosting spec 4.6) adds a 13th step: the previous OPEN simulator elections are closed
-// and the trustee folders and popularity files beyond the newest five are pruned, only for
-// elections federal reports as not OPEN and only inside the trustees folder. A 409 election_limit
-// from federal fails the job with that code.
-// The real-cluster run is the integrator's simulator.e2e.test.ts.
+// New election (Phase 5a spec 7.2; before 5a: Randomize election, Phase 4a spec 7.4) against a
+// stub federal built with the real buildManifest / signManifest / buildElectionRecord /
+// signDemoYearRecord and a test signer, plus stub followers. It checks the call sequence, the
+// time-based id and its -2 suffix, the demo year read and verified before create, the trustee
+// keygen through the trustee CLI, the popularity file (the form's percents as the headline
+// contest's national shares), the elections index, and the trustees' check before Open: a federal
+// that swaps a trustee key, drops a requested optional option, signs another name, other team
+// names, another year or a version 1 manifest is refused and the election is never opened, and so
+// is one that shows a state or county another manifest (equivocation), or one whose followers never
+// confirm the manifest. POST /sim/elections creates from the form's values (refused forms cost
+// nothing); POST /sim/randomize is the same job with a random draw and still answers the v4 job
+// view. The last step closes the previous OPEN simulator elections in both modes; public mode also
+// prunes the trustee folders, popularity files and votes folders beyond the newest five (never the
+// index), only for elections federal reports as not OPEN and only inside the trustees folder. A 409
+// election_limit from federal fails the job with that code. Names and team names never reach the
+// log. The real-cluster runs are the integrator's simulator.e2e.test.ts and year.e2e.test.ts.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
@@ -17,21 +21,33 @@ import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { generateTrusteeKey } from '@vs/crypto/ballot';
 import {
+  buildDemoYearRecord,
   buildElectionRecord,
   buildManifest,
   manifestHash,
+  signDemoYearRecord,
   signElectionRecord,
   signerFromSecretKey,
   signManifest,
 } from '@vs/crypto/election';
 import { bytesToB64u, ed25519Keygen } from '@vs/crypto/ledger';
 import {
+  calendarYear,
+  DEMO_YEAR_STATUS_FORMAT,
   listTiers,
   listTrustees,
   parseJurisdictionsConfig,
+  SimCreateResultSchema,
   SimJobViewSchema,
+  SimJobViewV5Schema,
   SimRandomizeResultSchema,
+  SimStatusSchema,
+  SimStatusV3Schema,
+  SimStatusV5Schema,
   type ElectionDetail,
+  type OptionLabelRef,
+  type SignedDemoYearRecord,
+  type SimElectionForm,
   type ElectionRecord,
   type JurisdictionsConfig,
   type OptionRef,
@@ -42,10 +58,11 @@ import {
 } from '@vs/shared';
 import { TEST_CONFIG_PATH } from '@vs/shared/node';
 import { SimElectionFileSchema, SimStateFileSchema, SimStore } from '../src/index.js';
-import { followerVerdict, prunableTrusteeDir } from '../src/randomize.js';
+import { followerVerdict, prunableTrusteeDir } from '../src/create.js';
 import {
   fixtureConfig,
   publicRequest,
+  simRequest,
   startTestSim,
   tempRoot,
   testClock,
@@ -70,6 +87,12 @@ interface StubOptions {
   rpId?: string; // the RP ID in the stub's passkey options (default localhost)
   refuseClose?: ReadonlySet<string>; // elections federal refuses to close (409 wrong_state)
   electionLimit?: number; // federal holds at most this many elections (409 election_limit)
+  year?: number; // federal holds a signed record moving the demo to this year
+  signYear?: number; // federal signs the manifest for this year instead of its current one
+  signTitle?: string; // federal signs this name instead of the requested one
+  relabel?: { optionId: string; label: string }; // federal signs this team name instead
+  v1Manifest?: boolean; // federal signs a version 1 manifest (no year, template names)
+  forgedYearRecord?: boolean; // federal's year record is signed by another key
 }
 
 const OTHER_MANIFEST_HASH = bytesToB64u(new Uint8Array(32).fill(7));
@@ -82,7 +105,15 @@ function stubWorld(options: StubOptions = {}) {
   const cfg: JurisdictionsConfig = parseJurisdictionsConfig(base);
   const elections = new Map<string, StubElection>();
   const calls: string[] = [];
+  const bodies = new Map<string, Record<string, unknown>>(); // create bodies by election id
   const at = (): string => NOW.toISOString();
+  const yearSigner =
+    options.forgedYearRecord === true ? signerFromSecretKey(ed25519Keygen().secretKey) : signer;
+  const yearRecords: SignedDemoYearRecord[] =
+    options.year === undefined
+      ? []
+      : [signDemoYearRecord(buildDemoYearRecord({ year: options.year, at: at() }), yearSigner)];
+  const currentYear = Math.max(calendarYear(NOW), options.year ?? 0);
   const b64 = (n: number): string => bytesToB64u(new Uint8Array(32).fill(n));
 
   const json = (status: number, body: unknown): Response =>
@@ -144,6 +175,17 @@ function stubWorld(options: StubOptions = {}) {
       });
     }
 
+    if (method === 'GET' && path === '/demo-year') {
+      return json(200, {
+        format: DEMO_YEAR_STATUS_FORMAT,
+        tier: cfg.federal.id,
+        enabled: true,
+        calendarYear: calendarYear(NOW),
+        currentYear,
+        records: yearRecords,
+      });
+    }
+
     // ---- the federal admin's passkey and session (accepted without checks: a stub) ----
     if (path === '/passkeys/register/options') {
       return json(200, {
@@ -194,10 +236,11 @@ function stubWorld(options: StubOptions = {}) {
       if (options.electionLimit !== undefined && elections.size >= options.electionLimit) {
         return err(409, 'election_limit');
       }
+      bodies.set(electionId, body);
       const e: StubElection = {
         detail: {
           electionId,
-          title: cfg.ballotTemplate.title,
+          title: (body.title as string | undefined) ?? cfg.ballotTemplate.title,
           includeOptional: (body.includeOptional as OptionRef[] | undefined) ?? [],
           state: 'DRAFT',
           createdAt: at(),
@@ -242,12 +285,29 @@ function stubWorld(options: StubOptions = {}) {
         return json(201, e.detail);
       }
       case 'finalize': {
+        const created = bodies.get(e.detail.electionId) ?? {};
+        let optionLabels = (created.optionLabels as OptionLabelRef[] | undefined) ?? [];
+        if (options.dropOptional === true) {
+          const dropped = new Set(e.detail.includeOptional.map((r) => r.optionId));
+          optionLabels = optionLabels.filter((l) => !dropped.has(l.optionId));
+        }
+        if (options.relabel !== undefined) {
+          const { optionId, label } = options.relabel;
+          optionLabels = optionLabels.map((l) => (l.optionId === optionId ? { ...l, label } : l));
+        }
         const manifest = buildManifest(cfg, {
           electionId: e.detail.electionId,
           opensAt: body.opensAt as string,
           closesAt: body.closesAt as string,
           trustees: [...e.keys.values()],
           includeOptional: options.dropOptional === true ? [] : e.detail.includeOptional,
+          ...(options.v1Manifest === true
+            ? {}
+            : {
+                year: options.signYear ?? currentYear,
+                title: options.signTitle ?? (created.title as string | undefined),
+                optionLabels,
+              }),
         });
         const signed: SignedManifest = signManifest(manifest, signer);
         e.detail.manifest = signed;
@@ -269,7 +329,7 @@ function stubWorld(options: StubOptions = {}) {
     }
   };
 
-  return { cfg, fetch: fetchStub, calls, elections, signer };
+  return { cfg, fetch: fetchStub, calls, elections, signer, bodies };
 }
 
 /** 0 for the optional-option draw (vale runs), then 0.5 for every popularity draw. */
@@ -277,6 +337,31 @@ function scripted(first: readonly number[]): () => number {
   let i = 0;
   return () => (i < first.length ? (first[i++] as number) : 0.5);
 }
+
+/** POST /sim/elections with a form; waits for the job; the v5 view of it. */
+async function createElection(t: TestSim, form: unknown) {
+  const res = await simRequest(t, { method: 'POST', path: '/sim/elections', body: form });
+  assert.equal(res.statusCode, 202, res.body);
+  const started = SimJobViewV5Schema.parse(res.json());
+  assert.equal(started.kind, 'create');
+  await t.sim.idle();
+  const job = t.sim.statusV5().job;
+  assert.ok(job);
+  assert.equal(job.jobId, started.jobId);
+  return SimJobViewV5Schema.parse(job);
+}
+
+/** A form for the fixture's headline contest (President): renamed teams, Team C (vale) runs. */
+const FORM: SimElectionForm = {
+  title: 'Mock Election Night',
+  options: [
+    { optionId: 'rivers', label: 'Owls', percent: 60 },
+    { optionId: 'summit', label: 'Foxes', percent: 30 },
+    { optionId: 'meadow', label: 'Herons', percent: 3 },
+    { optionId: 'skip', label: 'Nobody', percent: 2 },
+    { optionId: 'vale', label: 'Badgers', percent: 5 },
+  ],
+};
 
 async function randomize(t: TestSim, mode: SimMode = 'local', client = 1) {
   const res =
@@ -322,7 +407,7 @@ async function withWorld(
   }
 }
 
-describe('Randomize election (stub federal)', () => {
+describe('Randomize election = New election with a random draw (stub federal)', () => {
   it('runs create, ceremony, keygen, uploads, finalize, check and open, then waits for followers', async () => {
     await withWorld({}, scripted([0]), async (t, world) => {
       const job = await randomize(t);
@@ -340,7 +425,7 @@ describe('Randomize election (stub federal)', () => {
       const followers = listTiers(world.cfg).filter((x) => x.kind !== 'federal').length;
       assert.deepEqual(result.followers, { open: followers, total: followers });
       assert.equal(job.done, job.total);
-      assert.equal(job.total, 12); // local mode: no closing step
+      assert.equal(job.total, 12); // both modes: the last step closes the previous elections
 
       // The admin's calls, in order (setup first: enroll and log in).
       const admin = world.calls.filter((c) => c.startsWith('federal '));
@@ -348,10 +433,12 @@ describe('Randomize election (stub federal)', () => {
         () => `federal POST /elections/${BASE_ID}/trustees`,
       );
       assert.deepEqual(admin, [
+        'federal GET /demo-year', // at startup
         'federal POST /passkeys/register/options',
         'federal POST /passkeys/register/verify',
         'federal POST /login/options',
         'federal POST /login/verify',
+        'federal GET /demo-year', // step 2: the year, verified
         'federal POST /elections',
         `federal POST /elections/${BASE_ID}/start-ceremony`,
         ...trustees,
@@ -382,6 +469,30 @@ describe('Randomize election (stub federal)', () => {
         includeOptional: result.includeOptional,
         createdAt: NOW.toISOString(),
       });
+      // Randomize = New election with a random draw: the default name for the year and the
+      // template's team names, asked for at create and signed in the version 2 manifest.
+      const body = world.bodies.get(BASE_ID);
+      assert.equal(body?.title, '2026 Presidential Election');
+      const president = world.cfg.ballotTemplate.contests[0]!;
+      assert.deepEqual(
+        body?.optionLabels,
+        president.options.map((o) => ({
+          contestId: 'president',
+          optionId: o.optionId,
+          label: o.label,
+        })),
+      );
+      const manifest = e.detail.manifest?.manifest;
+      assert.equal(manifest?.version, 2);
+      assert.equal(manifest?.version === 2 ? manifest.year : null, 2026);
+      assert.equal(file.title, '2026 Presidential Election');
+      assert.equal(file.year, 2026);
+      // The national shares of the headline contest are the drawn whole percents.
+      const national = file.contests.find((c) => c.contestId === 'president')?.national ?? {};
+      const shares = Object.values(national);
+      assert.equal(shares.length, 5); // rivers, summit, meadow, skip and vale
+      for (const v of shares) assert.ok(Math.abs(v - Math.round(v)) < 1e-9 && v >= 1);
+      assert.ok(Math.abs(shares.reduce((a, b) => a + b, 0) - 100) < 1e-9);
     });
   });
 
@@ -414,7 +525,8 @@ describe('Randomize election (stub federal)', () => {
         world.calls.some((c) => c.endsWith('/open')),
         false,
       );
-      assert.equal(t.sim.status().election, null);
+      // It exists at federal (never opened), so the simulator's list shows it.
+      assert.equal(t.sim.status().election?.electionId, BASE_ID);
     });
   });
 
@@ -440,7 +552,6 @@ describe('Randomize election (stub federal)', () => {
         world.calls.some((c) => c.endsWith('/open')),
         false,
       );
-      assert.equal(t.sim.status().election, null);
     });
   });
 
@@ -554,7 +665,237 @@ describe('Randomize election (stub federal)', () => {
   });
 });
 
-describe('Randomize election in public mode (stub federal)', () => {
+describe("New election with the form's values (Phase 5a)", () => {
+  it('creates with the name, team names, Team C and percentages of the form', async () => {
+    await withWorld(
+      {},
+      () => 0.5,
+      async (t, world) => {
+        const job = await createElection(t, FORM);
+        assert.equal(job.state, 'succeeded', JSON.stringify(job.error));
+        assert.equal(job.electionId, BASE_ID);
+        assert.equal(job.total, 12);
+        const result = SimCreateResultSchema.parse(job.result);
+        const teams = FORM.options.map((o) => ({ optionId: o.optionId, label: o.label }));
+        assert.deepEqual(result, {
+          kind: 'create',
+          electionId: BASE_ID,
+          title: FORM.title,
+          year: 2026,
+          includeOptional: [{ contestId: 'president', optionId: 'vale' }],
+          teams,
+          manifestHash: world.elections.get(BASE_ID)?.detail.manifestHash,
+          followers: result.followers,
+          closedPrevious: 0,
+        });
+        // The create request carried the name, the team names and the optional option.
+        assert.deepEqual(world.bodies.get(BASE_ID), {
+          electionId: BASE_ID,
+          includeOptional: [{ contestId: 'president', optionId: 'vale' }],
+          title: FORM.title,
+          optionLabels: teams.map((x) => ({ contestId: 'president', ...x })),
+        });
+        // The signed manifest carries them (version 2, this year).
+        const manifest = world.elections.get(BASE_ID)?.detail.manifest?.manifest;
+        assert.ok(manifest?.version === 2);
+        assert.equal(manifest.title, FORM.title);
+        assert.equal(manifest.year, 2026);
+        assert.deepEqual(manifest.contests[0]?.options, teams);
+        // sim-data: the percents are the headline contest's national shares; counties lean.
+        const file = await new SimStore(t.dirs.dataDir).readElection(BASE_ID);
+        assert.ok(file);
+        assert.equal(file.title, FORM.title);
+        assert.equal(file.year, 2026);
+        assert.deepEqual(file.teams, teams);
+        const president = file.contests.find((c) => c.contestId === 'president');
+        assert.ok(president);
+        for (const o of FORM.options) {
+          assert.ok(
+            Math.abs((president.national[o.optionId] ?? -1) - o.percent) < 1e-9,
+            o.optionId,
+          );
+        }
+        // random() = 0.5: a zero lean, so each county's shares equal the national ones.
+        assert.ok(Object.keys(president.counties).length > 0);
+        // The v5 status lists the election; v4 shows the job as the old 'randomize' kind.
+        const v5 = SimStatusV5Schema.parse(
+          (await simRequest(t, { path: '/sim/status/v5' })).json(),
+        );
+        assert.deepEqual(v5.elections, [
+          {
+            electionId: BASE_ID,
+            title: FORM.title,
+            year: 2026,
+            createdAt: NOW.toISOString(),
+            teams,
+            voting: null,
+          },
+        ]);
+        assert.equal(v5.job?.kind, 'create');
+        const v4 = SimStatusSchema.parse((await simRequest(t, { path: '/sim/status/v4' })).json());
+        assert.equal(v4.job?.kind, 'randomize');
+        assert.equal(SimRandomizeResultSchema.parse(v4.job?.result).electionId, BASE_ID);
+        SimStatusV3Schema.parse((await simRequest(t, { path: '/sim/status' })).json());
+        // Visitors' free text never reaches the log; the index holds no popularity.
+        const text = t.logs.join('\n');
+        for (const word of [FORM.title, 'Owls', 'Foxes', 'Herons', 'Nobody', 'Badgers']) {
+          assert.equal(text.includes(word), false, word);
+        }
+      },
+    );
+  });
+
+  it('refuses a form that does not fit (400 bad_request): no job, no tier call', async () => {
+    await withWorld(
+      {},
+      () => 0.5,
+      async (t, world) => {
+        const opts = FORM.options;
+        const bad: [string, unknown][] = [
+          [
+            'total 99',
+            { ...FORM, options: opts.map((o, i) => (i === 0 ? { ...o, percent: 59 } : o)) },
+          ],
+          [
+            'a duplicate name (case-insensitive)',
+            { ...FORM, options: opts.map((o, i) => (i === 1 ? { ...o, label: 'OWLS' } : o)) },
+          ],
+          [
+            'a team that is not on the ballot',
+            { ...FORM, options: [...opts, { optionId: 'zz', label: 'Z', percent: 1 }] },
+          ],
+          [
+            'a required team missing',
+            { ...FORM, options: opts.filter((o) => o.optionId !== 'meadow') },
+          ],
+          ['out of ballot order', { ...FORM, options: [opts[1], opts[0], ...opts.slice(2)] }],
+          [
+            'a bidi override in a name',
+            { ...FORM, options: opts.map((o, i) => (i === 0 ? { ...o, label: 'Ow\u202Els' } : o)) },
+          ],
+          [
+            'a 41-character name',
+            {
+              ...FORM,
+              options: opts.map((o, i) => (i === 0 ? { ...o, label: 'x'.repeat(41) } : o)),
+            },
+          ],
+          ['an 81-character title', { ...FORM, title: 'y'.repeat(81) }],
+          [
+            'a percent of 0',
+            { ...FORM, options: opts.map((o, i) => (i === 4 ? { ...o, percent: 0 } : o)) },
+          ],
+          ['an extra field', { ...FORM, popularity: 1 }],
+          ['no body', {}],
+        ];
+        for (const [label, body] of bad) {
+          const res = await simRequest(t, { method: 'POST', path: '/sim/elections', body });
+          assert.equal(res.statusCode, 400, label);
+          assert.equal(res.json().error, 'bad_request', label);
+          // The answer never repeats what the visitor typed.
+          assert.equal(res.body.includes('Owls'), false, label);
+        }
+        assert.equal(t.sim.status().job, null);
+        assert.equal(
+          world.calls.some((c) => c.includes('POST /elections')),
+          false,
+        );
+      },
+    );
+  });
+
+  it('the trustees refuse another name, other team names, another year or a version 1 manifest', async () => {
+    const cases: [string, StubOptions, RegExp][] = [
+      ['another name', { signTitle: 'Something Else' }, /election name/],
+      ['other team names', { relabel: { optionId: 'summit', label: 'Wolves' } }, /team names/],
+      ['another year', { signYear: 2027 }, /2027, not 2026/],
+      ['a version 1 manifest', { v1Manifest: true }, /version 1/],
+    ];
+    for (const [label, options, why] of cases) {
+      await withWorld(
+        options,
+        () => 0.5,
+        async (t, world) => {
+          const job = await createElection(t, FORM);
+          assert.equal(job.state, 'failed', label);
+          assert.equal(job.error?.code, 'manifest_refused', label);
+          assert.match(job.error?.message ?? '', why, label);
+          assert.equal(
+            world.calls.some((c) => c.endsWith('/open')),
+            false,
+            label,
+          );
+          for (const word of [FORM.title, 'Owls', 'Foxes', 'Wolves', 'Something Else']) {
+            assert.equal((job.error?.message ?? '').includes(word), false, `${label}: ${word}`);
+            assert.equal(t.logs.join('\n').includes(word), false, `${label}: ${word}`);
+          }
+        },
+      );
+    }
+  });
+
+  it("the year is federal's, verified against the pinned key", async () => {
+    // Federal moved the demo to 2027 with a signed record: Randomize names and signs a 2027 election.
+    await withWorld({ year: 2027 }, scripted([0.9]), async (t, world) => {
+      const job = await randomize(t);
+      assert.equal(job.state, 'succeeded', JSON.stringify(job.error));
+      assert.equal(world.bodies.get(BASE_ID)?.title, '2027 Presidential Election');
+      const v5 = t.sim.statusV5();
+      assert.equal(v5.elections[0]?.year, 2027);
+      assert.deepEqual(
+        { ...v5.year, checkedAt: v5.year.checkedAt !== null },
+        { calendar: 2026, current: 2027, enabled: true, checkedAt: true },
+      );
+      const result = t.sim.statusV5().job?.result;
+      assert.equal(result?.kind === 'create' ? result.year : null, 2027);
+    });
+    // A year record signed by another key is never trusted: the simulator stays in 2026, so a
+    // manifest federal signs for 2027 is refused.
+    await withWorld(
+      { year: 2027, forgedYearRecord: true },
+      () => 0.5,
+      async (t, world) => {
+        const job = await createElection(t, FORM);
+        assert.equal(job.error?.code, 'manifest_refused');
+        assert.match(job.error?.message ?? '', /2027, not 2026/);
+        assert.equal(t.sim.statusV5().year.current, 2026);
+        assert.ok(t.logs.some((l) => l.includes("federal's demo year records do not all verify")));
+        assert.equal(
+          world.calls.some((c) => c.endsWith('/open')),
+          false,
+        );
+      },
+    );
+  });
+
+  it('closes the previous OPEN simulator elections in local mode too (nothing pruned)', async () => {
+    await withWorld(
+      {},
+      () => 0.5,
+      async (t, world) => {
+        const first = await createElection(t, FORM);
+        assert.equal(first.state, 'succeeded', JSON.stringify(first.error));
+        const second = await createElection(t, { ...FORM, title: 'Rematch' });
+        assert.equal(second.state, 'succeeded', JSON.stringify(second.error));
+        const result = SimCreateResultSchema.parse(second.result);
+        assert.equal(result.electionId, `${BASE_ID}-2`);
+        assert.equal(result.closedPrevious, 1);
+        assert.equal(world.elections.get(BASE_ID)?.detail.state, 'CLOSED');
+        assert.equal(world.elections.get(`${BASE_ID}-2`)?.detail.state, 'OPEN');
+        assert.equal((await new SimStore(t.dirs.dataDir).listElections()).length, 2);
+        assert.deepEqual(
+          t.sim.statusV5().elections.map((e) => [e.electionId, e.title]),
+          [
+            [`${BASE_ID}-2`, 'Rematch'],
+            [BASE_ID, FORM.title],
+          ],
+        );
+      },
+    );
+  });
+});
+
+describe('New election in public mode (stub federal)', () => {
   it('closes the previous OPEN simulator elections and prunes beyond the newest five', async () => {
     const cfg = fixtureConfig();
     const clock = testClock(NOW);
@@ -580,8 +921,8 @@ describe('Randomize election in public mode (stub federal)', () => {
         const job = await randomize(t, 'public', i + 1);
         assert.equal(job.state, 'succeeded', JSON.stringify(job.error));
         assert.equal(SimRandomizeResultSchema.parse(job.result).electionId, id);
-        assert.equal(job.total, 13);
-        assert.equal(job.done, 13);
+        assert.equal(job.total, 12);
+        assert.equal(job.done, 12);
         if (i > 0) {
           // The step that closed the previous one ran as the admin, with confirm.
           assert.ok(world.calls.includes(`federal POST /elections/${ids[i - 1] as string}/close`));
@@ -601,6 +942,13 @@ describe('Randomize election in public mode (stub federal)', () => {
       // Kept: the newest five, and the one still OPEN; pruned: the first (CLOSED, beyond five).
       const files = (await new SimStore(t.dirs.dataDir).listElections()).map((f) => f.electionId);
       assert.deepEqual(files.sort(), ids.slice(1).sort());
+      // The index keeps every election (never pruned); the v5 status lists all seven.
+      const index = (await new SimStore(t.dirs.dataDir).loadIndex()).map((e) => e.electionId);
+      assert.deepEqual(index, [...ids].reverse());
+      assert.deepEqual(
+        t.sim.statusV5().elections.map((e) => e.electionId),
+        [...ids].reverse(),
+      );
       const folders = (await readdir(t.dirs.trusteesDir)).sort();
       assert.deepEqual(folders, ids.slice(1).sort());
       assert.ok(
@@ -657,6 +1005,57 @@ describe('Randomize election in public mode (stub federal)', () => {
       await access(outside);
     } finally {
       await dirs.remove();
+    }
+  });
+
+  it('a refused form costs nothing; Randomize and New election share the limits', async () => {
+    const cfg = fixtureConfig();
+    const world = stubWorld({ rpId: cfg.web.production.rpId });
+    const clock = testClock(NOW);
+    const t = await startTestSim({
+      mode: 'public',
+      cfg: world.cfg,
+      fetch: world.fetch,
+      tierBaseUrl: (id) => `http://stub.invalid/${id}`,
+      bootstrap: { admin: async () => 'AAAA-BBBB-CCCC', registrar: async () => 'AAAA-BBBB-CCCC' },
+      now: clock.now,
+      random: () => 0.5,
+      followTimeoutMs: 300,
+    });
+    try {
+      for (let i = 0; i < 6; i++) {
+        const res = await publicRequest(t, {
+          method: 'POST',
+          path: '/sim/elections',
+          body: { ...FORM, title: '' },
+        });
+        assert.equal(res.statusCode, 400);
+      }
+      // randomizePerClient is 4 an hour: two of each kind, then a 429 for either.
+      for (const path of ['/sim/elections', '/sim/randomize', '/sim/elections', '/sim/randomize']) {
+        const res = await publicRequest(t, {
+          method: 'POST',
+          path,
+          body: path === '/sim/elections' ? FORM : {},
+        });
+        assert.equal(res.statusCode, 202, `${path}: ${res.body}`);
+        // The deployed site parses Randomize's answer as the v4 job view.
+        if (path === '/sim/randomize')
+          assert.equal(SimJobViewSchema.parse(res.json()).kind, 'randomize');
+        await t.sim.idle();
+        clock.advance(1000);
+      }
+      for (const path of ['/sim/elections', '/sim/randomize']) {
+        const res = await publicRequest(t, {
+          method: 'POST',
+          path,
+          body: path === '/sim/elections' ? FORM : {},
+        });
+        assert.equal(res.statusCode, 429, path);
+        assert.equal(res.json().error, 'rate_limited');
+      }
+    } finally {
+      await t.close();
     }
   });
 

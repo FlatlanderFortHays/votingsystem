@@ -224,7 +224,7 @@ export function CheckVotePage() {
             </div>
           </section>
           <p>
-            <Link to={PAGE_PATHS['vote-sign-in']}>Back to your elections</Link>
+            <Link to={PAGE_PATHS.vote}>Back to your elections</Link>
           </p>
         </>
       )}

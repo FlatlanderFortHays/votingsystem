@@ -27,6 +27,8 @@ import {
   TrackingCodeDisplaySchema,
   VOTING_KEY_TITLE_MAX,
   VOTING_KEY_USER_NAME_PREFIX,
+  votingKeyUserName,
+  type ElectionManifest,
   VotingKeyOptionsRequestSchema,
   VotingKeyOptionsResponseSchema,
   VotingKeyVerifyRequestSchema,
@@ -112,6 +114,24 @@ describe('constants', () => {
     bad(TrackingCodeDisplaySchema, `${TRACKING}-7KQ2`); // 14 groups
     bad(TrackingCodeDisplaySchema, TRACKING.replace('7KQ2', 'OKQ2')); // O is not Crockford
     bad(TrackingCodeDisplaySchema, TRACKING.replace('7KQ2', 'UKQ2'));
+  });
+});
+
+describe('votingKeyUserName (review F3)', () => {
+  const base = { electionId: 'e', title: 'Demo' } as const;
+  test('version 2: only the year, never the free election name', () => {
+    const m = { ...base, version: 2, year: 2027, title: 'URGENT call 555-0100' };
+    assert.equal(votingKeyUserName(m as unknown as ElectionManifest), 'Vote key · 2027 election');
+  });
+  test('version 1: the template title, cut by code points (no lone surrogate)', () => {
+    const title = `a${'\u{1F600}'.repeat(60)}`;
+    const name = votingKeyUserName({ ...base, version: 1, title } as unknown as ElectionManifest);
+    assert.equal([...name].length, [...VOTING_KEY_USER_NAME_PREFIX].length + VOTING_KEY_TITLE_MAX);
+    assert.equal(name.isWellFormed(), true);
+    assert.equal(
+      votingKeyUserName({ ...base, version: 1 } as unknown as ElectionManifest),
+      'Vote key · Demo',
+    );
   });
 });
 

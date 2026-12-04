@@ -1,4 +1,5 @@
 // 0300_fingerprints: federal holds no PII, only keyed fingerprints and append-only flags.
+// 0304 (Phase 5a): every fingerprint has its registration year; matching is per year.
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -22,11 +23,16 @@ describe('federal schema (0300)', { skip: underHarness() ? false : 'run through 
   let app: Pool;
   let owner: pg.Client;
 
-  const fingerprint = (stateId: string, statewideId: string, fp: Uint8Array = randomBytes(32)) =>
+  const fingerprint = (
+    stateId: string,
+    statewideId: string,
+    fp: Uint8Array = randomBytes(32),
+    year: number | null = 2026,
+  ) =>
     app.query(
-      `INSERT INTO fingerprints (state_id, statewide_id, fp, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $4)`,
-      [stateId, statewideId, fp, T0],
+      `INSERT INTO fingerprints (state_id, statewide_id, fp, created_at, updated_at, registration_year)
+       VALUES ($1, $2, $3, $4, $4, $5)`,
+      [stateId, statewideId, fp, T0, year],
     );
   const flag = (stateId: string, statewideId: string, matched: string) =>
     app.query(
@@ -91,6 +97,7 @@ describe('federal schema (0300)', { skip: underHarness() ? false : 'run through 
       'UPDATE fingerprints SET fp = fp',
       "UPDATE fingerprints SET state_id = 'x'",
       'UPDATE fingerprints SET statewide_id = statewide_id',
+      'UPDATE fingerprints SET registration_year = 2027',
       "UPDATE fingerprint_flags SET matched_state_id = 'x'",
       'DELETE FROM fingerprints',
       'DELETE FROM fingerprint_flags',
@@ -115,13 +122,23 @@ describe('federal schema (0300)', { skip: underHarness() ? false : 'run through 
     await expectCode(fingerprint('aurora', 'not-an-id'), '23514');
     await expectCode(
       app.query(
-        `INSERT INTO fingerprints (state_id, statewide_id, fp, status, created_at, updated_at)
-         VALUES ('aurora', '0000-0000-0000-0004', $1, 'maybe', $2, $2)`,
+        `INSERT INTO fingerprints (state_id, statewide_id, fp, status, created_at, updated_at,
+           registration_year) VALUES ('aurora', '0000-0000-0000-0004', $1, 'maybe', $2, $2, 2026)`,
         [randomBytes(32), T0],
       ),
       '23514',
     );
     await expectCode(fingerprint('aurora', '0000-0000-0000-0001'), '23505');
+    // 0304: the year is required and bounded; the same fp in another year is another row.
+    await expectCode(fingerprint('aurora', '0000-0000-0000-0005', randomBytes(32), null), '23502');
+    await expectCode(fingerprint('aurora', '0000-0000-0000-0005', randomBytes(32), 1999), '23514');
+    const fp = randomBytes(32);
+    await fingerprint('aurora', '0000-0000-0000-0006', fp, 2026);
+    await fingerprint('aurora', '0000-0000-0000-0007', fp, 2027);
+    const idx = await owner.query<{ indexdef: string }>(
+      "SELECT indexdef FROM pg_indexes WHERE indexname = 'fingerprints_by_year_fp'",
+    );
+    assert.match(idx.rows[0]?.indexdef ?? '', /\(registration_year, fp\)/);
     await expectCode(flag('aurora', '0000-0000-0000-0009', 'borealis'), '23503');
     await expectCode(flag('aurora', '0000-0000-0000-0001', 'borealis'), '23505');
     // One pinned K_states key check, 32 bytes.

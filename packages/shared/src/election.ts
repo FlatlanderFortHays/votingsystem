@@ -2,6 +2,7 @@
 // election API, and each tier's own view of an election. Browser-safe (zod only).
 import { z } from 'zod';
 import { TrusteePublicKeySchema } from './ballot.js';
+import { ElectionTitleSchema, OptionLabelRefSchema } from './labels.js';
 import { SignedManifestSchema } from './manifest.js';
 import { MAX_OPTION_REFS, OptionRefSchema } from './template.js';
 import {
@@ -79,7 +80,7 @@ export const ElectionListSchema = z.strictObject({
 export const ElectionDetailSchema = z
   .strictObject({
     electionId: ElectionIdSchema,
-    title: z.string().min(1).max(120),
+    title: z.string().min(1).max(120), // the election's own name (Phase 5a), else the template's
     // Federal's record of the create request's choice of optional options (template order).
     // Unsigned: verifiers use matchTemplateContests on the signed manifest instead.
     includeOptional: z.array(OptionRefSchema).max(MAX_OPTION_REFS),
@@ -107,6 +108,10 @@ export const CreateElectionRequestSchema = z
   .strictObject({
     electionId: ElectionIdSchema, // required since 4a (no default id in config)
     includeOptional: z.array(OptionRefSchema).max(MAX_OPTION_REFS).default([]),
+    // Phase 5a: the election's name and team names (free text, labels.ts). Absent: the template's
+    // title and labels (requests from before 5a keep working).
+    title: ElectionTitleSchema.optional(),
+    optionLabels: z.array(OptionLabelRefSchema).max(MAX_OPTION_REFS).optional(),
   })
   .superRefine((b, ctx) => {
     const seen = new Set<string>();
@@ -116,6 +121,14 @@ export const CreateElectionRequestSchema = z
         ctx.addIssue({ code: 'custom', path: ['includeOptional', i], message: `duplicate ${k}` });
       }
       seen.add(k);
+    });
+    const labelled = new Set<string>();
+    b.optionLabels?.forEach((r, i) => {
+      const k = `${r.contestId}/${r.optionId}`;
+      if (labelled.has(k)) {
+        ctx.addIssue({ code: 'custom', path: ['optionLabels', i], message: `duplicate ${k}` });
+      }
+      labelled.add(k);
     });
   });
 export const FinalizeManifestRequestSchema = z

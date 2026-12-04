@@ -6,6 +6,7 @@ import {
   PrincipalRoleSchema,
 } from './auth.js';
 import { DecryptionShareSchema } from './ballot.js';
+import { SignedDemoYearRecordSchema } from './demo-year.js';
 import { SignedElectionRecordSchema } from './election.js';
 import { SignedManifestSchema } from './manifest.js';
 import {
@@ -37,6 +38,7 @@ export const BOARD_ENTRY_TYPES = [
   'decryption_share',
   'result',
   'alias_links_deleted',
+  'demo_year',
 ] as const;
 export const BoardEntryTypeSchema = z.enum(BOARD_ENTRY_TYPES);
 export type BoardEntryType = z.infer<typeof BoardEntryTypeSchema>;
@@ -128,6 +130,9 @@ export const BoardBodySchemas = {
     deleted: CountSchema,
     at: IsoTimestampSchema,
   }),
+  // Phase 5a: federal's signed "Start next year" record, appended word for word by every tier that
+  // verified and applied it (federal too, when it signs one).
+  demo_year: SignedDemoYearRecordSchema,
 } as const satisfies Record<BoardEntryType, z.ZodType>;
 
 export type BoardBody<T extends BoardEntryType> = z.infer<(typeof BoardBodySchemas)[T]>;
@@ -157,6 +162,7 @@ export const BoardEntryWireSchema = z.discriminatedUnion('entryType', [
   wireEntry('decryption_share'),
   wireEntry('result'),
   wireEntry('alias_links_deleted'),
+  wireEntry('demo_year'),
 ]);
 export type BoardEntryWire = z.infer<typeof BoardEntryWireSchema>;
 

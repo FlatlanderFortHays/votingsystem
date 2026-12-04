@@ -8,6 +8,7 @@ import {
   type ElectionDetail,
   type ElectionRecord,
   type JurisdictionsConfig,
+  type OptionLabelRef,
   type SignedElectionRecord,
   type SignedManifest,
   type TierElectionStatus,
@@ -63,10 +64,18 @@ export interface ElectionFixture {
   tierStatus(tierId: string, recs: SignedElectionRecord[]): TierElectionStatus;
 }
 
+/** Phase 5a: a version 2 manifest (year, the election's name, team names) when `year` is set. */
+export interface FixtureOptions {
+  year?: number;
+  title?: string;
+  optionLabels?: OptionLabelRef[];
+}
+
 export function electionFixture(
   cfg: JurisdictionsConfig,
   federal: TaggedSigner,
   electionId: string,
+  opts: FixtureOptions = {},
 ): ElectionFixture {
   const trusteeKeys = listTrustees(cfg).map((t) => generateTrusteeKey(electionId, t.id).json);
   const manifest = buildManifest(cfg, {
@@ -74,6 +83,9 @@ export function electionFixture(
     opensAt: OPENS,
     closesAt: CLOSES,
     trustees: trusteeKeys,
+    ...(opts.year === undefined
+      ? {}
+      : { year: opts.year, title: opts.title, optionLabels: opts.optionLabels }),
   });
   const signedManifest = signManifest(manifest, federal);
   const mHash = manifestHash(manifest);
@@ -101,7 +113,7 @@ export function electionFixture(
     const last = recs[recs.length - 1]!.record;
     return ElectionDetailSchema.parse({
       electionId,
-      title: cfg.ballotTemplate.title,
+      title: manifest.title,
       includeOptional: [],
       state: last.to,
       createdAt: recs[0]!.record.at,

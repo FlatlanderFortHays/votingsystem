@@ -26,7 +26,13 @@ import { loadStatesFpKey } from './states-key.js';
 
 export { DMV_NO_MATCH_LIMIT } from './dmv-guard.js';
 export { REGISTRY_LOCK_KEY } from './events.js';
-export { computeFingerprint, fingerprintPreimage, statesKeyCheck } from './fingerprint.js';
+export {
+  computeFingerprint,
+  FP_TAG,
+  FP_TAG_V2,
+  fingerprintPreimage,
+  statesKeyCheck,
+} from './fingerprint.js';
 export { seedDmvRecords, stateAfterMigrations } from './seed.js';
 export { loadStatesFpKey } from './states-key.js';
 export { newStatewideId } from './statewide-id.js';

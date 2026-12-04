@@ -1,15 +1,22 @@
 // The authoritative state registry (DESIGN 5 steps 4-5, spec 1.2, 11.5). The state re-checks the
 // DMV (it does not trust the county), dedups within the state, assigns a random statewide id and
 // asks federal whether the keyed fingerprint is held elsewhere. PII stays here; federal only ever
-// gets {stateId, statewideId, fp}.
+// gets {stateId, statewideId, fp, registrationYear}. Phase 5a: the registry is per year. A
+// licence number is unique per year (a renewal next year is a new registration with a new random
+// statewide id), same-name-and-dob review is per year, and the fingerprint carries the year. A
+// registration for a year after this state's current year is refused as retryable (503
+// year_not_current: the state has not applied federal's year record yet); one for a passed year is
+// rejected (registration_year_passed) without asking the DMV.
 import { bytesToB64u } from '@vs/crypto/ledger';
 import {
+  HttpError,
   withTransaction,
   type PeerClient,
   type PoolClient,
   type Queryable,
   type TierContext,
 } from '@vs/server-core';
+import { readCurrentYear } from '@vs/server-core/lifecycle';
 import {
   FingerprintResponseSchema,
   nameKey,
@@ -36,6 +43,7 @@ export interface RegistrationSummary {
   status: RegistrationStatus;
   reason: ReviewReason | null;
   fp: Uint8Array;
+  registrationYear: number;
 }
 
 interface RegistrationRow {
@@ -45,9 +53,11 @@ interface RegistrationRow {
   status: RegistrationStatus;
   review_reason: ReviewReason | null;
   fp: Buffer;
+  registration_year: number;
 }
 
-const SUMMARY_COLUMNS = 'statewide_id, county_id, application_id, status, review_reason, fp';
+const SUMMARY_COLUMNS =
+  'statewide_id, county_id, application_id, status, review_reason, fp, registration_year';
 
 function toSummary(row: RegistrationRow): RegistrationSummary {
   return {
@@ -57,6 +67,7 @@ function toSummary(row: RegistrationRow): RegistrationSummary {
     status: row.status,
     reason: row.review_reason,
     fp: Uint8Array.from(row.fp),
+    registrationYear: row.registration_year,
   };
 }
 
@@ -111,21 +122,26 @@ async function storeRegistration(deps: RegistryDeps, req: RegistryRequest): Prom
     if (existing !== null) return { kind: 'stored', registration: existing };
 
     const id = req.identity;
-    const licence = await client.query('SELECT 1 FROM registrations WHERE licence_number = $1', [
-      id.licenceNumber,
-    ]);
+    const year = req.registrationYear;
+    // One registration per licence number and year (a renewal next year is allowed).
+    const licence = await client.query(
+      'SELECT 1 FROM registrations WHERE licence_number = $1 AND registration_year = $2',
+      [id.licenceNumber, year],
+    );
     if ((licence.rowCount ?? 0) > 0) return { kind: 'rejected' };
 
     const key = nameKey(id.givenName, id.familyName);
     const sameNameDob = await client.query(
-      'SELECT 1 FROM registrations WHERE name_key = $1 AND date_of_birth = $2::date LIMIT 1',
-      [key, id.dateOfBirth],
+      `SELECT 1 FROM registrations
+        WHERE registration_year = $3 AND name_key = $1 AND date_of_birth = $2::date LIMIT 1`,
+      [key, id.dateOfBirth, year],
     );
     const status: RegistrationStatus =
       (sameNameDob.rowCount ?? 0) > 0 ? 'pending_review' : 'pending_federal';
     const reason: ReviewReason | null = status === 'pending_review' ? 'same_name_and_dob' : null;
 
-    // 80 random bits make a clash practically impossible; retry once anyway.
+    // A new random statewide id every year. 80 random bits make a clash practically impossible;
+    // retry once anyway.
     let statewideId = newStatewideId();
     if (await statewideIdTaken(client, statewideId)) {
       statewideId = newStatewideId();
@@ -133,13 +149,14 @@ async function storeRegistration(deps: RegistryDeps, req: RegistryRequest): Prom
         throw new Error('could not allocate a statewide id');
       }
     }
-    const fp = computeFingerprint(statesKey, id);
+    const fp = computeFingerprint(statesKey, id, year);
     const now = ctx.now();
     await client.query(
       `INSERT INTO registrations (statewide_id, county_id, application_id, given_name, family_name,
          date_of_birth, address_line1, city, postal_code, licence_number, ssn4, name_key, fp, status,
-         review_reason, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6::date, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)`,
+         review_reason, created_at, updated_at, registration_year)
+       VALUES ($1, $2, $3, $4, $5, $6::date, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16,
+         $17)`,
       [
         statewideId,
         req.countyId,
@@ -157,6 +174,7 @@ async function storeRegistration(deps: RegistryDeps, req: RegistryRequest): Prom
         status,
         reason,
         now,
+        year,
       ],
     );
     await appendRegistryEvent(client, {
@@ -176,6 +194,7 @@ async function storeRegistration(deps: RegistryDeps, req: RegistryRequest): Prom
         status,
         reason,
         fp,
+        registrationYear: year,
       },
     };
   });
@@ -187,7 +206,7 @@ async function storeRegistration(deps: RegistryDeps, req: RegistryRequest): Prom
  */
 export async function sendFingerprint(
   deps: RegistryDeps,
-  reg: Pick<RegistrationSummary, 'statewideId' | 'fp'>,
+  reg: Pick<RegistrationSummary, 'statewideId' | 'fp' | 'registrationYear'>,
 ): Promise<'clear' | 'duplicate' | 'unreachable' | 'failed'> {
   const { ctx, peers } = deps;
   const result = await peers.call(ctx.jurisdictions.federal.id, {
@@ -198,6 +217,7 @@ export async function sendFingerprint(
       statewideId: reg.statewideId,
       fp: bytesToB64u(reg.fp),
       keyCheck: bytesToB64u(statesKeyCheck(deps.statesKey)),
+      registrationYear: reg.registrationYear,
     },
     schema: FingerprintResponseSchema,
   });
@@ -287,6 +307,30 @@ export async function submitToRegistry(
   deps: RegistryDeps,
   req: RegistryRequest,
 ): Promise<RegistryResponse> {
+  // 0. The year (Phase 5a). A future year: this state has not applied federal's year record yet
+  // (the county keeps the application approved and its loop re-submits). A passed year: rejected,
+  // no DMV call, nothing stored, unless this very application was already stored (a re-send:
+  // answered as stored, as below).
+  const current = await readCurrentYear(deps.ctx.pool, deps.ctx);
+  if (req.registrationYear > current) {
+    throw new HttpError(
+      503,
+      'year_not_current',
+      `this state has not reached ${req.registrationYear} yet (it is in ${current}); try again`,
+    );
+  }
+  if (req.registrationYear < current) {
+    const stored = await findRegistration(deps.ctx.pool, req.countyId, req.applicationId);
+    if (stored !== null && stored.registrationYear === req.registrationYear) {
+      return toRegistryResponse(stored);
+    }
+    return {
+      applicationId: req.applicationId,
+      status: 'rejected',
+      statewideId: null,
+      reason: 'registration_year_passed',
+    };
+  }
   // 1. The DMV, outside any transaction. No records at all is a fault (503), never a verdict.
   const dmv = await dmvCheck(deps.ctx.pool, req.countyId, req.identity);
   if (dmv === 'unavailable') throw dmvUnavailable(deps.ctx, req.countyId);

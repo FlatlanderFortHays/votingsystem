@@ -181,6 +181,8 @@ export async function startElectionsRig(
     reconciler: null,
     logger: false,
     extensions: [createFederalElectionExtension(ctx, { auth: fakeAuth(tier.id) })],
+    env,
+    now: () => new Date(clock.ms),
   });
   await app.ready();
   const db = new pg.Client({ connectionString: superuserUrlFor(testDb('federal').database) });

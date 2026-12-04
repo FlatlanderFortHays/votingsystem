@@ -15,6 +15,10 @@ const ALLOWED = new Set([
   'db/test/default-config.test.ts',
   'web/test/map-data.test.ts',
   'packages/server-core/test/env.test.ts',
+  // Phase 5a: the live ballot's team names and title must fit the label bounds, and the election
+  // form is drawn from the live ballot's headline contest (spec 3.2, 3.9).
+  'packages/shared/test/labels.test.ts',
+  'packages/shared/test/sim-form.test.ts',
   SELF,
 ]);
 const TEST_SOURCE_RE = /(^|\/)test\/.*\.ts$/;

@@ -35,6 +35,8 @@ import {
   includedOptionsText,
   isoToLocalInput,
   localInputToIso,
+  manifestCheckText,
+  manifestFacts,
   optionalOptionChoices,
   parseTrusteeKeyFile,
   recordRows,
@@ -43,6 +45,7 @@ import {
   tierRow,
   tierRowGroups,
   trusteeName,
+  trusteeProofRows,
   verifyFederalDetail,
   type FederalVerification,
   type TierRow,
@@ -604,5 +607,83 @@ describe('shortHash', () => {
     assert.equal(shortHash('abcdefghijklmnopqrstuvwxyz'), 'abcd-efgh-ijkl');
     assert.equal(shortHash(mHash).length, 14);
     assert.equal(shortHash(null), '–');
+  });
+});
+
+// ---- Phase 5a: the election's name, year and team names, verified in the browser ----
+
+describe('manifest facts and trustee proofs (Phase 5a)', () => {
+  const v2 = buildManifest(cfg, {
+    electionId: ELECTION,
+    opensAt: OPENS,
+    closesAt: CLOSES,
+    trustees: trusteeKeys,
+    year: 2027,
+    title: 'Spring <script>',
+    optionLabels: [
+      { contestId: 'president', optionId: 'rivers', label: 'Blue' },
+      { contestId: 'president', optionId: 'summit', label: 'Réd' },
+    ],
+  });
+
+  it('reads the name, year and headline teams of a version 2 manifest', () => {
+    const facts = manifestFacts(v2);
+    assert.equal(facts.version, 2);
+    assert.equal(facts.title, 'Spring <script>');
+    assert.equal(facts.year, 2027);
+    assert.equal(facts.headline, 'President');
+    assert.deepEqual(
+      facts.teams.slice(0, 3).map((t) => t.label),
+      ['Blue', 'Réd', 'Casey Meadow'],
+    );
+    assert.match(manifestCheckText(facts), /^Version 2: .* Year 2027\.$/);
+  });
+
+  it('treats a version 1 manifest as a 2026 election with the template names', () => {
+    const facts = manifestFacts(manifest);
+    assert.deepEqual([facts.version, facts.year, facts.title], [1, 2026, cfg.ballotTemplate.title]);
+    assert.match(manifestCheckText(facts), /counts as a 2026 election/);
+  });
+
+  it('verifies a version 2 manifest with renamed teams against the pinned key', () => {
+    const signed = signManifest(v2, federal);
+    const v = verifyFederalDetail(
+      cfg,
+      detailWith(
+        records(3).map((r) => r),
+        signed,
+      ),
+    );
+    // The records name the version 1 manifest's hash, so the chain is refused, but the manifest
+    // itself (signature, structure, label bounds) verifies.
+    assert.equal(v.manifest?.ok, true);
+    // A forged signature on the same manifest is refused.
+    const forged = verifyFederalDetail(cfg, detailWith(records(2), signManifest(v2, otherSigner)));
+    assert.equal(forged.manifest?.ok, false);
+  });
+
+  it("checks each trustee's proof of knowledge in the browser", () => {
+    const detail = detailWith(records(2), null);
+    const rows = trusteeProofRows(cfg, detail);
+    assert.equal(rows.length, trusteeIds.length);
+    assert.ok(rows.every((r) => r.uploaded && r.proofOk));
+    // A key generated for another election does not verify for this one.
+    const otherKey = generateTrusteeKey('another-election', trusteeIds[0]!).json;
+    const swapped = {
+      ...detail,
+      trustees: detail.trustees.map((t, i) => (i === 0 ? { ...t, key: otherKey } : t)),
+    };
+    const bad = trusteeProofRows(cfg, swapped);
+    assert.deepEqual([bad[0]?.uploaded, bad[0]?.proofOk], [true, false]);
+    const missing = {
+      ...detail,
+      trustees: detail.trustees.map((t, i) =>
+        i === 1 ? { ...t, key: null, uploadedAt: null } : t,
+      ),
+    };
+    assert.deepEqual(
+      [trusteeProofRows(cfg, missing)[1]?.uploaded, trusteeProofRows(cfg, missing)[1]?.proofOk],
+      [false, false],
+    );
   });
 });

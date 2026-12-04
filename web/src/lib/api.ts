@@ -3,7 +3,9 @@
 // schema; every non-2xx becomes an ApiError. Nothing here logs request or response data.
 import {
   ApplicationCreatedSchema,
+  ApplicationRegistrationViewSchema,
   ApplicationStatusViewSchema,
+  DemoYearStatusSchema,
   ElectionDetailSchema,
   ElectionListSchema,
   LoginOptionsResponseSchema,
@@ -17,11 +19,14 @@ import {
   SessionViewSchema,
   TierCountsSchema,
   TierElectionStatusSchema,
+  VoterRegistrationsViewSchema,
   VoterRegistrationViewSchema,
   type ApplicationCreated,
+  type ApplicationRegistrationView,
   type ApplicationStatusView,
   type AuthenticationResponseJson,
   type CreateElectionRequestInput,
+  type DemoYearStatus,
   type ElectionDetail,
   type ElectionList,
   type FinalizeManifestRequest,
@@ -41,6 +46,7 @@ import {
   type TierCounts,
   type TierElectionStatus,
   type TrusteePublicKeyWire,
+  type VoterRegistrationsView,
   type VoterRegistrationView,
 } from '@vs/shared';
 import { tierBaseUrl, type ApiTarget } from './tiers.js';
@@ -172,12 +178,42 @@ export function createApiClient(options: ApiClientOptions) {
 
   return {
     // ---- applicant (public) ----
+    /**
+     * POST /applications. `registrationYear` (Phase 5a) is the year the page registers for; left
+     * out, the county uses its own current year (what the site before 5a sent).
+     */
+    apply(
+      countyId: string,
+      identity: IdentityInput,
+      registrationYear?: number,
+    ): Promise<ApplicationCreated> {
+      const body: Record<string, unknown> = { countyId, identity };
+      if (registrationYear !== undefined) body.registrationYear = registrationYear;
+      return county(countyId, '/applications', { method: 'POST', body }, ApplicationCreatedSchema);
+    },
+    /** POST /applications for the county's current year (the same as apply without a year). */
     submitApplication(countyId: string, identity: IdentityInput): Promise<ApplicationCreated> {
       return county(
         countyId,
         '/applications',
         { method: 'POST', body: { countyId, identity } },
         ApplicationCreatedSchema,
+      );
+    },
+    /**
+     * GET /applications/:id/registration (Phase 5a): the status with the registration year and
+     * whether a renewal kept an existing passkey. The status token goes as a Bearer header only.
+     */
+    applicationRegistration(
+      countyId: string,
+      applicationId: string,
+      statusToken: string,
+    ): Promise<ApplicationRegistrationView> {
+      return county(
+        countyId,
+        `/applications/${id(applicationId)}/registration`,
+        { method: 'GET', token: statusToken },
+        ApplicationRegistrationViewSchema,
       );
     },
     applicationStatus(
@@ -264,6 +300,16 @@ export function createApiClient(options: ApiClientOptions) {
       );
     },
 
+    /** GET /voter/registrations (Phase 5a): this voter's registrations, newest year first. */
+    voterRegistrations(countyId: string, token: string): Promise<VoterRegistrationsView> {
+      return county(
+        countyId,
+        '/voter/registrations',
+        { method: 'GET', token },
+        VoterRegistrationsViewSchema,
+      );
+    },
+
     // ---- registrar ----
     registrarQueue(countyId: string, token: string): Promise<RegistrarQueue> {
       return county(countyId, '/registrar/queue', { method: 'GET', token }, RegistrarQueueSchema);
@@ -330,13 +376,22 @@ export function createApiClient(options: ApiClientOptions) {
         ElectionDetailSchema,
       );
     },
-    /** POST /elections: `{ electionId, includeOptional }` (DESIGN 7 step 1). */
+    /** POST /elections: `{ electionId, includeOptional, title?, optionLabels? }` (DESIGN 7 step 1). */
     createElection(token: string, request: CreateElectionRequestInput): Promise<ElectionDetail> {
       const body: Record<string, unknown> = { electionId: request.electionId };
       if (request.includeOptional !== undefined) {
         body.includeOptional = request.includeOptional.map((r) => ({
           contestId: r.contestId,
           optionId: r.optionId,
+        }));
+      }
+      // Phase 5a: the election's name and team names (left out: the template's).
+      if (request.title !== undefined) body.title = request.title;
+      if (request.optionLabels !== undefined) {
+        body.optionLabels = request.optionLabels.map((r) => ({
+          contestId: r.contestId,
+          optionId: r.optionId,
+          label: r.label,
         }));
       }
       return county(FEDERAL, '/elections', { method: 'POST', body, token }, ElectionDetailSchema);
@@ -402,6 +457,15 @@ export function createApiClient(options: ApiClientOptions) {
         { method: 'GET' },
         TierElectionStatusSchema,
       );
+    },
+
+    // ---- every tier: the demo year (Phase 5a) ----
+    /**
+     * GET /demo-year: this tier's own view of the year and federal's signed records it stored.
+     * Unverified here: lib/demo-year.ts checks the records against the pinned federal key.
+     */
+    demoYear(tierId: string): Promise<DemoYearStatus> {
+      return county(tierId, '/demo-year', { method: 'GET' }, DemoYearStatusSchema);
     },
 
     // ---- every tier: public counts (DESIGN 11.4, 14) ----
