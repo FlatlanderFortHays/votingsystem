@@ -1445,7 +1445,7 @@ closed stays missing there, and the reconciler reports it, until the voter opens
 again.
 
 ### 11.4 Cheating flags (built in Phase 5b)
-The map marks a county **flagged for cheating** (a red dashed outline, with the reason and the
+The map marks a county **flagged for cheating** (a dashed outline, with the reason and the
 evidence) when either check fails. Both are computed **in the browser** from public data only
 (`web/src/lib/flags.ts`, node tests), so anyone can recompute them. The election's page reads,
 while it is visible, every tier's `GET /counts?election=` and `GET /reconcile/summary?election=`
@@ -1487,8 +1487,8 @@ in parallel, every 10 s while voting is open and every 30 s after (`use-election
      unreachable peer for more than 5 minutes, and the overflow count. Before any alert arrives:
      "Waiting for the reconcilers' alerts (they record what they find within about 50 seconds)."
 
-On the page (§15): a red dashed outline over each flagged county on the map (`--map-flag` with a
-halo, so it reads over every fill in both themes), a legend entry "Red dashed outline: flagged for
+On the page (§15): a dashed outline over each flagged county on the map (`--map-flag` with a
+halo, so it reads over every fill in both themes), a legend entry "Dashed outline: flagged for
 cheating", a "Cheating flag" column in the map's table, ", flagged for cheating: <short reasons>"
 in each flagged county's text, and the **Cheating checks** section listing each flagged county
 with its flags, reasons and evidence, the counties that differ right now, and those that could not
@@ -2259,7 +2259,7 @@ untrusted free text: rendered only as text, never in a URL or an interpreted att
        databases don't match" with the odd tier and the evidence list, then "Differ right now"
        (while open, a difference still inside the grace) and "Not fully checked"; the note
        "Computed in your browser from public data: each database's ballot and roster counts and
-       its reconcile snapshot". The turnout map above carries the flags' red outlines;
+       its reconcile snapshot". The turnout map above carries the flags' outlines;
      - **Simulate cheating** (OPEN or CLOSED, before the count; off with a note when the simulator
        has no cheat callback, the election already has 10 cheats, or a job runs): a radio group of
        the three methods (A county stuffs ballots, A county tosses ballots, A state edits stored
@@ -2351,14 +2351,19 @@ won (41 of 80 ballots)", "tie between …", "withheld: no two databases agree"),
 names each team with its verified name, plus Tie, Withheld and "No result yet" / "No ballots" when
 they occur. The table adds a column per team. Both maps carry the cheating flags (`withFlags` in
 `lib/map.ts`, §11.4): a `<g aria-hidden="true">` overlay drawn after the fills, per flagged county a
-halo stroke (`--map-flag-halo`) under a red dashed line (`--map-flag`), a legend item with an
-outlined swatch "Red dashed outline: flagged for cheating", a "Cheating flag" table column, and the
+halo stroke (`--map-flag-halo`) under a dashed line (`--map-flag`: near-black in the light theme,
+near-white in the dark, never red, so it shows on Team B's red), a legend item with an outlined
+swatch "Dashed outline: flagged for cheating", a "Cheating flag" table column, and the
 flag's short reasons in the county's text. The CSP's `style-src 'self'` means colours come only
 from CSS classes (`.map-fill-team-1` … `.map-fill-team-4`, `.map-fill-tie`, `.map-fill-withheld`,
-`.map-flag-halo`, `.map-flag-line`), never inline styles. The tokens (light / dark): team 1
-`#9ecae1` / `#1f4e79`, team 2 `#fdd49e` / `#7a4a0a`, team 3 `#a1d99b` / `#1e5a33`, team 4
-`#d9d9d9` / `#3d4450`, tie `#d4b9da` / `#4b3a63`, withheld `#bdbdbd` / `#4a4a4a`, flag `#a50f15` /
-`#ff9494`, flag halo `#ffffff` / `#14171c`. A test (`web/test/styles.test.ts`) checks in both
+`.map-flag-halo`, `.map-flag-line`), never inline styles. The colours follow US election maps
+(Patrick, 2026-12-04): Team A blue, Team B red, Team C gold (the usual third-party colour), ties
+purple (split between red and blue). The tokens (light / dark): team 1 (blue) `#7fb2db` /
+`#163a5e`, team 2 (red) `#f19090` / `#741d24`, team 3 (gold) `#f5cd47` / `#73590f`, team 4
+`#d9d9d9` / `#3d4450`, tie `#ecdcf3` / `#634f84`, withheld `#bdbdbd` / `#4a4a4a`, flag `#15181d` /
+`#f2f4f7`, flag halo `#ffffff` / `#14171c`. Blue and the tie purple also differ in lightness, so
+blue, red, gold and tie stay apart under simulated deuteranopia and protanopia (CIELAB ΔE at
+least 13 for every pair, checked when the colours were chosen). A test (`web/test/styles.test.ts`) checks in both
 themes that the flag line or its halo contrasts at least 3:1 with every fill, the flag with its
 halo, `--map-edge` with every team, tie and withheld fill, and that the team and tie fills are
 distinct.

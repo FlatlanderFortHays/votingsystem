@@ -3,7 +3,7 @@
 // external requests; colours come from CSS classes only (the site's CSP allows no inline styles).
 // Every configured county is focusable with an aria-label; Enter, Space or a click selects it. A
 // data table with the same numbers is the accessible alternative, and lists counties that have no
-// shape (the test fixture's fictional ones). Phase 5b: counties flagged for cheating get a red
+// shape (the test fixture's fictional ones). Phase 5b: counties flagged for cheating get a
 // dashed outline over a halo, drawn above the fills; the legend explains it and each flagged
 // county's text and table row say why (never the outline alone).
 import { useId, useMemo, useState, type KeyboardEvent } from 'react';

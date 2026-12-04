@@ -60,7 +60,7 @@ export function CheatingChecks({
               <p>
                 <span className="badge badge-tier-mismatch">{flagged.length} flagged</span>{' '}
                 {flagged.length === 1 ? 'One county is' : `${flagged.length} counties are`} flagged
-                for cheating (a red dashed outline on the map).
+                for cheating (a dashed outline on the map).
               </p>
               <ul className="plain-list flag-list">
                 {flagged.map((f) => (

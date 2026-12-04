@@ -53,14 +53,18 @@
   --map-not-known: #b9c7da;
   --map-unreachable: #7a6f8f;
   /* Phase 5b: the winner map (one fill per team in ballot order, ties, withheld counties) and the
-     cheating flag's red dashed outline over a halo that keeps it visible on any fill. */
-  --map-team-1: #9ecae1;
-  --map-team-2: #fdd49e;
-  --map-team-3: #a1d99b;
+     cheating flag's dashed outline over a halo that keeps it visible on any fill. US election-map
+     colours (Patrick, 2026-12-04): Team A blue, Team B red, Team C gold (third party /
+     independent), ties purple (split between red and blue). Blue and the tie purple differ in
+     lightness too, so they stay apart with red-green colour blindness. The flag is near-black
+     (near-white in dark), not red, so it shows on a red county. */
+  --map-team-1: #7fb2db;
+  --map-team-2: #f19090;
+  --map-team-3: #f5cd47;
   --map-team-4: #d9d9d9;
-  --map-tie: #d4b9da;
+  --map-tie: #ecdcf3;
   --map-withheld: #bdbdbd;
-  --map-flag: #a50f15;
+  --map-flag: #15181d;
   --map-flag-halo: #ffffff;
   --mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
 }
@@ -106,13 +110,13 @@
     --map-mismatch: #c2473e;
     --map-not-known: #4a5a72;
     --map-unreachable: #6d6386;
-    --map-team-1: #1f4e79;
-    --map-team-2: #7a4a0a;
-    --map-team-3: #1e5a33;
+    --map-team-1: #163a5e;
+    --map-team-2: #741d24;
+    --map-team-3: #73590f;
     --map-team-4: #3d4450;
-    --map-tie: #4b3a63;
+    --map-tie: #634f84;
     --map-withheld: #4a4a4a;
-    --map-flag: #ff9494;
+    --map-flag: #f2f4f7;
     --map-flag-halo: #14171c;
   }
 }

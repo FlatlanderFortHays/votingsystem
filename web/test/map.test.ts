@@ -448,7 +448,7 @@ describe('withFlags', () => {
     );
     assert.equal(c.title, base.title);
     assert.deepEqual(c.legend, base.legend);
-    assert.equal(FLAG_LEGEND_TEXT, 'Red dashed outline: flagged for cheating');
+    assert.equal(FLAG_LEGEND_TEXT, 'Dashed outline: flagged for cheating');
     // Nothing flagged: an empty set, no outline.
     assert.equal(withFlags(base, []).flagged?.size, 0);
     assert.equal(base.flagged, undefined);

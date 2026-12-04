@@ -453,7 +453,7 @@ function SimSection({
 
 /**
  * This election's turnout per county, from every tier's GET /counts?election= (counts only), with
- * the cheating flags' red outlines (use-election-checks polls both).
+ * the cheating flags' outlines (use-election-checks polls both).
  */
 function TurnoutMap({ checks }: { checks: ElectionChecks }) {
   const { cfg } = useApp();
@@ -467,8 +467,8 @@ function TurnoutMap({ checks }: { checks: ElectionChecks }) {
       <p className="hint">
         Each county is coloured by its turnout in this election: ballots cast (as the county counts
         them) divided by voters registered for the election's year (as the state's registry counts
-        them). How many chose each team stays sealed until the votes are counted. A red dashed
-        outline marks a county flagged for cheating (see Cheating checks).
+        them). How many chose each team stays sealed until the votes are counted. A dashed outline
+        marks a county flagged for cheating (see Cheating checks).
         {checks.unreachable > 0 && ` ${checks.unreachable} servers did not answer.`}
       </p>
       <PausedNote paused={checks.paused} />

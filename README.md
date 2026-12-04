@@ -51,7 +51,7 @@ home page shows them as two cards with a short "How it works":
     open), Simulate registration, Simulate voting, **Vote yourself**, this election's turnout map
     and Close voting (after a confirmation). Then:
     - **Cheating checks**: two flags per county, computed in your browser from public data, with a
-      red dashed outline on the map: "more votes than registered" and "the databases don't match"
+      dashed outline on the map: "more votes than registered" and "the databases don't match"
       (naming the odd one out of the county's, the state's and federal's databases, with the
       reconcilers' findings in plain words);
     - **Simulate cheating** (while voting is open or closed, before the count): a county stuffs

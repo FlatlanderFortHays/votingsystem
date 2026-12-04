@@ -2,7 +2,7 @@
 // coloured and labelled, and the rows of the data table that is the map's accessible alternative.
 // The colouring is a plain value (legend + one cell per county + table columns), so the home page
 // (registered voters, Phase 4a; turnout in 4b; the winner in 5) and /election (each county tier's
-// status) plug in their own. Phase 5b: any colouring can carry the cheating flags (a red dashed
+// status) plug in their own. Phase 5b: any colouring can carry the cheating flags (a dashed
 // outline on top, a legend item, a table column and the reason in each flagged county's text).
 // Pure: no DOM, no Vite, so web/test covers it under plain Node.
 import { listCounties, type JurisdictionsConfig, type TierCounts } from '@vs/shared';
@@ -85,12 +85,12 @@ export interface MapColouring {
   legend: MapLegendItem[];
   cell: (countyId: string) => MapCell;
   columns: MapColumn[];
-  /** Phase 5b: counties flagged for cheating (drawn with a red dashed outline). */
+  /** Phase 5b: counties flagged for cheating (drawn with a dashed outline). */
   flagged?: ReadonlySet<string>;
 }
 
 /** The legend text of the flag outline (never colour alone: the cell text says it too). */
-export const FLAG_LEGEND_TEXT = 'Red dashed outline: flagged for cheating';
+export const FLAG_LEGEND_TEXT = 'Dashed outline: flagged for cheating';
 
 /** The accessible name of a county on the map: "Dallas County, Texas: 130 registered voters". */
 export function countyAriaLabel(row: MapCountyRow, cell: MapCell): string {
@@ -364,7 +364,7 @@ export function statusColouring<K extends string>(
 // ---- cheating flags (Phase 5b) ----
 
 /**
- * Adds the cheating flags: the red outline set, a legend note, a 'Cheating flag' table column and
+ * Adds the cheating flags: the outline set, a legend note, a 'Cheating flag' table column and
  * ", flagged for cheating: <short reasons>" on each flagged county's cell text. With `cfg`, the
  * reasons name the odd tier.
  */

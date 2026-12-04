@@ -3,7 +3,7 @@
 // light and the dark theme, so the configured area never blends into its grey neighbours or the
 // background (a 0-voter or 'no data' county is nearly white or grey); and a #fragment jump (the
 // skip link) is not hidden under the fixed SIMULATION banner (WCAG 2.4.11). Phase 5b: the cheating
-// flag's red outline (or its halo) stands out at 3:1 on every fill in both themes, the team, tie
+// flag's outline (or its halo) stands out at 3:1 on every fill in both themes, the team, tie
 // and withheld fills stand out from the configured counties' edge and from each other, and the
 // election list's Winner column is shown at phone width.
 import assert from 'node:assert/strict';
