@@ -10,6 +10,7 @@
     ".": "./src/index.ts",
     "./auth": "./src/auth/index.ts",
     "./lifecycle": "./src/lifecycle/index.ts",
+    "./count": "./src/count/index.ts",
     "./counts": "./src/counts.ts",
     "./voting": "./src/voting/index.ts"
   },

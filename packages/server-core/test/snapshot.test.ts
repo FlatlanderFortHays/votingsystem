@@ -14,12 +14,14 @@ import { underHarness } from '@vs/test-harness/env';
 import {
   alertDedupKey,
   computeReconcileSnapshot,
+  computeReconcileSummary,
   computeReconcileTcList,
   createBoardStore,
   diffBallotRefs,
   listKnownElections,
   pgErrorCode,
   snapshotDigest,
+  snapshotDigestWith,
   snapshotsMatch,
   withTransaction,
   type Pool,
@@ -268,5 +270,75 @@ describe('reconcile snapshots', { skip: underHarness() ? false : 'run through np
       'submissionSetHash',
       'totalsHash',
     ]);
+  });
+
+  // Phase 5b (spec 7.2, 10.2).
+  it('computeReconcileSummary: the snapshots of the scope and the distinct roster aliases', async () => {
+    await setElectionState(pool, ELECTION, 'OPEN');
+    const { rows } = await pool.query<{ seq: string }>('SELECT min(seq) AS seq FROM board_entries');
+    const seq = Number(rows[0]!.seq);
+    // [credential, county, alias n, revoked]: a revoked key and the alias's next key count once.
+    const roster: [string, string, number, boolean][] = [
+      ['cred-1', 'pine', 1, true],
+      ['cred-2', 'pine', 1, false],
+      ['cred-3', 'pine', 2, false],
+      ['cred-4', 'cedar', 3, false],
+    ];
+    for (const [credentialId, countyId, n, revoked] of roster) {
+      await pool.query(
+        `INSERT INTO roster_keys (credential_id, election_id, county_id, alias, public_key, algorithm,
+           county_board_seq, board_seq, added_at, status, revoked_at, revoked_county_board_seq,
+           revoke_board_seq)
+         VALUES ($1, $2, $3, $4, $5, -7, $6, $6, now(), $7,
+           CASE WHEN $8 THEN now() END, CASE WHEN $8 THEN $6::bigint END,
+           CASE WHEN $8 THEN $6::bigint END)`,
+        [
+          bytesToB64u(bytes32(credentialId)),
+          ELECTION,
+          countyId,
+          aliasN(n),
+          Buffer.from(bytes32(credentialId)),
+          seq,
+          revoked ? 'revoked' : 'active',
+          revoked,
+        ],
+      );
+    }
+    const summary = await computeReconcileSummary(
+      pool,
+      { id: 'aurora', kind: 'state', scope: ['pine', 'cedar'] },
+      ELECTION,
+    );
+    assert.equal(summary.format, 'vs-reconcile-summary/v1');
+    assert.equal(summary.tier, 'aurora');
+    assert.deepEqual(
+      summary.counties.map((c) => [c.snapshot.countyId, c.rosterAliases]),
+      [
+        ['pine', 2],
+        ['cedar', 1],
+      ],
+    );
+    for (const entry of summary.counties) {
+      const alone = await computeReconcileSnapshot(
+        pool,
+        'aurora',
+        ELECTION,
+        entry.snapshot.countyId,
+      );
+      assert.deepEqual(snapshotDigest(entry.snapshot), snapshotDigest(alone));
+      assert.equal(entry.snapshot.tier, 'aurora');
+      assert.equal(entry.snapshot.asOf, summary.asOf);
+      assert.deepEqual(
+        await snapshotDigestWith(pool, ELECTION, entry.snapshot.countyId),
+        snapshotDigest(alone),
+      );
+    }
+    const empty = await computeReconcileSummary(
+      pool,
+      { id: 'pine', kind: 'county', scope: ['pine'] },
+      'nothing-here',
+    );
+    assert.equal(empty.counties[0]!.snapshot.ballotCount, 0);
+    assert.equal(empty.counties[0]!.rosterAliases, 0);
   });
 });

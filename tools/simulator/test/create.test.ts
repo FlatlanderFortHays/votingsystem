@@ -978,6 +978,77 @@ describe('New election in public mode (stub federal)', () => {
     }
   });
 
+  it('Phase 5b: never prunes a TALLYING election; still prunes a CERTIFIED one with its cheats and count', async () => {
+    const cfg = fixtureConfig();
+    const clock = testClock(NOW);
+    const ids = Array.from({ length: 7 }, (_, i) => `sim-20261201-1020${String(30 + i)}`);
+    const world = stubWorld({ rpId: cfg.web.production.rpId });
+    const t = await startTestSim({
+      mode: 'public',
+      cfg: world.cfg,
+      fetch: world.fetch,
+      tierBaseUrl: (id) => `http://stub.invalid/${id}`,
+      bootstrap: { admin: async () => 'AAAA-BBBB-CCCC', registrar: async () => 'AAAA-BBBB-CCCC' },
+      now: clock.now,
+      random: scripted([0.9]),
+      followTimeoutMs: 300,
+    });
+    const store = new SimStore(t.dirs.dataDir);
+    try {
+      for (const [i, id] of ids.entries()) {
+        if (i === 5) {
+          // Before the first create that prunes: the oldest is being counted, the next certified.
+          const counting = world.elections.get(ids[0] as string);
+          const certified = world.elections.get(ids[1] as string);
+          assert.ok(counting && certified);
+          counting.detail.state = 'TALLYING';
+          certified.detail.state = 'CERTIFIED';
+          await store.appendCheat(ids[1] as string, {
+            id: '00000000-0000-4000-8000-000000000001',
+            method: 'toss',
+            tierId: 'pine',
+            countyId: 'pine',
+            optionId: null,
+            requested: 2,
+            affected: 2,
+            at: NOW.toISOString(),
+            clientTag: 'local',
+          });
+          await store.writeCount(ids[1] as string, {
+            finishedAt: NOW.toISOString(),
+            basisHash: `${'B'.repeat(42)}A`,
+            certified: true,
+            refusals: [],
+            simulated: [],
+          });
+        }
+        const job = await randomize(t, 'public', i + 1);
+        assert.equal(job.state, 'succeeded', JSON.stringify(job.error));
+        assert.equal(SimRandomizeResultSchema.parse(job.result).electionId, id);
+        clock.advance(1000);
+      }
+      // Kept: the newest five and the TALLYING one; pruned: the CERTIFIED one beyond five.
+      const files = (await store.listElections()).map((f) => f.electionId);
+      assert.deepEqual(files.sort(), [ids[0], ...ids.slice(2)].sort());
+      assert.deepEqual(
+        (await readdir(t.dirs.trusteesDir)).sort(),
+        [ids[0], ...ids.slice(2)].sort(),
+      );
+      // F5: its small cheats and count files are kept (the cap and the page's record stay).
+      assert.equal((await store.readCheats(ids[1] as string)).length, 1);
+      assert.equal((await store.readCount(ids[1] as string))?.certified, true);
+      assert.ok(
+        t.logs.some((l) => l.includes('election files pruned') && l.includes(ids[1] as string)),
+      );
+      assert.equal(
+        t.logs.some((l) => l.includes('election files pruned') && l.includes(ids[0] as string)),
+        false,
+      );
+    } finally {
+      await t.close();
+    }
+  });
+
   it('a trustee folder is deleted only for a simulator id strictly inside the trustees folder', async () => {
     const dirs = await tempRoot();
     try {

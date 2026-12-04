@@ -57,7 +57,10 @@ const logs: string[] = [];
 const bootstrapCodes: string[] = [];
 const manualCodes: string[] = [];
 const statusTokens: string[] = []; // the manual applicant's, never to be logged
-const ENROLLMENT_CODE_RE = /[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}/;
+// A code standing alone (no letter, digit or dash next to it): a run of digits inside a job's UUID
+// (about 1% of UUIDs hold one) is not a code.
+const ENROLLMENT_CODE_RE =
+  /(?<![0-9A-Za-z-])[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}(?![0-9A-Za-z-])/;
 const electionIds: string[] = [];
 
 // The scripted random: the first randomize includes vale (first draw 0, then 0.5 for every other

@@ -8,6 +8,7 @@ export * from './confirmation.js';
 export * from './board.js';
 export * from './alerts.js';
 export * from './reconcile.js';
+export * from './count.js';
 export * from './api.js';
 export * from './keyfile.js';
 export * from './codes.js';

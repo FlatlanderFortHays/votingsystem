@@ -9,6 +9,8 @@
 //   pinned in the site's build (records, trustee proofs, the signed manifest, each tier's signed
 //   record). The simulator's job text is shown as a note, never as a check.
 // - Federal's election list and its counts are unsigned; they are labelled as federal's claims.
+// - Phase 5b: the Winner column says what federal's signed results say (each result entry's
+//   signature checked here against federal's pinned key), labelled "federal says".
 import {
   drawElectionForm,
   ELECTION_STATE_ORDER,
@@ -24,8 +26,11 @@ import {
   type JurisdictionsConfig,
   type SimElectionForm,
   type SimElectionView,
+  type SimTeam,
   type TierCounts,
+  type TierResults,
 } from '@vs/shared';
+import { verifyResultEntry } from '@vs/crypto/election';
 import {
   STATE_LABELS,
   trusteeProofRows,
@@ -268,13 +273,26 @@ export interface ElectionListRow {
   winner: string;
 }
 
-export const WINNER_PLACEHOLDER = 'In the next phase';
+/** The Winner cell: "Counting" while TALLYING; federal's verified result once CERTIFIED; else "–". */
+function winnerCell(
+  state: ElectionState | null,
+  electionId: string,
+  winners: ReadonlyMap<string, string>,
+): string {
+  if (state === 'TALLYING') return 'Counting';
+  if (state === 'CERTIFIED') return winners.get(electionId) ?? 'Certified';
+  return '–';
+}
 
-/** The list's rows from the simulator's elections (newest first), federal's list and turnouts. */
+/**
+ * The list's rows from the simulator's elections (newest first), federal's list, turnouts and the
+ * winners (election id -> federalWinnerText) of the certified ones.
+ */
 export function electionListRows(
   elections: readonly SimElectionView[],
   federal: ElectionList | null,
   turnouts: ReadonlyMap<string, TurnoutSummary>,
+  winners: ReadonlyMap<string, string> = new Map(),
 ): ElectionListRow[] {
   return elections.map((e) => ({
     electionId: e.electionId,
@@ -283,8 +301,72 @@ export function electionListRows(
     teams: teamsText(e.teams),
     status: federalStateClaim(federal, e.electionId),
     turnout: turnoutSummaryText(turnouts.get(e.electionId) ?? null),
-    winner: WINNER_PLACEHOLDER,
+    winner: winnerCell(federalState(federal, e.electionId), e.electionId, winners),
   }));
+}
+
+/** The certified elections among the newest 10 whose results the list fetches from federal. */
+export function winnerCandidates(
+  elections: readonly SimElectionView[],
+  federal: ElectionList | null,
+): string[] {
+  return elections
+    .slice(0, MAX_TURNOUT_ELECTIONS)
+    .filter((e) => federalState(federal, e.electionId) === 'CERTIFIED')
+    .map((e) => e.electionId);
+}
+
+/**
+ * "federal says <team>" from federal's GET /results: every entry verified here (federal's pinned
+ * key, one accepted basis hash, a configured county), federal's counted headline numbers summed;
+ * "federal says Tie"; with " (n counties not counted by federal)" when some are disputed, withheld
+ * or missing. Null when nothing verifies (or nothing was counted).
+ */
+export function federalWinnerText(
+  cfg: JurisdictionsConfig,
+  answer: TierResults,
+  teams: readonly SimTeam[],
+): string | null {
+  const key = cfg.federal.publicKey;
+  if (key === null || answer.tier !== cfg.federal.id) return null;
+  if (answer.basis.status !== 'accepted' || answer.basis.basisHash === null) return null;
+  const counties = listCounties(cfg).map((c) => c.id);
+  const contestId = headlineContest(cfg).contestId;
+  const votes = teams.map(() => 0);
+  const seen = new Set<string>();
+  let counted = 0;
+  for (const entry of answer.results) {
+    const check = verifyResultEntry(entry, {
+      tierId: cfg.federal.id,
+      tierPublicKey: key,
+      electionId: answer.electionId,
+      basisHash: answer.basis.basisHash,
+      countyIds: counties,
+    });
+    if (!check.ok) return null;
+    if (seen.has(check.body.countyId)) return null;
+    seen.add(check.body.countyId);
+    if (check.body.status !== 'counted' || check.body.contests === null) continue;
+    counted += 1;
+    const contest = check.body.contests.find((c) => c.contestId === contestId);
+    if (contest === undefined) continue;
+    teams.forEach((t, i) => {
+      votes[i] =
+        (votes[i] as number) + (contest.options.find((o) => o.optionId === t.optionId)?.count ?? 0);
+    });
+  }
+  if (counted === 0) return null;
+  const top = Math.max(0, ...votes);
+  const leaders = teams.filter((_, i) => votes[i] === top);
+  const winner =
+    top === 0 ? 'no votes' : leaders.length === 1 ? (leaders[0] as SimTeam).label : 'Tie';
+  const notCounted = counties.length - counted;
+  return (
+    `federal says ${winner}` +
+    (notCounted > 0
+      ? ` (${notCounted} ${notCounted === 1 ? 'county' : 'counties'} not counted by federal)`
+      : '')
+  );
 }
 
 /** The elections whose turnout is fetched: the newest 10 that federal lists as open or later. */
@@ -494,11 +576,3 @@ export function registeredVotersLine(
     text: `Simulated voters registered for ${year}: ${registered} of ${target}`,
   };
 }
-
-/** The phase 5b steps, shown disabled. */
-export const NEXT_PHASE_STEPS: readonly { id: 'cheating' | 'count' | 'totals'; label: string }[] = [
-  { id: 'cheating', label: 'Simulate cheating' },
-  { id: 'count', label: 'Count' },
-  { id: 'totals', label: 'Totals' },
-];
-export const NEXT_PHASE_TEXT = 'Coming in the next phase';

@@ -42,8 +42,9 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
         "application's lock were bypassed.",
       'Anyone can recompute every hash and signature (`verifyChain`), so an edit made by someone ' +
         'with full database access is still detected (THREAT_MODEL S03).',
-      "Twelve entry types (a CHECK); `demo_year` (Phase 5a) carries federal's signed " +
-        '"Start next year" record word for word.',
+      "Thirteen entry types (a CHECK); `demo_year` (Phase 5a) carries federal's signed " +
+        '"Start next year" record word for word, and `count_basis` (Phase 5b) federal\'s signed ' +
+        'count basis.',
     ],
   },
   ballots: {
@@ -319,7 +320,12 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
   },
   election_admin_actions: {
     holds: "Federal's audit trail: every election admin action with the admin's id.",
-    protection: ['Every admin power leaves an attributable row, like registrar actions do.'],
+    protection: [
+      'Every admin power leaves an attributable row, like registrar actions do.',
+      "Phase 5b adds the count's actions: start_count, shares, certify, and shares_refused for a " +
+        'refused (false) decryption share upload, so even a refused attempt leaves an attributable ' +
+        'row (THREAT_MODEL S16).',
+    ],
   },
   election_ballot_options: {
     holds: 'Which optional ballot options (for example Team C) an election includes.',
@@ -352,6 +358,44 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
     holds: 'Federal only: which election admin started which demo year (Phase 5a).',
     protection: [
       'Every "Start next year" leaves an attributable row, like the election admin actions.',
+      'Append-only (`VS001`).',
+    ],
+  },
+  count_basis: {
+    holds:
+      "Federal's signed count basis for an election (Phase 5b, DESIGN §12): for each county what " +
+      'federal saw at the county, its state and itself, the two-of-three outcome and the agreed ' +
+      'sealed totals. Federal stores the one it signed; every state and county stores it only ' +
+      "after re-checking it against its own snapshot and federal's, with its re-check in `checks`.",
+    protection: [
+      'Stored by a state or county only after the signature is verified against the pinned ' +
+        'federal key.',
+      'A different signed basis for the same election later is logged as equivocation, never ' +
+        'stored.',
+      'Append-only (`VS001`).',
+      'Holds sealed totals and digests, no personal data.',
+    ],
+  },
+  decryption_shares: {
+    holds:
+      "The trustees' decryption shares (one per trustee, county, contest and option) this tier " +
+      'verified, each with its Chaum–Pedersen proof (DESIGN §8.6).',
+    protection: [
+      'Every proof is verified by this tier before it is stored (federal at upload, every state ' +
+        'and county again when it pulls them).',
+      "A trustee's set is stored all or nothing.",
+      'Public data: a share alone reveals nothing.',
+      'Append-only (`VS001`).',
+    ],
+  },
+  results: {
+    holds:
+      "This tier's result per county (Phase 5b): counted (the decrypted counts of the agreed " +
+      "totals, when this tier's own totals equal them), disputed (they differ; no numbers) or " +
+      'withheld.',
+    protection: [
+      "Each row is a signed `result` board entry anyone can verify against the tier's key.",
+      'Only per-county totals are ever decrypted, never a ballot.',
       'Append-only (`VS001`).',
     ],
   },

@@ -55,6 +55,18 @@ export const RATE_LIMITS = {
   // every tier's public GET /demo-year (like GET /counts).
   demoYear: { max: 2, windowMs: 3_600_000 },
   demoYearStatus: { max: 120, windowMs: 60_000 },
+  // Phase 5b (spec 7.1): the count. Federal's admin POSTs count before the session check; the
+  // public reads exempt signed tier requests (signed-tier.ts); the reconcile and alert reads are
+  // limited for visitors of the public site only (the simulator and peers' reconcilers are local).
+  startCount: { max: 10, windowMs: 3_600_000 }, // federal POST start-count
+  countShares: { max: 30, windowMs: 600_000 }, // federal POST shares
+  certify: { max: 30, windowMs: 600_000 }, // federal POST certify
+  countView: { max: 120, windowMs: 60_000 }, // federal GET /elections/:id/count
+  results: { max: 120, windowMs: 60_000 }, // every tier GET /results
+  totals: { max: 60, windowMs: 60_000 }, // every tier GET /totals
+  reconcileSummary: { max: 60, windowMs: 60_000 }, // every tier GET /reconcile/summary (visitors)
+  reconcileRead: { max: 120, windowMs: 60_000 }, // GET /reconcile + /reconcile/tcs (visitors)
+  alertsRead: { max: 60, windowMs: 60_000 }, // GET /alerts + /reconcile/status (visitors)
 } as const satisfies Record<string, RateLimitRule>;
 
 /**
@@ -71,6 +83,8 @@ export const VISITOR_TOTAL_LIMITS = {
   spoiled: { max: 200, windowMs: 600_000 }, // per county
   mismatch: { max: 50, windowMs: 600_000 }, // per tier
   demoYear: { max: 4, windowMs: 3_600_000 }, // Phase 5a: Start next year, every visitor together
+  startCount: { max: 20, windowMs: 3_600_000 }, // Phase 5b: Start the count
+  countShares: { max: 100, windowMs: 600_000 }, // Phase 5b: refused uploads add audit rows for good
 } as const satisfies Record<string, RateLimitRule>;
 
 export function scaledRule(rule: RateLimitRule, multiplier: number): RateLimitRule {

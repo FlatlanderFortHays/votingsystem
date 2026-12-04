@@ -5,6 +5,8 @@
 //
 // Every error here names the path and, for an invalid file, the invalid field names only: never
 // the file's contents (not even through a JSON parser message, which quotes the input).
+// Phase 5b: `<trusteeId>.shares.json` (decrypt.ts) is the trustee's public decryption shares for the
+// count, which the election admin uploads; it is written with the public file mode.
 import { lstat, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -60,7 +62,8 @@ function errnoText(error: unknown): string {
   return typeof code === 'string' ? code : 'read failed';
 }
 
-function invalidFields(issues: readonly { path: readonly PropertyKey[] }[]): string {
+/** The invalid field names of a failed parse (never the values). */
+export function invalidFields(issues: readonly { path: readonly PropertyKey[] }[]): string {
   const fields = [
     ...new Set(issues.map((i) => (i.path.length > 0 ? i.path.map(String).join('.') : '(root)'))),
   ];

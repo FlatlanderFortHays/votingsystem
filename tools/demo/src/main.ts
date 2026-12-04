@@ -4,7 +4,8 @@
 //   3. missing tier keys created; every key must match the config;
 //   4. the local embedded PostgreSQL in demo-data/pg (first run: passwords, bootstrap plan);
 //   5. all tiers through the launcher, each with only its own local database URLs;
-//   6. the simulator in this process (first-run setup through an in-memory bootstrap callback);
+//   6. the simulator in this process (first-run setup through an in-memory bootstrap callback;
+//      Phase 5b: Simulate cheating through an in-memory cheat callback, cheat.ts);
 //   7. the Vite dev server (unless --no-web);
 //   8. a summary; Ctrl+C (or stdin end with --stop-on-stdin-end) stops everything cleanly.
 // It never reads .env and never connects to any database but its own on 127.0.0.1. Every line it
@@ -26,6 +27,7 @@ import { DEFAULT_CONFIG_PATH, loadJurisdictionsConfig, REPO_ROOT } from '@vs/sha
 import { createSimulator, formatLogLine, type Simulator } from '@vs/simulator';
 import { LocalPostgresError, type LocalPostgres } from '@vs/test-harness/postgres';
 import { DEMO_USAGE, DemoUsageError, parseDemoArgs, WEB_DEV_PORT } from './args.js';
+import { demoCheats } from './cheat.js';
 import {
   demoAccessGrants,
   demoBootstrapCodes,
@@ -286,6 +288,12 @@ async function main(): Promise<number> {
         bootstrap: demoBootstrapCodes(cfg, urls),
         // Visitors' "Become a registrar / election admin" grants (hosting spec 2.10, 4.4).
         access: demoAccessGrants(cfg, urls),
+        // Phase 5b: Simulate cheating's insider (the tier's owner role and signing key), in both
+        // modes; its errors never pass through.
+        cheat: demoCheats(cfg, urls, {
+          keysDir: paths.keys,
+          webOrigin: args.hosted ? cfg.web.production.origin : cfg.web.dev.origin,
+        }),
         mode: args.hosted ? 'public' : 'local',
         // A class behind one NAT address (runbook): the same factor as the tiers and the proxy.
         ...(args.hosted ? { visitorRateMultiplier: args.visitorRateMultiplier } : {}),

@@ -10,6 +10,7 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
+    "@vs/crypto": "*",
     "@vs/db": "*",
     "@vs/keys": "*",
     "@vs/launcher": "*",

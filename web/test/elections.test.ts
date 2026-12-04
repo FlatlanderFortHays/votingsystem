@@ -3,7 +3,8 @@
 // list's rows (status labelled as federal's claim, turnout from federal's ballots over the states'
 // registered voters); the setup steps, checked off only from data verified in this browser (a
 // forged record or a bad trustee proof never checks a step); and the demo year, believed only from
-// federal records that verify under the pinned key.
+// federal records that verify under the pinned key. Phase 5b: the Winner column ("Counting", then
+// what federal's signed results say, each entry verified against federal's pinned key).
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
@@ -27,6 +28,7 @@ import {
   electionHeading,
   electionListRows,
   federalStateClaim,
+  federalWinnerText,
   followerTally,
   formFromDraw,
   formIssues,
@@ -44,8 +46,9 @@ import {
   turnoutSummaryText,
   validRequest,
   verifiedState,
-  WINNER_PLACEHOLDER,
+  winnerCandidates,
 } from '../src/lib/elections.js';
+import { countWorld } from './count-fixtures.js';
 import { electionFixture, otherSigner, testConfig } from './election-fixtures.js';
 
 const { cfg, federal } = testConfig();
@@ -204,8 +207,85 @@ function counts(
   } as TierCounts;
 }
 
+describe('the Winner column (Phase 5b)', () => {
+  it("says Counting while federal counts, and federal's verified winner once certified", () => {
+    const list = fedList([
+      ['sim-1', 'TALLYING'],
+      ['sim-2', 'CERTIFIED'],
+      ['sim-3', 'CERTIFIED'],
+      ['sim-4', 'CLOSED'],
+    ]);
+    const elections = ['sim-1', 'sim-2', 'sim-3', 'sim-4'].map((id) => simElection(id));
+    const rows = electionListRows(
+      elections,
+      list,
+      new Map(),
+      new Map([['sim-2', 'federal says Blue']]),
+    );
+    assert.deepEqual(
+      rows.map((r) => r.winner),
+      ['Counting', 'federal says Blue', 'Certified', '–'],
+    );
+    assert.deepEqual(winnerCandidates(elections, list), ['sim-2', 'sim-3']);
+    assert.deepEqual(winnerCandidates(elections, null), []);
+  });
+
+  it("federalWinnerText sums federal's counted results, each verified under its pinned key", () => {
+    const w = countWorld();
+    const president = w.manifest.contests.find((c) => c.contestId === 'president');
+    const teams = (president?.options ?? []).map((o) => ({ optionId: o.optionId, label: o.label }));
+    const answer = w.tierResults(w.cfg.federal.id);
+    // pine 2/1/1/1 + cedar 1/1/1/0 + harbor none: the first option wins.
+    assert.equal(federalWinnerText(w.cfg, answer, teams), `federal says ${teams[0]?.label}`);
+    // A disputed county is left out and said so.
+    const disputed = w.tierResults(w.cfg.federal.id, {
+      bodies: [
+        w.resultBody('federal', 'pine'),
+        w.resultBody('federal', 'cedar', {
+          status: 'disputed',
+          reason: 'totals_differ',
+          contests: null,
+          totalsHash: w.digests.cedarStuffed.totalsHash,
+        }),
+        w.resultBody('federal', 'harbor'),
+      ],
+    });
+    assert.equal(
+      federalWinnerText(w.cfg, disputed, teams),
+      `federal says ${teams[0]?.label} (1 county not counted by federal)`,
+    );
+    // A tie.
+    const tied = w.tierResults(w.cfg.federal.id, {
+      bodies: [
+        w.resultBody('federal', 'cedar', {
+          contests: [
+            {
+              contestId: 'president',
+              options: teams.map((t, i) => ({ optionId: t.optionId, count: i < 2 ? 1 : 0 })),
+            },
+          ],
+        }),
+      ],
+    });
+    assert.equal(
+      federalWinnerText(w.cfg, tied, teams),
+      'federal says Tie (2 counties not counted by federal)',
+    );
+    // Anything that does not verify: nothing is said.
+    const forged = w.tierResults(w.cfg.federal.id);
+    forged.results = forged.results.map((e) => w.entry(e.body, e.seq, 'aurora'));
+    assert.equal(federalWinnerText(w.cfg, forged, teams), null);
+    const none = w.tierResults(w.cfg.federal.id, {
+      bodies: [],
+      over: { basis: { status: 'none', basisHash: null, reason: null, detail: null, checks: [] } },
+    });
+    assert.equal(federalWinnerText(w.cfg, none, teams), null);
+    assert.equal(federalWinnerText(w.cfg, w.tierResults('aurora'), teams), null);
+  });
+});
+
 describe('the elections list', () => {
-  it('labels the state as federal says it (unsigned), with the winner left for the next phase', () => {
+  it('labels the state as federal says it (unsigned); no winner before the count', () => {
     const list = fedList([['sim-1', 'OPEN']]);
     const rows = electionListRows([simElection('sim-1'), simElection('sim-2')], list, new Map());
     assert.deepEqual(rows[0], {
@@ -215,7 +295,7 @@ describe('the elections list', () => {
       teams: 'Blue · Red',
       status: 'federal says Open',
       turnout: '–',
-      winner: WINNER_PLACEHOLDER,
+      winner: '–',
     });
     assert.equal(rows[1]?.status, 'not listed by federal');
     assert.equal(federalStateClaim(null, 'sim-1'), '–');

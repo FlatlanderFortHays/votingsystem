@@ -49,7 +49,10 @@ describe(
          VALUES ('aurora', '0000-0000-0000-0001', $1, $2, $2)`,
         [fp, T0],
       );
-      assert.deepEqual(await migrate(), ['0304_registration_year_and_labels']);
+      // Exactly 0304 on the legacy rows (later migrations, e.g. Phase 5b's 0305, are not its test).
+      assert.deepEqual(await migrate('0304_registration_year_and_labels'), [
+        '0304_registration_year_and_labels',
+      ]);
     });
     after(async () => {
       await app?.end();

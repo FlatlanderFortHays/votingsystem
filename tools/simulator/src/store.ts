@@ -7,7 +7,10 @@
 // each simulated voter's registrations per year (one login passkey across years: a renewal keeps
 // it), elections/<id>.json v2 adds the election's name, year and teams, and elections-index.json
 // lists every election the simulator made (never pruned). v1 files are read and converted, and
-// written back as v2 on the next write. The folder is 0700 and every file 0600, written atomically
+// written back as v2 on the next write. Phase 5b (spec 8.7): cheats/<id>.json records each
+// Simulate cheating done on an election (method, tier, county, N, team, time, client tag) and
+// counts/<id>.json the Count job's summary with the simulator's own tally; nothing in them is
+// secret, but they live here too. The folder is 0700 and every file 0600, written atomically
 // (a temp file created with flag wx and mode 0600 in the same folder, then renamed); it is
 // gitignored and never printed. Errors name the path and the invalid fields only, never a value,
 // because the values are secrets.
@@ -30,9 +33,12 @@ import {
   OptionRefSchema,
   ContestIdSchema,
   SeqSchema,
+  SIM_CHEAT,
   SIM_MAX_VOTERS_PER_COUNTY,
   SIM_VOTE,
   SIM_VOTER_IDENTITY_OFFSET,
+  SimCheatMethodSchema,
+  SimCountSummarySchema,
   StatusTokenSchema,
   TierIdSchema,
   UuidSchema,
@@ -313,8 +319,9 @@ export const SimVotesFileSchema = z
     voters: z.array(SimVoteEntrySchema).max(SIM_MAX_VOTERS_PER_COUNTY),
     tally: z.record(ContestIdSchema, z.record(OptionIdSchema, CountSchema)),
     // Ballots found already cast at all three tiers whose choice this simulator no longer knows
-    // (an earlier run was interrupted or crashed after the cast, before it saved the choice).
-    // Ground truth: per contest, sum(tally) + untallied = the voters marked 'voted'.
+    // (an earlier run was interrupted or crashed after the cast, before it saved the choice), plus
+    // ballots two of the three tiers confirmed (failed 'partial_cast' voters: the count counts them).
+    // Ground truth: per contest, sum(tally) + untallied = the voters marked 'voted' + partial_cast.
     untallied: CountSchema.default(0),
   })
   .refine((f) => new Set(f.voters.map((v) => v.k)).size === f.voters.length, {
@@ -322,6 +329,40 @@ export const SimVotesFileSchema = z
     message: 'duplicate voter number',
   });
 
+/**
+ * sim-data/cheats/<electionId>.json (Phase 5b spec 8.7): every Simulate cheating done on one
+ * election, oldest first, at most SIM_CHEAT.perElection. The client tag (an 8-hex HMAC of the
+ * visitor's address bucket, or 'local') stays in this file: never in the status or a job view.
+ */
+export const SIM_CHEATS_FORMAT = 'vs-sim-cheats/v1';
+export const SimCheatEntrySchema = z.strictObject({
+  id: UuidSchema,
+  method: SimCheatMethodSchema,
+  tierId: TierIdSchema,
+  countyId: TierIdSchema,
+  optionId: OptionIdSchema.nullable(),
+  requested: z.int().min(1).max(SIM_CHEAT.maxBallots),
+  affected: CountSchema,
+  at: IsoTimestampSchema,
+  clientTag: z.string().regex(/^([0-9a-f]{8}|local)$/), // file only, never in the status or a view
+});
+export const SimCheatsFileSchema = z.strictObject({
+  format: z.literal(SIM_CHEATS_FORMAT),
+  electionId: ElectionIdSchema,
+  cheats: z.array(SimCheatEntrySchema).max(SIM_CHEAT.perElection),
+});
+
+/** sim-data/counts/<electionId>.json (Phase 5b spec 8.7): the Count job's summary. */
+export const SIM_COUNT_FORMAT = 'vs-sim-count/v1';
+export const SimCountFileSchema = z.strictObject({
+  format: z.literal(SIM_COUNT_FORMAT),
+  electionId: ElectionIdSchema,
+  summary: SimCountSummarySchema,
+});
+
+export type SimCheatEntry = z.infer<typeof SimCheatEntrySchema>;
+export type SimCheatsFile = z.infer<typeof SimCheatsFileSchema>;
+export type SimCountFile = z.infer<typeof SimCountFileSchema>;
 export type PersistedCredentialFile = z.infer<typeof PersistedCredentialSchema>;
 export type SimVoteState = z.infer<typeof SimVoteStateSchema>;
 export type SimVoteEntry = z.infer<typeof SimVoteEntrySchema>;
@@ -582,6 +623,14 @@ export class SimStore {
   votesPath(electionId: string, countyId: string): string {
     return join(this.votesDir(electionId), `${TierIdSchema.parse(countyId)}.json`);
   }
+  /** sim-data/cheats/<electionId>.json (Phase 5b). */
+  cheatsPath(electionId: string): string {
+    return join(this.dir, 'cheats', `${ElectionIdSchema.parse(electionId)}.json`);
+  }
+  /** sim-data/counts/<electionId>.json (Phase 5b). */
+  countPath(electionId: string): string {
+    return join(this.dir, 'counts', `${ElectionIdSchema.parse(electionId)}.json`);
+  }
 
   /** Creates sim-data/, voters/ and elections/ (0700; an existing folder is tightened to 0700). */
   async ensureDirs(): Promise<void> {
@@ -591,14 +640,23 @@ export class SimStore {
   }
 
   #write(path: string, value: unknown, before?: () => Promise<void>): Promise<void> {
+    return this.#queue(path, async () => {
+      await before?.();
+      await writeJsonAtomic(path, value);
+    });
+  }
+
+  /** Runs `fn` after every queued operation on `path` (one writer per file at a time). */
+  #queue<T>(path: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.#queues.get(path) ?? Promise.resolve();
-    const next = prev
-      .catch(() => undefined)
-      .then(async () => {
-        await before?.();
-        await writeJsonAtomic(path, value);
-      });
-    this.#queues.set(path, next);
+    const next = prev.catch(() => undefined).then(fn);
+    this.#queues.set(
+      path,
+      next.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
     return next;
   }
 
@@ -695,6 +753,68 @@ export class SimStore {
       .map(([, q]) => q.catch(() => undefined));
     await Promise.all(pending);
     await rm(votes, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    // Phase 5b: its cheats and count files are KEPT (a few hundred bytes each): the databases still
+    // hold what the cheats did, the per-election cap must not start over, and a certified
+    // election's count summary stays on its page (review F5).
+  }
+
+  /** One election's cheats (oldest first); [] when there is no file. */
+  async readCheats(electionId: string): Promise<SimCheatEntry[]> {
+    const path = this.cheatsPath(electionId);
+    const file = await readJsonFile(path, SimCheatsFileSchema);
+    if (file === null) return [];
+    if (file.electionId !== electionId) {
+      throw new SimDataError(
+        'sim_data_invalid',
+        `sim-data file ${path} is invalid (fields: electionId)`,
+      );
+    }
+    return file.cheats;
+  }
+
+  /**
+   * Appends one cheat to the election's file (read, append, write, queued per file) and resolves
+   * to the whole list. SimDataError('sim_data_invalid') beyond SIM_CHEAT.perElection.
+   */
+  appendCheat(electionId: string, entry: SimCheatEntry): Promise<SimCheatEntry[]> {
+    const path = this.cheatsPath(electionId);
+    return this.#queue(path, async () => {
+      const cheats = [...(await this.readCheats(electionId)), SimCheatEntrySchema.parse(entry)];
+      if (cheats.length > SIM_CHEAT.perElection) {
+        throw new SimDataError(
+          'sim_data_invalid',
+          `sim-data file ${path} already holds ${SIM_CHEAT.perElection} cheats`,
+        );
+      }
+      await ensurePrivateDir(join(this.dir, 'cheats'));
+      await writeJsonAtomic(
+        path,
+        SimCheatsFileSchema.parse({ format: SIM_CHEATS_FORMAT, electionId, cheats }),
+      );
+      return cheats;
+    });
+  }
+
+  /** One election's count summary; null when there is no file. */
+  async readCount(electionId: string): Promise<SimCountFile['summary'] | null> {
+    const path = this.countPath(electionId);
+    const file = await readJsonFile(path, SimCountFileSchema);
+    if (file === null) return null;
+    if (file.electionId !== electionId) {
+      throw new SimDataError(
+        'sim_data_invalid',
+        `sim-data file ${path} is invalid (fields: electionId)`,
+      );
+    }
+    return file.summary;
+  }
+
+  /** Writes (replaces) one election's count summary. */
+  writeCount(electionId: string, summary: SimCountFile['summary']): Promise<void> {
+    const file = SimCountFileSchema.parse({ format: SIM_COUNT_FORMAT, electionId, summary });
+    return this.#write(this.countPath(electionId), file, () =>
+      ensurePrivateDir(join(this.dir, 'counts')),
+    );
   }
 
   /** One election and county's votes file; null when it does not exist. */

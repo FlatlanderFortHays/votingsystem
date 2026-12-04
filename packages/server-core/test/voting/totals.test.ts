@@ -2,12 +2,16 @@
 // ballot and subtracts the superseded one; two databases that receive the same ballots in a
 // different order hold byte-identical totals rows (so the reconciler's totalsHash agrees); and the
 // totals decrypt (with the four trustees' secrets summed) to the ACTIVE ballots' choices only.
+// Phase 5b: adjustTotals (the demo's Simulate cheating, as an insider would) changes the sealed
+// totals with the intake's own arithmetic: add then remove restores every byte, and a count may
+// never go below 0 or touch a row that does not exist.
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { ciphertextFromBytes, decryptWithSecret, scalarAdd } from '@vs/crypto/ballot';
 import { ballotStyleSpecFromManifest } from '@vs/shared';
 import { underHarness } from '@vs/test-harness/env';
-import { computeReconcileSnapshot, type Pool } from '../../src/index.js';
+import { computeReconcileSnapshot, withTransaction, type Pool } from '../../src/index.js';
+import { adjustTotals } from '../../src/voting/index.js';
 import {
   addRosterKey,
   applySim,
@@ -134,5 +138,123 @@ describe('sealed running totals', { skip: underHarness() ? false : 'run through 
       );
       assert.deepEqual(c[0], { ballot_count: 2, submission_count: 3 });
     }
+  });
+
+  async function countersOf(pool: Pool): Promise<unknown> {
+    const { rows } = await pool.query(
+      `SELECT ballot_count, submission_count FROM counters
+        WHERE election_id = $1 AND county_id = 'pine'`,
+      [ELECTION],
+    );
+    return rows[0];
+  }
+
+  it('adjustTotals: adding then removing ballots gives byte-identical rows and counters', async () => {
+    const manifest = manifestOf(world);
+    const president = ballotStyleSpecFromManifest(manifest, 'pine').contests[0]!;
+    const before = await totalsRows(pine.pool);
+    const countersBefore = await countersOf(pine.pool);
+    const extra = [new Voter(), new Voter(), new Voter()].map((v) => {
+      v.newKey();
+      return makeCast(world, v, {
+        seq: 1,
+        choices: { [president.contestId]: president.options[2]! },
+      }).ballot;
+    });
+    await withTransaction(pine.pool, (c) =>
+      adjustTotals(c, {
+        electionId: ELECTION,
+        countyId: 'pine',
+        add: extra,
+        remove: [],
+        ballotCountDelta: 3,
+        submissionCountDelta: 3,
+        now: new Date(),
+      }),
+    );
+    const stuffed = await totalsRows(pine.pool);
+    assert.ok(stuffed.every((r) => r.ballot_count === 5));
+    const counts = decrypted(stuffed);
+    assert.equal(counts.get(`${president.contestId}/${president.options[1]}`), 2);
+    assert.equal(counts.get(`${president.contestId}/${president.options[2]}`), 3);
+    assert.deepEqual(await countersOf(pine.pool), { ballot_count: 5, submission_count: 6 });
+    // The peer that did not take the extra ballots now holds other totals.
+    const here = await computeReconcileSnapshot(pine.pool, 'pine', ELECTION, 'pine');
+    const peer = await computeReconcileSnapshot(aurora.pool, 'aurora', ELECTION, 'pine');
+    assert.notEqual(here.totalsHash, peer.totalsHash);
+
+    await withTransaction(pine.pool, (c) =>
+      adjustTotals(c, {
+        electionId: ELECTION,
+        countyId: 'pine',
+        add: [],
+        remove: extra,
+        ballotCountDelta: -3,
+        submissionCountDelta: -3,
+        now: new Date(),
+      }),
+    );
+    const after = await totalsRows(pine.pool);
+    assert.deepEqual(
+      after.map((r) => [r.contest_id, r.option_id, r.alpha, r.beta, r.ballot_count]),
+      before.map((r) => [r.contest_id, r.option_id, r.alpha, r.beta, r.ballot_count]),
+    );
+    assert.deepEqual(await countersOf(pine.pool), countersBefore);
+    const restored = await computeReconcileSnapshot(pine.pool, 'pine', ELECTION, 'pine');
+    assert.equal(restored.totalsHash, peer.totalsHash);
+  });
+
+  it('adjustTotals: a negative count, an unknown row or mixed ballot styles are refused (rolled back)', async () => {
+    const manifest = manifestOf(world);
+    const president = ballotStyleSpecFromManifest(manifest, 'pine').contests[0]!;
+    const before = await totalsRows(pine.pool);
+    const countersBefore = await countersOf(pine.pool);
+    const v = new Voter();
+    v.newKey();
+    const ballot = makeCast(world, v, {
+      seq: 1,
+      choices: { [president.contestId]: president.options[0]! },
+    }).ballot;
+    const base = {
+      electionId: ELECTION,
+      countyId: 'pine',
+      add: [],
+      remove: [],
+      submissionCountDelta: 0,
+      now: new Date(),
+    };
+    // Removing more ballots than the totals hold.
+    await assert.rejects(
+      withTransaction(pine.pool, (c) =>
+        adjustTotals(c, { ...base, remove: [ballot], ballotCountDelta: -3 }),
+      ),
+      /below 0/,
+    );
+    // Counters below 0.
+    await assert.rejects(
+      withTransaction(pine.pool, (c) =>
+        adjustTotals(c, { ...base, ballotCountDelta: 0, submissionCountDelta: -100 }),
+      ),
+      /below 0/,
+    );
+    // A county with no totals rows: nothing to remove from.
+    await assert.rejects(
+      withTransaction(pine.pool, (c) =>
+        adjustTotals(c, { ...base, countyId: 'cedar', remove: [ballot], ballotCountDelta: -1 }),
+      ),
+      /no totals row/,
+    );
+    // Ballots of different (contest, option) sets.
+    const cedarVoter = new Voter();
+    cedarVoter.newKey();
+    const cedarBallot = makeCast(world, cedarVoter, { seq: 1, countyId: 'cedar' }).ballot;
+    await assert.rejects(
+      withTransaction(pine.pool, (c) =>
+        adjustTotals(c, { ...base, add: [ballot, cedarBallot], ballotCountDelta: 2 }),
+      ),
+      /different/,
+    );
+    assert.deepEqual(await totalsRows(pine.pool), before);
+    assert.deepEqual(await countersOf(pine.pool), countersBefore);
   });
 });

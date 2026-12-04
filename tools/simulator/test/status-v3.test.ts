@@ -2,7 +2,8 @@
 // `vs-sim-status/v3` document the deployed 0bef3fd site parses with strict schemas, projected from
 // the v4 status. For every job kind and state the projection parses with SimStatusV3Schema; a vote
 // or close job (kinds the old site does not know) shows as `job: null`; the limits keep exactly
-// the seven old rates; `voting` never appears. The v4 status parses with SimStatusSchema.
+// the seven old rates; `voting` never appears. The v4 status parses with SimStatusSchema. Phase 5b:
+// the inputs are built down the whole frozen chain v6 -> v5 (toStatusV5) -> v4 (toStatusV4).
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -10,12 +11,13 @@ import {
   SimLimitsV3Schema,
   SimStatusSchema,
   SimStatusV3Schema,
+  SimStatusV6Schema,
   type SimJobKind,
   type SimJobResult,
   type SimJobView,
   type SimStatus,
 } from '@vs/shared';
-import { toStatusV3 } from '../src/index.js';
+import { toStatusV3, toStatusV4, toStatusV5 } from '../src/index.js';
 import { publicRequest, simRequest, startTestSim, type TestSim } from './helpers.js';
 
 const AT = '2026-12-02T10:00:00.000Z';
@@ -75,10 +77,12 @@ describe('toStatusV3', () => {
     await pub?.close();
   });
 
-  const bases = (): SimStatus[] => [
-    SimStatusSchema.parse(local.sim.status()),
-    SimStatusSchema.parse(pub.sim.status()),
-  ];
+  const bases = (): SimStatus[] =>
+    [local, pub].map((t) =>
+      SimStatusSchema.parse(
+        toStatusV4(toStatusV5(SimStatusV6Schema.parse(t.sim.statusV6())), null),
+      ),
+    );
 
   it('every job kind and state projects onto a valid v3 document', () => {
     for (const base of bases()) {

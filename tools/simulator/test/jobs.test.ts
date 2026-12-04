@@ -1,17 +1,20 @@
 // Jobs (Phase 4a spec 7.1, 4.11): one at a time (409 job_running, Phase 4b's vote and close
 // included), every answer schema-valid,
 // failures carry one of the documented codes, close() interrupts a running job, and setup without
-// sim-data accounts or bootstrap codes fails as bootstrap_unavailable.
+// sim-data accounts or bootstrap codes fails as bootstrap_unavailable. Phase 5b: views are v6 (the
+// count and cheat kinds), and status-v5.ts hides those kinds from the frozen v5 view.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   drawElectionForm,
   SimJobViewSchema,
   SimJobViewV5Schema,
+  SimJobViewV6Schema,
   SimStatusSchema,
   type SimJobView,
 } from '@vs/shared';
 import { JobRunner, simErrorOf } from '../src/jobs.js';
+import { toJobViewV5 } from '../src/status-v5.js';
 import { SimJobError } from '../src/errors.js';
 import { SimDataError } from '../src/store.js';
 import { TierError } from '../src/tiers.js';
@@ -56,6 +59,43 @@ describe('JobRunner', () => {
     assert.equal(SimJobViewV5Schema.parse(failed).state, 'failed');
     assert.deepEqual(failed.error, { code: 'setup_failed', message: 'pine refused the login' });
     assert.equal(failed.result, null);
+  });
+
+  it('runs the Phase 5b kinds (count, cheat) as v6 views; v5 shows them as no job', async () => {
+    const runner = new JobRunner({ now: () => new Date(), log: noLog });
+    const cheat = SimJobViewV6Schema.parse(
+      await runner.start('cheat', async (control) => {
+        control.election('sim-20261202-100000');
+        return {
+          kind: 'cheat',
+          electionId: 'sim-20261202-100000',
+          method: 'stuff',
+          tierId: 'pine',
+          countyId: 'pine',
+          optionId: 'rivers',
+          requested: 3,
+          affected: 3,
+        };
+      }).finished,
+    );
+    assert.equal(cheat.state, 'succeeded');
+    assert.equal(cheat.kind, 'cheat');
+    assert.equal(cheat.electionId, 'sim-20261202-100000');
+    assert.equal(toJobViewV5(cheat), null);
+    const count = SimJobViewV6Schema.parse(
+      await runner.start('count', async () => {
+        throw new SimJobError('not_closed', 'close voting first');
+      }).finished,
+    );
+    assert.deepEqual(count.error, { code: 'not_closed', message: 'close voting first' });
+    assert.equal(toJobViewV5(count), null);
+    // A v5 kind keeps its view in v5.
+    const setup = await runner.start('setup', async () => ({
+      kind: 'setup',
+      admin: true,
+      registrars: 3,
+    })).finished;
+    assert.deepEqual(SimJobViewV5Schema.parse(toJobViewV5(setup)), setup);
   });
 
   it('maps errors to codes and never passes an unknown error message on', () => {

@@ -35,6 +35,7 @@ export {
   signEntryHash,
   verifyEntrySignature,
   verifyChainSegment,
+  verifyBoardEntry,
 } from './board.js';
 export type {
   BoardEntryType,
@@ -62,5 +63,6 @@ export {
   computeActiveSetHash,
   totalsToJson,
   computeTotalsHash,
+  totalsJsonHash,
 } from './reconcile.js';
 export type { BallotRef, TotalsRow, TotalsJson } from './reconcile.js';

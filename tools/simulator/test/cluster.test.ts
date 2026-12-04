@@ -59,7 +59,10 @@ const logs: string[] = [];
 const bootstrapCodes: string[] = [];
 const secretsSeen: string[] = []; // codes and tokens handed to the test, never to be logged
 const peopleSeen: IdentityInput[] = []; // the people's own identities, never to be logged
-const ENROLLMENT_CODE_RE = /[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}/;
+// A code standing alone (no letter, digit or dash next to it): a run of digits inside a job's UUID
+// (about 1% of UUIDs hold one) is not a code.
+const ENROLLMENT_CODE_RE =
+  /(?<![0-9A-Za-z-])[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}(?![0-9A-Za-z-])/;
 
 async function post(path: string, body: unknown): Promise<{ status: number; json: unknown }> {
   const res = await fetch(`${base}${path}`, {

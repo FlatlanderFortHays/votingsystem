@@ -1,14 +1,15 @@
 // web/src/lib/map.ts (DESIGN 15): county rows and their shapes, grouping by state, the registered
 // voters colouring (state registry first, county count as fallback), value buckets, labels, and
 // the /election status colouring; the turnout colouring (Phase 4b: buckets, fallbacks, above 100%,
-// no data; per-team numbers never appear). Runs on the six-tier fixture (no shapes: table only) and on
-// hand-made shapes.
+// no data; per-team numbers never appear); Phase 5b: the cheating flags on any colouring. Runs on
+// the six-tier fixture (no shapes: table only) and on hand-made shapes.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { COUNTS_FORMAT, listCountyIds, type TierCounts } from '@vs/shared';
 import {
   bucketKey,
   countyAriaLabel,
+  FLAG_LEGEND_TEXT,
   groupRowsByState,
   mapCountyRows,
   noDataColouring,
@@ -24,8 +25,10 @@ import {
   turnoutText,
   turnoutValue,
   valueBuckets,
+  withFlags,
   type TurnoutCounts,
 } from '../src/lib/map.js';
+import type { CountyFlags } from '../src/lib/flags.js';
 import { cfg } from './helpers.js';
 
 const AT = '2026-12-01T12:00:00.000Z';
@@ -385,5 +388,69 @@ describe('turnout (Phase 4b)', () => {
     // Without a null row there is no "No data" legend entry.
     const full = turnoutColouring(rows.filter((r) => r.registered !== null));
     assert.equal(full.legend.length, 6);
+  });
+});
+
+// ---- Phase 5b: the cheating flags on any colouring ----
+
+describe('withFlags', () => {
+  const flags = (): CountyFlags[] => {
+    const none = { ballots: 6, rosterAliases: 6 };
+    const base = (countyId: string): CountyFlags => ({
+      countyId,
+      registered: 10,
+      numbers: { county: none, state: none, federal: none },
+      flag1: { flagged: false, reasons: [] },
+      flag2: {
+        flagged: false,
+        decision: { outcome: 'agreed', oddTier: null, reason: null, agreed: null },
+        reason: null,
+        unchecked: null,
+      },
+      flagged: false,
+    });
+    const pine = base('pine');
+    pine.flag1 = { flagged: true, reasons: ['…'] };
+    pine.flag2 = {
+      flagged: true,
+      decision: { outcome: 'two_of_three', oddTier: 'pine', reason: null, agreed: null },
+      reason: "The databases don't match: Pine County's differs from the other two.",
+      unchecked: null,
+    };
+    pine.flagged = true;
+    const harbor = base('harbor');
+    harbor.flag2 = { flagged: false, decision: null, reason: null, unchecked: 'could not check' };
+    return [pine, base('cedar'), harbor];
+  };
+
+  it('adds the outline set, the reason to the cell text and a Cheating flag column', () => {
+    const base = noDataColouring('Turnout');
+    const c = withFlags(base, flags(), cfg);
+    assert.deepEqual([...(c.flagged ?? [])], ['pine']);
+    assert.equal(
+      c.cell('pine').text,
+      "no data, flagged for cheating: more votes than registered; the databases don't match " +
+        '(odd one: Pine County)',
+    );
+    assert.equal(c.cell('pine').key, 'none'); // the fill keeps its colour; the outline is extra
+    assert.equal(c.cell('cedar').text, 'no data');
+    assert.deepEqual(
+      c.columns.map((col) => col.header),
+      ['Cheating flag'],
+    );
+    assert.deepEqual(
+      ['pine', 'cedar', 'harbor'].map((id) => c.columns[0]?.value(id)),
+      [
+        "Flagged: more votes than registered; the databases don't match (odd one: Pine County)",
+        'No',
+        'not checked',
+      ],
+    );
+    assert.equal(c.title, base.title);
+    assert.deepEqual(c.legend, base.legend);
+    assert.equal(FLAG_LEGEND_TEXT, 'Red dashed outline: flagged for cheating');
+    // Nothing flagged: an empty set, no outline.
+    assert.equal(withFlags(base, []).flagged?.size, 0);
+    assert.equal(base.flagged, undefined);
   });
 });

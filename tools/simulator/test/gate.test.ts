@@ -254,7 +254,7 @@ describe('simulator request gate', () => {
       'POST',
     );
     // The status routes are GET only; an unknown status version is not found.
-    expectError(await simRequest(t, { path: '/sim/status/v6' }), 404, 'not_found', 'v6');
+    expectError(await simRequest(t, { path: '/sim/status/v7' }), 404, 'not_found', 'v7');
     expectError(
       await simRequest(t, { method: 'POST', path: '/sim/status/v5' }),
       404,

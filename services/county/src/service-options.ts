@@ -7,6 +7,7 @@
 // and the alias-link deletion inside the follow loop's CLOSED apply; DESIGN 10).
 import type { RunTierServiceOptions } from '@vs/server-core';
 import { createAuthService } from '@vs/server-core/auth';
+import { createCountExtension } from '@vs/server-core/count';
 import { createCountsExtension } from '@vs/server-core/counts';
 import { createElectionFollowExtension } from '@vs/server-core/lifecycle';
 import { createVotingExtension } from '@vs/server-core/voting';
@@ -25,6 +26,8 @@ export const countyServiceOptions: Pick<RunTierServiceOptions, 'migrationsDirs' 
         auth.extension,
         createCountyRegistrationExtension(ctx, { auth }),
         createElectionFollowExtension(ctx, { onRecordApplied: voting.onRecordApplied }),
+        // Phase 5b: after the follow loop, so one runOnce applies record 5, then counts.
+        createCountExtension(ctx),
         createCountsExtension(ctx, { registeredVoters: countyRegisteredVoters }),
         createVotingExtension(ctx, { rosterReceiver: false }),
         voting.extension,

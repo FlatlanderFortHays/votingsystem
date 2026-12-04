@@ -79,7 +79,7 @@ export const FEDERAL_MAX_BODY_BYTES = 1024 * 1024;
 
 const defaultErr: Line = (line) => console.error(line);
 
-function loadConfig(path: string | undefined): JurisdictionsConfig {
+export function loadConfig(path: string | undefined): JurisdictionsConfig {
   return loadJurisdictionsConfig(resolve(path ?? DEFAULT_CONFIG_PATH));
 }
 
@@ -229,7 +229,11 @@ export async function runKeygen(
 // ---------------------------------------------------------------------------------------------
 // trustee:check (check-manifest)
 
-class CheckFailure extends Error {
+/**
+ * A failed check or command: exit 1 (I/O, network, unconfirmed) or 2 (refused). The message has no
+ * command prefix; each command prints `<prefix> <message>` (trustee:check:, trustee:decrypt:).
+ */
+export class CheckFailure extends Error {
   constructor(
     readonly exitCode: 1 | 2,
     message: string,
@@ -238,9 +242,11 @@ class CheckFailure extends Error {
   }
 }
 
-const fail = (reason: string, detail: string): CheckFailure =>
-  new CheckFailure(2, `${CHECK} FAILED (${reason}): ${detail}`);
-const ioError = (message: string): CheckFailure => new CheckFailure(1, `${CHECK} ${message}`);
+/** A refusal (exit 2): `FAILED (<reason>): <detail>`. */
+export const fail = (reason: string, detail: string): CheckFailure =>
+  new CheckFailure(2, `FAILED (${reason}): ${detail}`);
+/** An I/O, network or not-yet-confirmed problem (exit 1). */
+export const ioError = (message: string): CheckFailure => new CheckFailure(1, message);
 
 async function readLimited(response: Response, limit: number): Promise<string> {
   const declared = response.headers.get('content-length');
@@ -265,7 +271,7 @@ async function readLimited(response: Response, limit: number): Promise<string> {
 }
 
 /** GET a public JSON answer (redirects refused, a timeout, a body limit); `who` names the server. */
-async function fetchPublicJson(
+export async function fetchPublicJson(
   baseUrl: string,
   path: string,
   who: string,
@@ -309,10 +315,12 @@ async function fetchPublicJson(
   }
 }
 
-type FinalizedDetail = ElectionDetail & { manifest: NonNullable<ElectionDetail['manifest']> };
+export type FinalizedDetail = ElectionDetail & {
+  manifest: NonNullable<ElectionDetail['manifest']>;
+};
 
 /** Federal's public election detail; its manifest must be finalized. */
-async function fetchFederalDetail(
+export async function fetchFederalDetail(
   baseUrl: string,
   electionId: string,
   fetchImpl: typeof fetch,
@@ -334,7 +342,10 @@ async function fetchFederalDetail(
 }
 
 /** `--tier-url <tierId>=<baseUrl>` values, by tier id (states and counties only). */
-function parseTierUrls(values: readonly string[], cfg: JurisdictionsConfig): Map<string, string> {
+export function parseTierUrls(
+  values: readonly string[],
+  cfg: JurisdictionsConfig,
+): Map<string, string> {
   const followers = new Set(
     listTiers(cfg)
       .filter((t) => t.kind !== 'federal')
@@ -358,7 +369,7 @@ function parseTierUrls(values: readonly string[], cfg: JurisdictionsConfig): Map
 }
 
 /** A tier's base URL: --tier-url, else its public URL, else its local dev port. */
-function tierUrl(tier: TierInfo, overrides: ReadonlyMap<string, string>): string {
+export function tierUrl(tier: TierInfo, overrides: ReadonlyMap<string, string>): string {
   return overrides.get(tier.id) ?? tier.publicUrl ?? `http://127.0.0.1:${tier.devPort}`;
 }
 
@@ -394,7 +405,7 @@ async function tierView(
     );
   } catch (error) {
     if (!(error instanceof CheckFailure)) throw error;
-    return unconfirmed(error.message.slice(CHECK.length + 1));
+    return unconfirmed(error.message);
   }
   const parsed = TierElectionStatusSchema.safeParse(json);
   if (!parsed.success) return unconfirmed(`tier ${tier.id}'s answer is not an election status`);
@@ -455,6 +466,56 @@ async function readManifestFile(path: string): Promise<unknown> {
   } catch {
     throw ioError(`manifest file ${path} is not valid JSON`);
   }
+}
+
+/**
+ * The manifest checks of trustee:check, shared with trustee:decrypt: config's expectations (the
+ * federal key pinned in config), the signed manifest, this trustee's own key in it (a federal admin
+ * who uploaded a key in this trustee's name is `key_substituted`) and the share's secret matching
+ * that key. Throws CheckFailure (exit 1 for a config problem, 2 for a refusal).
+ */
+export function verifyTrusteeManifest(
+  cfg: JurisdictionsConfig,
+  share: TrusteeShareFile,
+  signed: unknown,
+): {
+  check: Extract<ReturnType<typeof verifySignedManifest>, { ok: true }>;
+  expected: ManifestExpectations;
+  index: number;
+} {
+  let expected: ManifestExpectations;
+  try {
+    expected = manifestExpectations(cfg, share.electionId);
+  } catch (error) {
+    throw ioError((error as Error).message);
+  }
+  const check = verifySignedManifest(signed, expected);
+  if (!check.ok) throw fail(check.reason, check.detail);
+  const trustees = check.manifest.trustees;
+  const index = trustees.findIndex((t) => t.trusteeId === share.trusteeId);
+  const mine = trustees[index];
+  if (mine === undefined) {
+    throw fail('key_missing', `the manifest has no key for trustee ${share.trusteeId}`);
+  }
+  if (mine.publicKey !== share.publicKey) {
+    throw fail(
+      'key_substituted',
+      `the manifest holds a different key for ${share.trusteeId}: someone replaced your key`,
+    );
+  }
+  let derived: string | null;
+  try {
+    derived = encodePoint(mulBase(decodeScalar(share.secretScalar)));
+  } catch {
+    derived = null;
+  }
+  if (derived !== share.publicKey) {
+    throw fail(
+      'share_mismatch',
+      `the secret in the share file does not match its public key ${share.publicKey}`,
+    );
+  }
+  return { check, expected, index };
 }
 
 /**
@@ -542,41 +603,10 @@ export async function runCheckManifest(
     const signed =
       detail !== null ? detail.manifest : await readManifestFile(values.manifest as string);
 
-    // 3. What config says the manifest must be; the federal key is the one pinned in config.
-    let expected: ManifestExpectations;
-    try {
-      expected = manifestExpectations(cfg, share.electionId);
-    } catch (error) {
-      throw ioError((error as Error).message);
-    }
-
-    // 4. Checks, first failure wins.
-    const check = verifySignedManifest(signed, expected);
-    if (!check.ok) throw fail(check.reason, check.detail);
+    // 3-4. What config says the manifest must be (the federal key pinned in config), then the
+    //      checks, first failure wins.
+    const { check, expected, index } = verifyTrusteeManifest(cfg, share, signed);
     const trustees = check.manifest.trustees;
-    const index = trustees.findIndex((t) => t.trusteeId === share.trusteeId);
-    const mine = trustees[index];
-    if (mine === undefined) {
-      throw fail('key_missing', `the manifest has no key for trustee ${share.trusteeId}`);
-    }
-    if (mine.publicKey !== share.publicKey) {
-      throw fail(
-        'key_substituted',
-        `the manifest holds a different key for ${share.trusteeId}: someone replaced your key`,
-      );
-    }
-    let derived: string | null;
-    try {
-      derived = encodePoint(mulBase(decodeScalar(share.secretScalar)));
-    } catch {
-      derived = null;
-    }
-    if (derived !== share.publicKey) {
-      throw fail(
-        'share_mismatch',
-        `the secret in the share file does not match its public key ${share.publicKey}`,
-      );
-    }
 
     // 5. Is this the manifest everyone else holds? Federal's own signed records first, then every
     //    state and county (each verified it independently and stored it at KEY_CEREMONY).
@@ -634,7 +664,7 @@ export async function runCheckManifest(
     return 0;
   } catch (error) {
     if (error instanceof CheckFailure) {
-      err(error.message);
+      err(`${CHECK} ${error.message}`);
       return error.exitCode;
     }
     throw error;

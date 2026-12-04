@@ -19,6 +19,18 @@ export type SimErrorCode =
   | 'demo_year_not_next' // Start next year: the requested year is not the current year + 1
   | 'demo_year_limit' // Start next year: more than DEMO_YEAR_MAX_AHEAD years past the calendar
   | 'election_open' // Start next year: federal still lists an OPEN election
+  // Phase 5b
+  | 'not_closed' // Count: the election is not closed yet
+  | 'cheat_too_late' // Simulate cheating: the count has started
+  | 'cheat_failed' // Simulate cheating: the insider's database write failed
+  | 'basis_refused' // Count: the count basis does not verify, or an agreeing tier refused it
+  | 'basis_equivocation' // Count: a tier holds another signed count basis
+  | 'count_unconfirmed' // Count: the agreeing tiers did not re-check the basis in time
+  | 'trustee_decrypt_failed' // Count: trustee:decrypt failed for a trustee
+  | 'lie_accepted' // Count: federal accepted a false decryption share
+  | 'results_missing' // Count: certify found a tier's result missing (after the retries)
+  | 'results_mismatch' // Count: certify found a tier's result different
+  | 'shares_missing' // Count: certify found a trustee's shares missing
   | 'interrupted'
   | 'internal';
 

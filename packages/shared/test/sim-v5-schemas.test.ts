@@ -202,8 +202,11 @@ describe('constants and requests', () => {
     assert.deepEqual(SIM_CHECK_IN, { ttlMs: 1_800_000, max: 2_000 });
     assert.deepEqual(SIM_PUBLIC_LIMITS.nextYearPerClient, rate(2, 3600));
     assert.deepEqual(SIM_PUBLIC_LIMITS.nextYearGlobal, rate(4, 3600));
+    // Phase 5b added the count and cheat limits to SIM_PUBLIC_LIMITS; v5 shows only its own keys.
+    const { countPerClient, countGlobal, cheatPerClient, cheatGlobal, ...limitsInV5 } =
+      SIM_PUBLIC_LIMITS;
     ok(SimLimitsV5Schema, {
-      ...SIM_PUBLIC_LIMITS,
+      ...limitsInV5,
       grantsTotal: 500,
       keptElections: 5,
     });

@@ -72,6 +72,9 @@ import { TierError } from './tiers.js';
 const FAILURE_RE = /^[a-z0-9_]{1,64}$/;
 
 /** A tier or client code as a votes-file failure code ([a-z0-9_]{1,64}). */
+/** The failure code of a simulated voter whose ballot two of the three databases confirmed. */
+export const PARTIAL_CAST = 'partial_cast';
+
 export function failureCode(code: string): string {
   const c = code
     .toLowerCase()
@@ -321,7 +324,9 @@ export async function runSimulateVoting(
   const voteOne = async (plan: Plan, entry: SimVoteEntry): Promise<VoterOutcome> => {
     const countyId = plan.county.id;
     const fail = async (code: string): Promise<VoterOutcome> => {
-      const failure = failureCode(code);
+      // A voter whose ballot already sits in two databases stays marked partial until it votes, so
+      // it is counted in `untallied` exactly once (review F3).
+      const failure = entry.failure === PARTIAL_CAST ? PARTIAL_CAST : failureCode(code);
       mark(entry, { state: 'failed', failure, seq: null, tc: null });
       await save(plan);
       sim.log('warn', 'simulated voter could not vote', { county: countyId, code: failure });
@@ -424,8 +429,24 @@ export async function runSimulateVoting(
         const bad = TIER_ROLES.map((r) => result.outcome.lines[r]).find(
           (l) => l.state !== 'confirmed',
         );
+        // Confirmed by two of the three databases: the two-of-three count will count it, so it is
+        // ground truth the simulator cannot attribute to a choice (untallied), never "a person on
+        // the site" (review F3).
+        const confirmed = TIER_ROLES.filter(
+          (r) => result.outcome.lines[r].state === 'confirmed',
+        ).length;
+        if (confirmed >= 2) {
+          if (entry.failure !== PARTIAL_CAST) plan.file.untallied += 1;
+          sim.log('warn', 'simulated ballot reached only some databases', {
+            county: countyId,
+            code: failureCode(bad?.problem?.code ?? bad?.state ?? 'not_confirmed'),
+          });
+          return fail(PARTIAL_CAST);
+        }
         return fail(bad?.problem?.code ?? bad?.state ?? 'not_confirmed');
       }
+      // A re-cast supersedes the partial ballot: it is counted once, with its choice now.
+      if (entry.failure === PARTIAL_CAST && plan.file.untallied > 0) plan.file.untallied -= 1;
       for (const [contestId, optionId] of Object.entries(result.choices)) {
         const counts = (plan.file.tally[contestId] ??= {});
         counts[optionId] = (counts[optionId] ?? 0) + 1;
@@ -440,8 +461,9 @@ export async function runSimulateVoting(
     // truth stays exact (sum(tally) + untallied = voted) instead of silently short.
     const bad = TIER_ROLES.map((r) => result.check[r]).find((l) => l.state !== 'active');
     if (bad !== undefined) return fail(bad.problem ?? `already_voted_${bad.state}`);
+    const wasPartial = entry.failure === PARTIAL_CAST; // already counted in untallied
     mark(entry, { state: 'voted', seq: result.last.seq, tc: result.last.tc, failure: null });
-    plan.file.untallied += 1;
+    if (!wasPartial) plan.file.untallied += 1;
     await save(plan);
     return 'skipped';
   };

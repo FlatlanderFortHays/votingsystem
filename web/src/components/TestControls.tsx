@@ -1,5 +1,5 @@
 // The staff roles panel (DESIGN 15, 20; hosting spec 5.3; Phase 5a: under Behind the scenes, Staff
-// roles, read from GET /sim/status/v5). The simulator's setup, "Become a registrar" and "Become
+// roles, read from GET /sim/status/v6). The simulator's setup, "Become a registrar" and "Become
 // election admin" (a one-time bootstrap code, shown once: it lives only in this component's state,
 // never in a URL, storage or a log, and is gone when the panel unmounts), what the automatic
 // simulated registrar is doing (counts only), and the limits of the shared demo. The job buttons
@@ -9,7 +9,7 @@ import {
   listCounties,
   type SimAccessGrant,
   type SimAutoApprove,
-  type SimStatusV5,
+  type SimStatusV6,
 } from '@vs/shared';
 import { useApp } from '../app-context.js';
 import {
@@ -87,7 +87,7 @@ function PanelBody({
   paused,
   access,
 }: {
-  status: SimStatusV5;
+  status: SimStatusV6;
   paused: number | null;
   access: AccessProps;
 }) {
@@ -154,7 +154,7 @@ function PanelBody({
 }
 
 /** Become a registrar (pick a county) or the election admin: a one-time code, shown once. */
-function AccessControls({ status, access }: { status: SimStatusV5; access: AccessProps }) {
+function AccessControls({ status, access }: { status: SimStatusV6; access: AccessProps }) {
   const { cfg } = useApp();
   const id = useId();
   const firstCounty = listCounties(cfg)[0]?.id ?? '';

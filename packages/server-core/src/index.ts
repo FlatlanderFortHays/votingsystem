@@ -30,13 +30,16 @@ export { alertDedupKey, listAlerts, recordAlert } from './alerts.js';
 export type { AlertDraft } from './alerts.js';
 export {
   computeReconcileSnapshot,
+  computeReconcileSummary,
   computeReconcileTcList,
   listBallotRefs,
   listKnownElections,
   listTotalsRows,
   snapshotDigest,
+  snapshotDigestWith,
   snapshotsMatch,
 } from './reconcile/snapshot.js';
+export { createSignedTierCheck } from './signed-tier.js';
 export { diffBallotRefs } from './reconcile/diff.js';
 export type { DiffItem } from './reconcile/diff.js';
 export { Reconciler } from './reconcile/reconciler.js';

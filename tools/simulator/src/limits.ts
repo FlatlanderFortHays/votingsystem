@@ -7,7 +7,8 @@
 // (counted). Job starts and grants peek first and hit only once they actually started or were
 // granted, so a 409 job_running, a bad body or a failed grant costs the visitor nothing; GET
 // /sim/status (every version), POST /sim/my-code, /sim/check-in and /sim/recovery-check-in are
-// counted on every request (a wrong status token included).
+// counted on every request (a wrong status token included). Phase 5b adds Count and Simulate
+// cheating (per client and global, peeked and hit like every job).
 import { createHmac, randomBytes } from 'node:crypto';
 import { SIM_PUBLIC_LIMITS, type SimRate } from '@vs/shared';
 import { RateLimiter } from '@vs/shared/node';
@@ -24,6 +25,8 @@ const GLOBAL_LIMITS: ReadonlySet<SimLimitName> = new Set([
   'voteGlobal',
   'closeGlobal',
   'nextYearGlobal',
+  'countGlobal',
+  'cheatGlobal',
 ]);
 
 /** Readable texts for a 429 (the website shows its own text from the code and retry-after). */
@@ -44,6 +47,11 @@ const LIMIT_TEXT: Record<SimLimitName, string> = {
   recoveryPerClient: 'too many passkey recoveries from your address',
   nextYearPerClient: 'too many Start next year requests from your address',
   nextYearGlobal: 'too many Start next year requests on this shared demo',
+  // Phase 5b
+  countPerClient: 'too many Count runs from your address',
+  countGlobal: 'too many Count runs on this shared demo',
+  cheatPerClient: 'too many simulated cheats from your address',
+  cheatGlobal: 'too many simulated cheats on this shared demo',
 };
 
 /**

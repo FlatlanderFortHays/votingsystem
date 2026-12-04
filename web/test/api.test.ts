@@ -4,6 +4,8 @@ import { describe, it } from 'node:test';
 import { ApiError, createApiClient, type FetchLike } from '../src/lib/api.js';
 import { describeError, isSessionEnded, passkeyErrorMessage } from '../src/lib/messages.js';
 import { TierNotDeployedError, type ApiTarget } from '../src/lib/tiers.js';
+import { RECONCILE_SUMMARY_FORMAT } from '@vs/shared';
+import { countWorld, ELECTION } from './count-fixtures.js';
 import { cfg, deployedConfig } from './helpers.js';
 
 const DEV: ApiTarget = { mode: 'dev', apiOrigin: null };
@@ -571,5 +573,120 @@ describe('Phase 5a api calls', () => {
       const text = describeError(new ApiError(409, code, 'server text'));
       assert.ok(!text.includes('server text'), code);
     }
+  });
+});
+
+describe('Phase 5b api calls', () => {
+  // Lazily built: the fixtures encrypt ballots and compute shares with the real crypto.
+  let w: ReturnType<typeof countWorld> | null = null;
+  const world = () => (w ??= countWorld());
+
+  it("reads federal's count view and every tier's results, summary and alerts (no token)", async () => {
+    const x = world();
+    const view = x.view([0]);
+    const results = x.tierResults('pine');
+    const summary = {
+      format: RECONCILE_SUMMARY_FORMAT,
+      tier: 'pine',
+      kind: 'county',
+      electionId: ELECTION,
+      asOf: '2026-12-04T00:00:00.000Z',
+      counties: [
+        {
+          snapshot: {
+            tier: 'pine',
+            electionId: ELECTION,
+            countyId: 'pine',
+            ...x.digests.pine,
+            asOf: '2026-12-04T00:00:00.000Z',
+          },
+          rosterAliases: 5,
+        },
+      ],
+    };
+    const alerts = { tier: 'pine', alerts: [] };
+    const { fetch, calls } = mockFetch((url) =>
+      url.endsWith('/count')
+        ? json(200, view)
+        : url.includes('/results')
+          ? json(200, results)
+          : url.includes('/reconcile/summary')
+            ? json(200, summary)
+            : json(200, alerts),
+    );
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    assert.deepEqual(await api.countView(ELECTION), view);
+    assert.deepEqual(await api.tierResults('pine', ELECTION), results);
+    assert.deepEqual(await api.reconcileSummary('pine', ELECTION), summary);
+    assert.deepEqual(await api.tierAlerts('pine', ELECTION, 'pine'), alerts);
+    assert.deepEqual(
+      calls.map((c) => [c.url, c.init.method, headersOf(c.init).authorization]),
+      [
+        [`/api/federal/elections/${ELECTION}/count`, 'GET', undefined],
+        [`/api/county/pine/results?election=${ELECTION}`, 'GET', undefined],
+        [`/api/county/pine/reconcile/summary?election=${ELECTION}`, 'GET', undefined],
+        [`/api/county/pine/alerts?election=${ELECTION}&county=pine&limit=500`, 'GET', undefined],
+      ],
+    );
+    // Each answer is parsed with its schema.
+    const { fetch: bad } = mockFetch(() => json(200, { ...view, format: 'vs-count/v0' }));
+    await rejectsWith(createApiClient({ cfg, target: DEV, fetch: bad }).countView(ELECTION), (e) =>
+      assert.equal(e.code, 'bad_response'),
+    );
+  });
+
+  it('starts the count, uploads shares (known fields only) and certifies with the admin token', async () => {
+    const x = world();
+    const view = x.view([0]);
+    const detail = x.detail(6);
+    const { fetch, calls } = mockFetch((url) =>
+      url.endsWith('/certify') ? json(200, detail) : json(201, view),
+    );
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    assert.deepEqual(await api.startCount(TOKEN, ELECTION), view);
+    const file = x.sharesFile(0);
+    await api.uploadShares(TOKEN, ELECTION, { ...file, extra: 'never sent' } as typeof file);
+    assert.deepEqual(await api.certify(TOKEN, ELECTION), detail);
+    assert.deepEqual(
+      calls.map((c) => [c.url, c.init.method, headersOf(c.init).authorization]),
+      [
+        [`/api/federal/elections/${ELECTION}/start-count`, 'POST', `Bearer ${TOKEN}`],
+        [`/api/federal/elections/${ELECTION}/shares`, 'POST', `Bearer ${TOKEN}`],
+        [`/api/federal/elections/${ELECTION}/certify`, 'POST', `Bearer ${TOKEN}`],
+      ],
+    );
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), { confirm: true });
+    assert.deepEqual(JSON.parse(calls[1]?.init.body as string), file);
+    assert.deepEqual(JSON.parse(calls[2]?.init.body as string), { confirm: true });
+    // A refused false share: the code and federal's message (naming the target) are shown.
+    const { fetch: refused } = mockFetch(() =>
+      json(400, {
+        error: 'invalid_share',
+        message:
+          'the share of auditor for county pine, contest president, option rivers has no valid proof; nothing was stored',
+      }),
+    );
+    await rejectsWith(
+      createApiClient({ cfg, target: DEV, fetch: refused }).uploadShares(TOKEN, ELECTION, file),
+      (e) => {
+        assert.equal(e.code, 'invalid_share');
+        assert.match(describeError(e), /has no valid proof.*county pine/);
+      },
+    );
+    const { fetch: missing } = mockFetch(() =>
+      json(409, {
+        error: 'results_missing',
+        message: 'cedar has not published its result for cedar yet',
+      }),
+    );
+    await rejectsWith(
+      createApiClient({ cfg, target: DEV, fetch: missing }).certify(TOKEN, ELECTION),
+      (e) =>
+        assert.equal(
+          describeError(e),
+          'Not every database has published its results yet. Try again in a few seconds. ' +
+            '(cedar has not published its result for cedar yet)',
+        ),
+    );
   });
 });

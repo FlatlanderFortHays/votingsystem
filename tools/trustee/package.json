@@ -7,7 +7,8 @@
     "node": ">=22.12.0"
   },
   "exports": {
-    ".": "./src/cli.ts"
+    ".": "./src/cli.ts",
+    "./decrypt": "./src/decrypt.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json"

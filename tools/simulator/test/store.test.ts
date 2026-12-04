@@ -7,7 +7,7 @@
 // with v1 files read against the template; the elections index (built from the files when
 // missing, capped at 100, never pruned).
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { SimStatusSchema, SimStatusV5Schema } from '@vs/shared';
@@ -745,6 +745,135 @@ describe('the simulator and its sim-data', () => {
         const view = await t.sim.setup();
         assert.equal(view.error?.code, 'sim_data_invalid');
         assert.match(view.error?.message ?? '', /state\.json/);
+      } finally {
+        await t.close();
+      }
+    } finally {
+      await dirs.remove();
+    }
+  });
+});
+
+// Phase 5b (spec 8.7): sim-data/cheats/<id>.json and counts/<id>.json (0600 in 0700 folders off
+// win32), the 10-per-election cap, deleteElection removing them, and the caches loaded at startup
+// (the status shows the cheats without their client tag, and the count summary).
+describe('SimStore cheats and count files', () => {
+  const E = 'sim-20261203-100000';
+  const cheat = (i: number) => ({
+    id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+    method: 'stuff' as const,
+    tierId: 'pine',
+    countyId: 'pine',
+    optionId: 'rivers',
+    requested: 5,
+    affected: 5,
+    at: NOW.toISOString(),
+    clientTag: i % 2 === 0 ? 'local' : '0a1b2c3d',
+  });
+  const summary = {
+    finishedAt: NOW.toISOString(),
+    basisHash: `${'B'.repeat(42)}A`,
+    certified: true,
+    refusals: [],
+    simulated: [{ countyId: 'pine', simulated: 3, untallied: 1 }],
+  };
+
+  it('appends cheats up to 10 per election, 0600 off win32; the 11th is sim_data_invalid', async () => {
+    const dirs = await tempRoot();
+    try {
+      const store = new SimStore(dirs.dataDir);
+      assert.deepEqual(await store.readCheats(E), []);
+      for (let i = 1; i <= 10; i++) {
+        const list = await store.appendCheat(E, cheat(i));
+        assert.equal(list.length, i);
+      }
+      await assert.rejects(store.appendCheat(E, cheat(11)), (e: Error) => {
+        assert.ok(e instanceof SimDataError);
+        assert.equal(e.code, 'sim_data_invalid');
+        return true;
+      });
+      const read = await store.readCheats(E);
+      assert.equal(read.length, 10);
+      assert.deepEqual(read[0], cheat(1));
+      if (!isWin) {
+        assert.equal((await stat(store.cheatsPath(E))).mode & 0o777, 0o600);
+        assert.equal((await stat(join(dirs.dataDir, 'cheats'))).mode & 0o777, 0o700);
+      }
+      // Concurrent appends are queued: none is lost.
+      const other = 'sim-20261203-110000';
+      await Promise.all([1, 2, 3].map((i) => store.appendCheat(other, cheat(i))));
+      assert.equal((await store.readCheats(other)).length, 3);
+    } finally {
+      await dirs.remove();
+    }
+  });
+
+  it('round-trips a count summary; deleteElection keeps the cheats and count files (F5)', async () => {
+    const dirs = await tempRoot();
+    try {
+      const store = new SimStore(dirs.dataDir);
+      assert.equal(await store.readCount(E), null);
+      await store.writeCount(E, summary);
+      assert.deepEqual(await store.readCount(E), summary);
+      if (!isWin) assert.equal((await stat(store.countPath(E))).mode & 0o777, 0o600);
+      await store.appendCheat(E, cheat(1));
+      await store.deleteElection(E);
+      // Kept: the databases still hold what the cheats did, and the cap must not start over.
+      assert.deepEqual(await store.readCount(E), summary);
+      assert.equal((await store.readCheats(E)).length, 1);
+      await store.deleteElection(E); // already gone: fine
+      await rm(store.cheatsPath(E));
+      // An invalid file names the path and fields only.
+      await mkdir(join(dirs.dataDir, 'cheats'), { recursive: true });
+      await writeFile(
+        store.cheatsPath(E),
+        JSON.stringify({ format: 'vs-sim-cheats/v1', electionId: E, cheats: [{ secret: 'x' }] }),
+      );
+      await assert.rejects(store.readCheats(E), (e: Error) => {
+        assert.ok(e instanceof SimDataError);
+        assert.equal(e.message.includes('"x"'), false);
+        assert.match(e.message, /cheats/);
+        return true;
+      });
+    } finally {
+      await dirs.remove();
+    }
+  });
+
+  it('the caches are loaded at startup: v6 shows the cheats (no client tag) and the count', async () => {
+    const dirs = await tempRoot();
+    try {
+      const store = new SimStore(dirs.dataDir);
+      await store.openState('test-instance', NOW);
+      await store.writeIndex([
+        {
+          electionId: E,
+          createdAt: NOW.toISOString(),
+          title: 'Mock Election',
+          year: 2026,
+          teams: [
+            { optionId: 'rivers', label: 'Owls' },
+            { optionId: 'summit', label: 'Foxes' },
+          ],
+          includeOptional: [],
+        },
+      ]);
+      await store.appendCheat(E, cheat(1));
+      await store.writeCount(E, summary);
+      await store.flush();
+      const t = await startTestSim({ now: () => NOW }, dirs);
+      try {
+        const v6 = t.sim.statusV6();
+        const e = v6.elections[0];
+        assert.ok(e);
+        const { id: _id, clientTag: _tag, ...view } = cheat(1);
+        assert.deepEqual(e.cheats, [view]);
+        assert.deepEqual(e.count, summary);
+        assert.equal(JSON.stringify(v6).includes('clientTag'), false);
+        // v5 has neither.
+        const v5 = SimStatusV5Schema.parse(t.sim.statusV5());
+        assert.equal('cheats' in (v5.elections[0] ?? {}), false);
+        assert.equal('count' in (v5.elections[0] ?? {}), false);
       } finally {
         await t.close();
       }

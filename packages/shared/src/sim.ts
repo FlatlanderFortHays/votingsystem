@@ -4,13 +4,16 @@
 // API origin, cross-origin from the production site. Browser-safe (zod only).
 import { z } from 'zod';
 import { EnrollmentCodeSchema } from './codes.js';
+import { CountyOutcomeSchema, MAX_COUNT_REFUSALS, WithheldReasonSchema } from './count.js';
 import {
   B64u32Schema,
+  ContestIdSchema,
   CountSchema,
   ElectionIdSchema,
   IsoTimestampSchema,
   OptionIdSchema,
   TierIdSchema,
+  TrusteeIdSchema,
   UuidSchema,
 } from './primitives.js';
 import {
@@ -59,6 +62,10 @@ export const SIM_PATHS = {
   checkIn: '/sim/check-in',
   recoveryCheckIn: '/sim/recovery-check-in',
   nextYear: '/sim/next-year',
+  // Phase 5b
+  statusV6: '/sim/status/v6',
+  count: '/sim/count', // POST: the Count job (start, shares, results, certify)
+  cheat: '/sim/cheat', // POST: Simulate cheating
 } as const;
 
 /**
@@ -148,6 +155,11 @@ export const SIM_PUBLIC_LIMITS = {
   recoveryPerClient: { max: 10, windowS: 600 },
   nextYearPerClient: { max: 2, windowS: 3600 }, // Start next year disrupts every visitor
   nextYearGlobal: { max: 4, windowS: 3600 },
+  // Phase 5b
+  countPerClient: { max: 4, windowS: 3600 }, // Count
+  countGlobal: { max: 12, windowS: 3600 },
+  cheatPerClient: { max: 4, windowS: 3600 }, // Simulate cheating
+  cheatGlobal: { max: 12, windowS: 3600 },
 } as const satisfies Record<string, { max: number; windowS: number }>;
 /** Registrar and admin grants a data folder ever hands out (both modes; persisted in sim-data). */
 export const SIM_GRANTS_TOTAL = 500;
@@ -732,6 +744,195 @@ export const SimStatusV5Schema = z
     message: 'limits are shown exactly in public mode',
   });
 
+// ---- Phase 5b: status v6 (GET /sim/status/v6), the count and cheat jobs ----
+// v5 (GET /sim/status/v5) is frozen at its bd3c087 shape for the deployed site: the simulator
+// projects v6 onto it (a count or cheat job shows as `job: null`, the new limits are left out).
+
+export const SIM_STATUS_V6_FORMAT = 'vs-sim-status/v6';
+/** Simulate cheating's bounds (both modes): N per cheat, cheats per election. */
+export const SIM_CHEAT = { maxBallots: 50, perElection: 10 } as const;
+
+export const SimCheatMethodSchema = z.enum(['stuff', 'toss', 'edit']);
+export const SimCountRequestSchema = z.strictObject({
+  electionId: ElectionIdSchema,
+  lyingTrustee: TrusteeIdSchema.nullable().default(null),
+});
+export const SimCheatRequestSchema = z
+  .strictObject({
+    electionId: ElectionIdSchema,
+    method: SimCheatMethodSchema,
+    countyId: TierIdSchema, // whose ballots; edit writes into that county's STATE database
+    optionId: OptionIdSchema.nullable().default(null), // the team (headline contest); null for toss
+    count: z.int().min(1).max(SIM_CHEAT.maxBallots),
+  })
+  .refine((b) => (b.method === 'toss') === (b.optionId === null), {
+    path: ['optionId'],
+    message: 'stuff and edit name a team; toss names none',
+  });
+export const SimShareRefusalSchema = z.strictObject({
+  trusteeId: TrusteeIdSchema,
+  countyId: TierIdSchema,
+  contestId: ContestIdSchema,
+  optionId: OptionIdSchema,
+  at: IsoTimestampSchema,
+});
+export const SimCountResultSchema = z.strictObject({
+  kind: z.literal('count'),
+  electionId: ElectionIdSchema,
+  basisHash: B64u32Schema,
+  counties: z
+    .array(
+      z.strictObject({
+        countyId: TierIdSchema,
+        outcome: CountyOutcomeSchema,
+        oddTier: TierIdSchema.nullable(),
+        reason: WithheldReasonSchema.nullable(),
+      }),
+    )
+    .max(256),
+  refusals: z.array(SimShareRefusalSchema).max(MAX_COUNT_REFUSALS),
+  results: z.strictObject({ published: CountSchema, total: CountSchema }), // tiers fully verified
+  certified: z.boolean(),
+  comparison: z.strictObject({
+    counted: CountSchema,
+    simulated: CountSchema,
+    untallied: CountSchema,
+    people: z.int(),
+  }),
+});
+export const SimCheatResultSchema = z.strictObject({
+  kind: z.literal('cheat'),
+  electionId: ElectionIdSchema,
+  method: SimCheatMethodSchema,
+  tierId: TierIdSchema, // the database written
+  countyId: TierIdSchema,
+  optionId: OptionIdSchema.nullable(),
+  requested: z.int().min(1).max(SIM_CHEAT.maxBallots),
+  affected: CountSchema, // ballots actually written, deleted or rewritten
+});
+export const SimJobKindV6Schema = z.enum([
+  'setup',
+  'create',
+  'register',
+  'vote',
+  'close',
+  'next_year',
+  'count',
+  'cheat',
+]);
+export const SimJobResultV6Schema = z.discriminatedUnion('kind', [
+  SimSetupResultSchema,
+  SimCreateResultSchema,
+  SimRegisterResultV5Schema,
+  SimVoteResultSchema,
+  SimCloseResultSchema,
+  SimNextYearResultSchema,
+  SimCountResultSchema,
+  SimCheatResultSchema,
+]);
+/** Exactly SimJobViewV5Schema's fields and rules, with the v6 kinds and results. */
+export const SimJobViewV6Schema = z
+  .strictObject({
+    jobId: UuidSchema,
+    kind: SimJobKindV6Schema,
+    state: SimJobStateSchema,
+    startedAt: IsoTimestampSchema,
+    finishedAt: IsoTimestampSchema.nullable(),
+    step: z.string().max(200), // human text, never PII, codes, tokens, names or team names
+    done: CountSchema,
+    total: CountSchema,
+    error: SimErrorSchema.nullable(),
+    result: SimJobResultV6Schema.nullable(),
+    electionId: ElectionIdSchema.nullable(),
+  })
+  .superRefine((j, ctx) => {
+    const issue = (path: PropertyKey[], message: string): void => {
+      ctx.addIssue({ code: 'custom', path, message });
+    };
+    switch (j.state) {
+      case 'running':
+        if (j.finishedAt !== null) issue(['finishedAt'], 'a running job has no finishedAt');
+        if (j.error !== null) issue(['error'], 'a running job has no error');
+        if (j.result !== null) issue(['result'], 'a running job has no result');
+        break;
+      case 'succeeded':
+        if (j.finishedAt === null) issue(['finishedAt'], 'a finished job has a finishedAt');
+        if (j.error !== null) issue(['error'], 'a succeeded job has no error');
+        if (j.result === null) issue(['result'], 'a succeeded job has a result');
+        else if (j.result.kind !== j.kind) issue(['result', 'kind'], 'result.kind must equal kind');
+        break;
+      case 'failed':
+        if (j.finishedAt === null) issue(['finishedAt'], 'a finished job has a finishedAt');
+        if (j.error === null) issue(['error'], 'a failed job has an error');
+        if (j.result !== null) issue(['result'], 'a failed job has no result');
+        break;
+    }
+    if (j.done > j.total) issue(['done'], 'done must not exceed total');
+  });
+export const SimCheatViewSchema = z.strictObject({
+  method: SimCheatMethodSchema,
+  tierId: TierIdSchema,
+  countyId: TierIdSchema,
+  optionId: OptionIdSchema.nullable(),
+  requested: z.int().min(1).max(SIM_CHEAT.maxBallots),
+  affected: CountSchema,
+  at: IsoTimestampSchema,
+});
+export const SimCountSummarySchema = z.strictObject({
+  finishedAt: IsoTimestampSchema,
+  basisHash: B64u32Schema,
+  certified: z.boolean(),
+  refusals: z.array(SimShareRefusalSchema).max(MAX_COUNT_REFUSALS),
+  // the simulator's ground truth, per county, headline contest only (from the votes files): how
+  // many simulated voters' choices it recorded and how many ballots it cast without recording the
+  // choice. Never the per-team split: next to the county's decrypted result it would reveal how the
+  // people on the site voted (review F2).
+  simulated: z
+    .array(
+      z.strictObject({
+        countyId: TierIdSchema,
+        simulated: CountSchema,
+        untallied: CountSchema,
+      }),
+    )
+    .max(256),
+});
+export const SimElectionViewV6Schema = z.strictObject({
+  ...SimElectionViewSchema.shape,
+  cheats: z.array(SimCheatViewSchema).max(SIM_CHEAT.perElection), // oldest first
+  count: SimCountSummarySchema.nullable(), // set by a Count job of the simulator
+});
+export const SimLimitsV6Schema = z.strictObject({
+  ...SimLimitsV5Schema.shape,
+  countPerClient: SimRateSchema,
+  countGlobal: SimRateSchema,
+  cheatPerClient: SimRateSchema,
+  cheatGlobal: SimRateSchema,
+  cheatsPerElection: CountSchema, // SIM_CHEAT.perElection
+  cheatMaxBallots: CountSchema, // SIM_CHEAT.maxBallots
+});
+export const SimStatusV6Schema = z
+  .strictObject({
+    format: z.literal(SIM_STATUS_V6_FORMAT),
+    mode: SimModeSchema,
+    ready: z.boolean(), // setup done: admin and every county's registrar work
+    setup: SimStatusV5Schema.shape.setup,
+    year: SimYearViewSchema,
+    elections: z.array(SimElectionViewV6Schema).max(SIM_STATUS_MAX_ELECTIONS), // newest first
+    voters: SimStatusV5Schema.shape.voters,
+    job: SimJobViewV6Schema.nullable(), // the running job, else the last finished one since start
+    codesWaiting: CountSchema,
+    checkInsWaiting: CountSchema,
+    autoApprove: SimAutoApproveSchema,
+    access: SimAccessSummarySchema,
+    cheat: z.strictObject({ available: z.boolean() }), // a cheat callback is configured
+    limits: SimLimitsV6Schema.nullable(), // public mode: the limits in force; local mode: null
+  })
+  .refine((st) => (st.mode === 'public') === (st.limits !== null), {
+    path: ['limits'],
+    message: 'limits are shown exactly in public mode',
+  });
+
 /** 201 answer of become-registrar / become-admin: shown once to the requester, never stored. */
 export const SimAccessGrantSchema = z.strictObject({
   format: z.literal(SIM_GRANT_FORMAT),
@@ -812,3 +1013,19 @@ export type SimYearView = z.infer<typeof SimYearViewSchema>;
 export type SimElectionView = z.infer<typeof SimElectionViewSchema>;
 export type SimLimitsV5 = z.infer<typeof SimLimitsV5Schema>;
 export type SimStatusV5 = z.infer<typeof SimStatusV5Schema>;
+export type SimCheatMethod = z.infer<typeof SimCheatMethodSchema>;
+export type SimCountRequest = z.infer<typeof SimCountRequestSchema>;
+export type SimCountRequestInput = z.input<typeof SimCountRequestSchema>;
+export type SimCheatRequest = z.infer<typeof SimCheatRequestSchema>;
+export type SimCheatRequestInput = z.input<typeof SimCheatRequestSchema>;
+export type SimShareRefusal = z.infer<typeof SimShareRefusalSchema>;
+export type SimCountResult = z.infer<typeof SimCountResultSchema>;
+export type SimCheatResult = z.infer<typeof SimCheatResultSchema>;
+export type SimJobKindV6 = z.infer<typeof SimJobKindV6Schema>;
+export type SimJobResultV6 = z.infer<typeof SimJobResultV6Schema>;
+export type SimJobViewV6 = z.infer<typeof SimJobViewV6Schema>;
+export type SimCheatView = z.infer<typeof SimCheatViewSchema>;
+export type SimCountSummary = z.infer<typeof SimCountSummarySchema>;
+export type SimElectionViewV6 = z.infer<typeof SimElectionViewV6Schema>;
+export type SimLimitsV6 = z.infer<typeof SimLimitsV6Schema>;
+export type SimStatusV6 = z.infer<typeof SimStatusV6Schema>;

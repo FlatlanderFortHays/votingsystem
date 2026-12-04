@@ -5,7 +5,7 @@ import {
   CredentialRevokeReasonSchema,
   PrincipalRoleSchema,
 } from './auth.js';
-import { DecryptionShareSchema } from './ballot.js';
+import { DecryptionSharesBodySchema, ResultBodySchema, SignedCountBasisSchema } from './count.js';
 import { SignedDemoYearRecordSchema } from './demo-year.js';
 import { SignedElectionRecordSchema } from './election.js';
 import { SignedManifestSchema } from './manifest.js';
@@ -15,12 +15,10 @@ import {
   B64u64Schema,
   b64uString,
   BoardSeqSchema,
-  ContestIdSchema,
   CountSchema,
   ElectionIdSchema,
   ElectionStateSchema,
   IsoTimestampSchema,
-  OptionIdSchema,
   SeqSchema,
   TierIdSchema,
 } from './primitives.js';
@@ -39,6 +37,7 @@ export const BOARD_ENTRY_TYPES = [
   'result',
   'alias_links_deleted',
   'demo_year',
+  'count_basis',
 ] as const;
 export const BoardEntryTypeSchema = z.enum(BOARD_ENTRY_TYPES);
 export type BoardEntryType = z.infer<typeof BoardEntryTypeSchema>;
@@ -108,20 +107,10 @@ export const BoardBodySchemas = {
     tc: B64u32Schema,
   }),
   alert: AlertBodySchema,
-  decryption_share: z.strictObject({
-    electionId: ElectionIdSchema,
-    share: DecryptionShareSchema,
-  }),
-  result: z.strictObject({
-    electionId: ElectionIdSchema,
-    countyId: TierIdSchema,
-    contests: z.array(
-      z.strictObject({
-        contestId: ContestIdSchema,
-        options: z.array(z.strictObject({ optionId: OptionIdSchema, count: CountSchema })),
-      }),
-    ),
-  }),
+  // Phase 5b: one entry per trustee per tier, the shares this tier verified and stored.
+  decryption_share: DecryptionSharesBodySchema,
+  // Phase 5b: this tier's result for one county (counted, disputed or withheld).
+  result: ResultBodySchema,
   // The county deleted every alias -> voter link of the election in the transaction that applied
   // CLOSED (THREAT_MODEL S24); `deleted` is how many. County boards only.
   alias_links_deleted: z.strictObject({
@@ -133,6 +122,9 @@ export const BoardBodySchemas = {
   // Phase 5a: federal's signed "Start next year" record, appended word for word by every tier that
   // verified and applied it (federal too, when it signs one).
   demo_year: SignedDemoYearRecordSchema,
+  // Phase 5b: federal's signed count basis, appended word for word by federal and by every tier
+  // that re-checked and accepted it.
+  count_basis: SignedCountBasisSchema,
 } as const satisfies Record<BoardEntryType, z.ZodType>;
 
 export type BoardBody<T extends BoardEntryType> = z.infer<(typeof BoardBodySchemas)[T]>;
@@ -163,6 +155,7 @@ export const BoardEntryWireSchema = z.discriminatedUnion('entryType', [
   wireEntry('result'),
   wireEntry('alias_links_deleted'),
   wireEntry('demo_year'),
+  wireEntry('count_basis'),
 ]);
 export type BoardEntryWire = z.infer<typeof BoardEntryWireSchema>;
 

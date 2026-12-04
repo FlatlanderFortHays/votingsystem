@@ -10,7 +10,15 @@ import {
   type BallotRef,
   type TotalsRow,
 } from '@vs/crypto/ledger';
-import type { ReconcileSnapshot, ReconcileTcList, SnapshotDigest } from '@vs/shared';
+import {
+  RECONCILE_SUMMARY_FORMAT,
+  ReconcileSummarySchema,
+  type ReconcileSnapshot,
+  type ReconcileSummary,
+  type ReconcileTcList,
+  type SnapshotDigest,
+  type TierKind,
+} from '@vs/shared';
 import { withTransaction, type Pool, type Queryable } from '../db.js';
 
 export async function listBallotRefs(
@@ -73,6 +81,29 @@ async function snapshotTx<T>(
   );
 }
 
+// The five digest fields and the snapshot of one county, on the caller's client / transaction.
+async function snapshotWith(
+  q: Queryable,
+  tierId: string,
+  electionId: string,
+  countyId: string,
+  asOf: string,
+): Promise<ReconcileSnapshot> {
+  const refs = await listBallotRefs(q, electionId, countyId);
+  const totals = await listTotalsRows(q, electionId, countyId);
+  return {
+    tier: tierId,
+    electionId,
+    countyId,
+    ballotCount: selectActiveRefs(refs).length,
+    submissionCount: refs.length,
+    activeSetHash: bytesToB64u(computeActiveSetHash(electionId, countyId, refs)),
+    submissionSetHash: bytesToB64u(computeSubmissionSetHash(electionId, countyId, refs)),
+    totalsHash: bytesToB64u(computeTotalsHash(electionId, countyId, totals)),
+    asOf,
+  };
+}
+
 // An unknown election or a county without ballots yields a valid zero snapshot (not a 404), so
 // two empty tiers match.
 export async function computeReconcileSnapshot(
@@ -81,20 +112,59 @@ export async function computeReconcileSnapshot(
   electionId: string,
   countyId: string,
 ): Promise<ReconcileSnapshot> {
+  return snapshotTx(pool, (q, asOf) => snapshotWith(q, tierId, electionId, countyId, asOf));
+}
+
+/**
+ * Phase 5b (spec 7.2): the five digest fields of one county computed on the caller's client or
+ * transaction, exactly as computeReconcileSnapshot computes them (federal's start-count re-checks
+ * its own observation inside its transaction; the count step compares its own totals).
+ */
+export async function snapshotDigestWith(
+  q: Queryable,
+  electionId: string,
+  countyId: string,
+): Promise<SnapshotDigest> {
+  return snapshotDigest(
+    await snapshotWith(q, 'unused', electionId, countyId, new Date(0).toISOString()),
+  );
+}
+
+/**
+ * Phase 5b (spec 7.2): GET /reconcile/summary. Every county of this tier's scope (config order)
+ * from one repeatable-read read-only snapshot: its ReconcileSnapshot (exactly
+ * computeReconcileSnapshot's values) and the distinct aliases in its roster (roster_keys), so the
+ * browser's cheating checks can compare the three tiers and the roster with the registered voters.
+ * An unknown election gives zero snapshots, as GET /reconcile does. Parsed before it leaves.
+ */
+export async function computeReconcileSummary(
+  pool: Pool,
+  tier: { id: string; kind: TierKind; scope: readonly string[] },
+  electionId: string,
+): Promise<ReconcileSummary> {
   return snapshotTx(pool, async (q, asOf) => {
-    const refs = await listBallotRefs(q, electionId, countyId);
-    const totals = await listTotalsRows(q, electionId, countyId);
-    return {
-      tier: tierId,
+    const { rows } = await q.query<{ county_id: string; n: number }>(
+      `SELECT county_id, count(DISTINCT alias)::int AS n FROM roster_keys
+        WHERE election_id = $1 AND county_id = ANY($2::text[])
+        GROUP BY county_id`,
+      [electionId, [...tier.scope]],
+    );
+    const roster = new Map(rows.map((r) => [r.county_id, r.n]));
+    const counties: ReconcileSummary['counties'] = [];
+    for (const countyId of tier.scope) {
+      counties.push({
+        snapshot: await snapshotWith(q, tier.id, electionId, countyId, asOf),
+        rosterAliases: roster.get(countyId) ?? 0,
+      });
+    }
+    return ReconcileSummarySchema.parse({
+      format: RECONCILE_SUMMARY_FORMAT,
+      tier: tier.id,
+      kind: tier.kind,
       electionId,
-      countyId,
-      ballotCount: selectActiveRefs(refs).length,
-      submissionCount: refs.length,
-      activeSetHash: bytesToB64u(computeActiveSetHash(electionId, countyId, refs)),
-      submissionSetHash: bytesToB64u(computeSubmissionSetHash(electionId, countyId, refs)),
-      totalsHash: bytesToB64u(computeTotalsHash(electionId, countyId, totals)),
       asOf,
-    };
+      counties,
+    });
   });
 }
 

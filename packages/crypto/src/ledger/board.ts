@@ -1,3 +1,4 @@
+import { b64uToBytes } from './base64url.js';
 import { bytesToHex, concatBytes, equalBytes, lp, lpUtf8, u64be } from './bytes.js';
 import { signTagged, SIG_TAGS, verifyTagged } from './ed25519.js';
 import { JcsError } from './errors.js';
@@ -18,6 +19,7 @@ export const BOARD_ENTRY_TYPES = [
   'result',
   'alias_links_deleted',
   'demo_year',
+  'count_basis',
 ] as const;
 export type BoardEntryType = (typeof BOARD_ENTRY_TYPES)[number];
 
@@ -151,4 +153,39 @@ export function verifyChainSegment(
     cursor = { seq: entry.seq, hash: entry.entryHash };
   }
   return { ok: true, cursor };
+}
+
+/**
+ * One board entry as served (b64u fields): recomputes entryHash from (prevHash, seq, entryType,
+ * body) and verifies sig under the tier key (b64u 32 bytes). False for an unknown entry type, bad
+ * encoding, a non-canonical body. Never throws.
+ */
+export function verifyBoardEntry(
+  entry: {
+    seq: number;
+    prevHash: string;
+    entryType: string;
+    body: unknown;
+    entryHash: string;
+    sig: string;
+  },
+  publicKey: string,
+): boolean {
+  try {
+    if (!isBoardEntryType(entry.entryType)) return false;
+    const prevHash = b64uToBytes(entry.prevHash, 32);
+    const entryHash = b64uToBytes(entry.entryHash, 32);
+    const sig = b64uToBytes(entry.sig, 64);
+    const key = b64uToBytes(publicKey, 32);
+    const hash = computeEntryHash({
+      prevHash,
+      seq: entry.seq,
+      entryType: entry.entryType,
+      body: entry.body,
+    });
+    if (!equalBytes(hash, entryHash)) return false;
+    return verifyEntrySignature(entryHash, sig, key);
+  } catch {
+    return false;
+  }
 }

@@ -1,7 +1,9 @@
 // Simulated elections (Phase 5a, DESIGN 15, 20): the election wizard's list. The current demo year
 // (federal's signed records, checked in this browser) with Start next year; New election; and the
-// simulator's elections with their name, year, teams, federal's (unsigned) state and turnout. The
-// winner comes in the next phase. Names and team names are untrusted text, rendered as text.
+// simulator's elections with their name, year, teams, federal's (unsigned) state and turnout.
+// Phase 5b: the Winner column says "Counting" while federal counts, and once certified what
+// federal's signed results say (every entry checked here against federal's pinned key). Names and
+// team names are untrusted text, rendered as text.
 import { useEffect, useState } from 'react';
 import type { ElectionList, TierCounts } from '@vs/shared';
 import { useApp } from '../app-context.js';
@@ -10,9 +12,11 @@ import { PausedNote, SimJobView, SimStatusNotice } from '../components/SimJob.js
 import { demoYearText, nextYearAvailable } from '../lib/demo-year.js';
 import {
   electionListRows,
+  federalWinnerText,
   LIST_REFRESH_MS,
   turnoutCandidates,
   turnoutSummary,
+  winnerCandidates,
   type TurnoutSummary,
 } from '../lib/elections.js';
 import { describeError } from '../lib/messages.js';
@@ -148,6 +152,7 @@ function ElectionTable({
   const { api, cfg } = useApp();
   const [federal, setFederal] = useState<ElectionList | null>(null);
   const [turnouts, setTurnouts] = useState<ReadonlyMap<string, TurnoutSummary>>(new Map());
+  const [winners, setWinners] = useState<ReadonlyMap<string, string>>(new Map());
   const ids = elections.map((e) => e.electionId).join(',');
 
   usePolling(
@@ -171,9 +176,24 @@ function ElectionTable({
           next.set(electionId, turnoutSummary(cfg, electionId, answers));
         }),
       );
+      // Certified elections: federal's signed results, every entry verified in this browser.
+      const nextWinners = new Map<string, string>();
+      await Promise.all(
+        winnerCandidates(elections, list).map(async (electionId) => {
+          const teams = elections.find((e) => e.electionId === electionId)?.teams ?? [];
+          try {
+            const answer = await api.tierResults(cfg.federal.id, electionId);
+            const text = federalWinnerText(cfg, answer, teams);
+            if (text !== null) nextWinners.set(electionId, text);
+          } catch {
+            // left out: the cell says "Certified"
+          }
+        }),
+      );
       if (isCurrent()) {
         setFederal(list);
         setTurnouts(next);
+        setWinners(nextWinners);
       }
       return { ok: list !== null, running: false };
     },
@@ -183,7 +203,7 @@ function ElectionTable({
 
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => setNow(Date.now()), [federal]);
-  const rows = electionListRows(elections, federal, turnouts);
+  const rows = electionListRows(elections, federal, turnouts, winners);
   if (rows.length === 0) {
     return <p>No simulated election yet. Press New election to create the first one.</p>;
   }
@@ -220,7 +240,7 @@ function ElectionTable({
                 </td>
                 <td data-label="Status">{r.status}</td>
                 <td data-label="Turnout">{r.turnout}</td>
-                <td className="hint winner" data-label="Winner">
+                <td className="winner" data-label="Winner">
                   {r.winner}
                 </td>
               </tr>
@@ -230,8 +250,9 @@ function ElectionTable({
       </div>
       <p className="hint">
         Status and turnout are what federal and the states report (unsigned, refreshed every 30
-        seconds; turnout for the newest 10 elections). Each election's page checks federal's
-        signatures in your browser.{' '}
+        seconds; turnout for the newest 10 elections). The winner of a certified election is what
+        federal's signed results say, each signature checked in your browser; each election's page
+        checks every database's results.{' '}
         {federal !== null && `Last refreshed ${formatTime(new Date(now).toISOString())}.`}
       </p>
     </>

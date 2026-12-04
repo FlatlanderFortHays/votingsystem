@@ -138,6 +138,14 @@ export function computeTotalsHash(
   countyId: string,
   rows: readonly TotalsRow[],
 ): Uint8Array {
-  const json = totalsToJson(electionId, countyId, rows);
+  return totalsJsonHash(totalsToJson(electionId, countyId, rows));
+}
+
+/**
+ * SHA-256(lpUtf8('vs/reconcile/totals/v1') || JCS(json)): equals computeTotalsHash(e, c, rows)
+ * whenever json === totalsToJson(e, c, rows). Phase 5b: hashes the agreed totals carried by the
+ * count basis and served by GET /totals.
+ */
+export function totalsJsonHash(json: TotalsJson): Uint8Array {
   return sha256(concatBytes(lpUtf8(TOTALS_TAG), canonicalizeToBytes(json)));
 }

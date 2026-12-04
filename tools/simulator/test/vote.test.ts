@@ -619,9 +619,11 @@ describe('Simulate voting: outcomes', () => {
       );
       const pine = await votes(r, E_NEW, 'pine');
       const byState = pine.voters.map((v) => [v.state, v.failure, v.seq]).sort();
+      // Voter 3's ballot reached the county and the state but not federal: the two-of-three count
+      // counts it, so it is 'partial_cast' and in untallied, never "a person on the site" (F3).
       assert.deepEqual(byState, [
         ['failed', 'already_voted_superseded', null],
-        ['failed', 'service_unavailable_', null],
+        ['failed', 'partial_cast', null],
         ['voted', null, 2],
       ]);
       assert.deepEqual(
@@ -630,8 +632,10 @@ describe('Simulate voting: outcomes', () => {
         'a ballot that is not confirmed at all three is not counted',
       );
       // The voter found already voted at all three: its choice is unknown here, so it is counted
-      // as untallied (ground truth: sum(tally) + untallied = voted).
-      assert.equal(pine.untallied, 1);
+      // as untallied; so is the partial cast (ground truth: sum(tally) + untallied = voted +
+      // partial_cast).
+      assert.equal(pine.untallied, 2);
+      assert.ok(r.t.logs.some((l) => l.includes('simulated ballot reached only some databases')));
       assert.ok(r.t.logs.some((l) => l.includes('simulated voter could not vote')));
 
       // A re-run retries only the two failed voters, with the voting keys they already hold.
@@ -647,14 +651,19 @@ describe('Simulate voting: outcomes', () => {
       assert.equal(again.counties[0]?.voted, 2);
       assert.equal(again.counties[0]?.failed, 1);
       const after = await votes(r, E_NEW, 'pine');
+      // The partial voter's retry failed (credential_not_active), but its ballot still sits in two
+      // databases, so it stays 'partial_cast' and is still counted once in untallied.
       assert.deepEqual(
         after.voters.map((v) => v.failure).filter((f) => f !== null),
-        ['credential_not_active'],
+        ['partial_cast'],
       );
       assert.deepEqual(after.tally, { president: { rivers: 1 } });
-      assert.equal(after.untallied, 1);
+      assert.equal(after.untallied, 2);
       const sum = Object.values(after.tally.president ?? {}).reduce((a, b) => a + b, 0);
-      assert.equal(sum + after.untallied, after.voters.filter((v) => v.state === 'voted').length);
+      assert.equal(
+        sum + after.untallied,
+        after.voters.filter((v) => v.state === 'voted' || v.failure === 'partial_cast').length,
+      );
     } finally {
       await r.close();
     }

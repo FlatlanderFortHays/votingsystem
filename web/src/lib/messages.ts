@@ -125,7 +125,66 @@ const API_MESSAGES: Record<string, string> = {
   storage_full:
     'The demo server is low on storage, so it accepts no changes until the operator resets it. ' +
     'Reading still works.',
+  // Phase 5b: the count (federal admin routes)
+  invalid_share:
+    'Federal refused this decryption share upload: a share has no valid proof, so it would ' +
+    'change the count. Nothing of it was stored, and the refusal is in the audit trail.',
+  shares_incomplete:
+    'This shares file does not cover exactly the count basis: a share is missing, extra or ' +
+    'repeated. Nothing was stored.',
+  shares_exist:
+    'This trustee has already uploaded different decryption shares. Shares cannot be replaced.',
+  basis_mismatch:
+    'This shares file was made for another count basis. Run npm run trustee:decrypt again.',
+  no_shares_needed: 'No county has ballots in the count basis, so no decryption shares are needed.',
+  results_missing: 'Not every database has published its results yet. Try again in a few seconds.',
+  results_mismatch:
+    "A database that agrees with the count basis published other numbers than federal's count, " +
+    'so the election cannot be certified.',
+  basis_refused:
+    "A database refused federal's count basis when it re-checked it against its own data.",
+  shares_missing: 'Not every trustee has uploaded decryption shares yet.',
+  snapshot_changed: "Federal's own database changed while the count took its look. Try again.",
+  followers_closing:
+    'Some states or counties have not applied Close voting yet. Try again in a few seconds.',
+  count_too_large: 'This election has too many totals to count in one basis.',
+  election_not_closed: 'The totals are public only after the election closed.',
+  // Phase 5b: the simulator's Count and Simulate cheating
+  shares_unavailable:
+    "This election can no longer be counted here: its trustees' key files are gone.",
+  cheat_unavailable:
+    'Simulated cheating is off on this server (it runs only in npm run demo and npm run host).',
+  cheat_limit: 'This election already has 10 simulated cheats, the limit.',
+  unknown_option: "That team is not on this election's ballot. Reload the page.",
+  cheat_too_late:
+    'The count has started, so cheating is no longer possible (only before the count).',
+  cheat_failed: 'The simulated cheat could not write into the database.',
+  not_closed: 'Close voting first.',
+  basis_equivocation:
+    'Two databases hold different count bases signed by federal: federal equivocated. The count ' +
+    'stops here.',
+  count_unconfirmed:
+    'Not every database that agrees with the count basis confirmed it in time. Press Count again.',
+  trustee_decrypt_failed: 'A trustee could not compute their decryption shares.',
+  lie_accepted:
+    'Federal accepted a false decryption share. This must never happen: the count is not ' +
+    'trustworthy.',
 };
+
+/** Codes whose server message names the county, tier or trustee: shown after the fixed text. */
+const SERVER_SUFFIX_CODES: ReadonlySet<string> = new Set([
+  'invalid_share',
+  'shares_incomplete',
+  'results_missing',
+  'results_mismatch',
+  'basis_refused',
+  'shares_missing',
+  'shares_unavailable',
+  'cheat_failed',
+  'basis_equivocation',
+  'count_unconfirmed',
+  'trustee_decrypt_failed',
+]);
 
 /** "42 seconds", "1 minute", "about 59 minutes" (retry-after is in whole seconds). */
 export function waitText(seconds: number): string {
@@ -184,6 +243,14 @@ export function describeError(err: unknown): string {
       return `Not every trustee has uploaded a key yet (${err.message}).`;
     }
     const known = API_MESSAGES[err.code];
+    if (
+      known !== undefined &&
+      SERVER_SUFFIX_CODES.has(err.code) &&
+      err.message.length > 0 &&
+      !err.message.startsWith('The server answered with HTTP')
+    ) {
+      return `${known} (${err.message})`;
+    }
     if (known !== undefined) return known;
     if (err.status === 401) return API_MESSAGES.unauthenticated as string;
     if (err.status === 403) return API_MESSAGES.forbidden as string;

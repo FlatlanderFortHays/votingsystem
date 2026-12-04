@@ -52,6 +52,16 @@
   --map-mismatch: #d0453a;
   --map-not-known: #b9c7da;
   --map-unreachable: #7a6f8f;
+  /* Phase 5b: the winner map (one fill per team in ballot order, ties, withheld counties) and the
+     cheating flag's red dashed outline over a halo that keeps it visible on any fill. */
+  --map-team-1: #9ecae1;
+  --map-team-2: #fdd49e;
+  --map-team-3: #a1d99b;
+  --map-team-4: #d9d9d9;
+  --map-tie: #d4b9da;
+  --map-withheld: #bdbdbd;
+  --map-flag: #a50f15;
+  --map-flag-halo: #ffffff;
   --mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
 }
 
@@ -96,6 +106,14 @@
     --map-mismatch: #c2473e;
     --map-not-known: #4a5a72;
     --map-unreachable: #6d6386;
+    --map-team-1: #1f4e79;
+    --map-team-2: #7a4a0a;
+    --map-team-3: #1e5a33;
+    --map-team-4: #3d4450;
+    --map-tie: #4b3a63;
+    --map-withheld: #4a4a4a;
+    --map-flag: #ff9494;
+    --map-flag-halo: #14171c;
   }
 }
 
@@ -1115,6 +1133,49 @@ fieldset.choice legend {
 .map-fill-unreachable {
   fill: var(--map-unreachable);
 }
+/* Phase 5b: the winner map. */
+.map-fill-team-1 {
+  fill: var(--map-team-1);
+}
+.map-fill-team-2 {
+  fill: var(--map-team-2);
+}
+.map-fill-team-3 {
+  fill: var(--map-team-3);
+}
+.map-fill-team-4 {
+  fill: var(--map-team-4);
+}
+.map-fill-tie {
+  fill: var(--map-tie);
+}
+.map-fill-withheld {
+  fill: var(--map-withheld);
+}
+
+/* Phase 5b: a county flagged for cheating, drawn over the fills (a halo, then the red line). */
+.map-flags {
+  pointer-events: none;
+}
+.map-flag-halo {
+  fill: none;
+  stroke: var(--map-flag-halo);
+  stroke-width: 6;
+  stroke-linejoin: round;
+}
+.map-flag-line {
+  fill: none;
+  stroke: var(--map-flag);
+  stroke-width: 3;
+  stroke-dasharray: 6 4;
+  stroke-linejoin: round;
+}
+.map-swatch.map-swatch-flag rect {
+  fill: none;
+  stroke: var(--map-flag);
+  stroke-width: 2.5;
+  stroke-dasharray: 4 2;
+}
 
 .map-legend {
   display: flex;
@@ -1425,11 +1486,12 @@ fieldset.choice legend {
   white-space: nowrap;
 }
 
-/* At phone width five columns don't fit: each election becomes a stacked card, every cell on its
-   own line with its column name from data-label. The Winner column only says "In the next phase"
-   until 5b, so it is dropped there. */
+/* At phone width six columns don't fit: each election becomes a stacked card, every cell on its
+   own line with its column name from data-label (the Winner too, since Phase 5b). The Totals'
+   side-by-side results (.stack-table) stack the same way. */
 @media (max-width: 600px) {
-  .election-table thead {
+  .election-table thead,
+  .stack-table thead {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1442,28 +1504,33 @@ fieldset.choice legend {
   .election-table tbody,
   .election-table tr,
   .election-table th[scope='row'],
-  .election-table td {
+  .election-table td,
+  .stack-table,
+  .stack-table tbody,
+  .stack-table tr,
+  .stack-table th[scope='row'],
+  .stack-table td {
     display: block;
   }
 
-  .election-table tr {
+  .election-table tr,
+  .stack-table tr {
     padding: 0.5rem 0;
     border-bottom: 1px solid var(--border);
   }
 
   .election-table th[scope='row'],
-  .election-table td {
+  .election-table td,
+  .stack-table th[scope='row'],
+  .stack-table td {
     padding: 0.15rem 0.6rem;
     border-bottom: none;
   }
 
-  .election-table td::before {
+  .election-table td::before,
+  .stack-table td::before {
     content: attr(data-label) ': ';
     color: var(--muted);
-  }
-
-  .election-table .winner {
-    display: none;
   }
 }
 
@@ -1509,4 +1576,77 @@ fieldset.team-row legend {
 
 .how-list li {
   margin-bottom: 0.5rem;
+}
+
+/* ---- Phase 5b: cheating checks, simulate cheating, count, totals ---- */
+
+.flag-list > li {
+  border-left: 4px solid var(--error-border);
+  padding: 0.25rem 0 0.25rem 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.flag-list ul {
+  margin: 0.25rem 0 0;
+  padding-left: 1.25rem;
+}
+
+.flag-name {
+  font-weight: 600;
+}
+
+.cheat-methods .radio-block {
+  margin-bottom: 0.6rem;
+}
+
+.cheat-methods .radio-block > .hint {
+  margin: 0 0 0 1.65rem;
+}
+
+.cheat-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1rem;
+}
+
+.cheat-fields .field {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cheat-fields select {
+  max-width: 100%;
+}
+
+.cheat-count input {
+  max-width: 6rem;
+}
+
+.count-list > li {
+  margin-bottom: 0.35rem;
+  overflow-wrap: anywhere;
+}
+
+.totals-votes {
+  font-variant-numeric: tabular-nums;
+}
+
+.side-mark-identical {
+  font-weight: 600;
+}
+
+.side-mark-differs,
+.side-mark-disputed {
+  font-weight: 600;
+}
+
+/* The count's states (Phase 5b): a word in every badge, the colour only repeats it. */
+.badge-state-TALLYING {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+}
+
+.badge-state-CERTIFIED {
+  background: var(--success-bg);
+  border-color: var(--success-border);
 }

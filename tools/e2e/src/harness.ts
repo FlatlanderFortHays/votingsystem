@@ -24,6 +24,7 @@ import {
 } from '@vs/server-core';
 import { bootstrapAdmin, bootstrapRegistrar } from '@vs/server-core/auth';
 import {
+  envSuffix,
   getTier,
   IDENTITY_FIELDS,
   listTiers,
@@ -110,6 +111,9 @@ export interface E2eCluster {
   ): Promise<HttpResult<T> & { replay(): Promise<HttpResult<T>> }>;
   /** http://127.0.0.1:<port> of a tier (whether running or not). */
   baseUrl(tierId: string): string;
+  /** Phase 5b spec 11.1: the DATABASE_URL_<S> / MIGRATION_DATABASE_URL_<S> map of the six demo
+   *  databases (the app and owner roles, as `npm run demo` hands them to demoCheats). */
+  databaseUrls(): Record<string, string>;
   close(): Promise<void>;
 }
 
@@ -379,6 +383,15 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
       request,
       baseUrl(tierId) {
         return `http://127.0.0.1:${getTierOrThrow(tierId).port}`;
+      },
+      databaseUrls() {
+        const out: Record<string, string> = {};
+        for (const id of START_ORDER) {
+          const db = demoDb(id);
+          out[`DATABASE_URL_${envSuffix(id)}`] = db.app;
+          out[`MIGRATION_DATABASE_URL_${envSuffix(id)}`] = db.owner;
+        }
+        return out;
       },
       async signedRequest<T>(
         signer: TierIdentity | null,

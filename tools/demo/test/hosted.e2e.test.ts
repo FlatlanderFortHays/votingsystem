@@ -13,8 +13,11 @@
 // visitor's application checks in (POST /sim/check-in) as the voting wizard does; then, through the
 // proxy, /sim/status/v5, federal's /demo-year, the county's /applications/:id/registration,
 // "Lost your passkey?" (POST /sim/recovery-check-in), New election (POST /sim/elections) and Start
-// next year (POST /sim/next-year), with the frozen v3 and v4 status documents still parsing. Only
-// ever runs on the throwaway `npm test` cluster.
+// next year (POST /sim/next-year), with the frozen v3 and v4 status documents still parsing. Phase
+// 5b, through the proxy: /sim/status/v6 (with the demo's cheat insider configured), POST /sim/cheat
+// and /sim/count refusals with CORS, one simulated cheat (N=1), federal's count view and a county's
+// /results, /reconcile/summary, with v5, v4 and v3 still parsing. Only ever runs on the throwaway
+// `npm test` cluster.
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
@@ -46,7 +49,12 @@ import {
   SimStatusV3Schema,
   SimStatusV5Schema,
   ApplicationRegistrationViewSchema,
+  CountViewSchema,
   DemoYearStatusSchema,
+  ReconcileSummarySchema,
+  SimJobViewV6Schema,
+  SimStatusV6Schema,
+  TierResultsSchema,
   TierCountsSchema,
   TierElectionStatusSchema,
   VoterRegistrationViewSchema,
@@ -69,13 +77,17 @@ import {
   type Choices,
   type VotingClientEnv,
 } from '@vs/voting-client';
+import { demoCheats } from '../src/cheat.js';
 import { startFrontProxy, type FrontProxyHandle } from '../src/proxy.js';
 
 const PROD_ORIGIN = 'https://votingsystem-61a.pages.dev';
 const EVIL_ORIGIN = 'https://evil.example';
 /** A synthetic visitor address (documentation prefix), one /64 per visitor. */
 const visitorIp = (n: number): string => `2001:db8:${n.toString(16)}::1`;
-const ENROLLMENT_CODE_RE = /[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}/;
+// A code standing alone (no letter, digit or dash next to it): a run of digits inside a job's UUID
+// (about 1% of UUIDs hold one) is not a code.
+const ENROLLMENT_CODE_RE =
+  /(?<![0-9A-Za-z-])[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}(?![0-9A-Za-z-])/;
 
 // The visitors of this file (one bucket each).
 const V = {
@@ -86,6 +98,7 @@ const V = {
   electionAdmin: 5, // Become election admin
   stranger: 6, // the refusals
   wizard: 7, // Phase 5a: New election, Start next year, the recovery check-in
+  cheater: 8, // Phase 5b: Simulate cheating and the count routes
 } as const;
 
 let c: E2eCluster;
@@ -96,6 +109,7 @@ const proxyLogs: string[] = [];
 const simLogs: string[] = [];
 const secrets: string[] = []; // every code and token this file saw; none may reach a log
 let electionId = ''; // the Randomize election
+let proxyElectionId = ''; // Phase 5a's New election through the proxy (CLOSED by Start next year)
 // The registered visitor (V.voter): login passkey and session, kept for the ballot test.
 let voterVa: VirtualAuthenticator | null = null;
 let voterToken = '';
@@ -334,6 +348,11 @@ describe(
           requestTimeoutMs: 10_000,
           // The automatic simulated registrar, as `npm run host` runs it, with short intervals.
           autoApprove: { activeIntervalMs: 200, idleIntervalMs: 300, nudgeMinGapMs: 50 },
+          // Phase 5b: Simulate cheating's insider, as `npm run host` builds it.
+          cheat: demoCheats(c.cfg, c.databaseUrls(), {
+            keysDir: c.keysDir,
+            webOrigin: PROD_ORIGIN,
+          }),
         });
         const simUrl = await sim.listen(0);
         proxy = await startFrontProxy({
@@ -876,6 +895,7 @@ describe(
         assert.equal(createdJob?.state, 'succeeded', JSON.stringify(createdJob?.error));
         assert.ok(createdJob?.result?.kind === 'create');
         assert.equal(createdJob.result.year, year);
+        proxyElectionId = createdJob.result.electionId;
 
         // Start next year (it closes the open election first).
         const next = await call('POST', SIM_PATHS.nextYear, {
@@ -907,6 +927,114 @@ describe(
         const v3 = await call('GET', SIM_PATHS.status, { visitor: V.wizard });
         assert.equal(v3.status, 200);
         SimStatusV3Schema.parse(v3.body);
+      },
+    );
+
+    it(
+      'Phase 5b through the proxy: status v6, cheat and count refusals, one cheat, the count routes',
+      { timeout: 120_000 },
+      async () => {
+        assert.ok(proxyElectionId, 'the Phase 5a test ran');
+        const v6res = await call('GET', SIM_PATHS.statusV6, { visitor: V.cheater });
+        assert.equal(v6res.status, 200, JSON.stringify(v6res.body));
+        assert.equal(v6res.headers.get('access-control-allow-origin'), PROD_ORIGIN);
+        const v6 = SimStatusV6Schema.parse(v6res.body);
+        assert.equal(v6.mode, 'public');
+        assert.equal(v6.cheat.available, true);
+        assert.ok(v6.limits);
+        assert.equal(v6.limits.cheatMaxBallots, 50);
+        assert.equal(v6.limits.cheatsPerElection, 10);
+
+        // Refusals before any job, with CORS for the production origin.
+        for (const [path, body] of [
+          [
+            SIM_PATHS.cheat,
+            { electionId: 'sim-nope', method: 'toss', countyId: 'pine', optionId: null, count: 1 },
+          ],
+          [SIM_PATHS.count, { electionId: 'sim-nope', lyingTrustee: null }],
+        ] as const) {
+          const refused = await call('POST', path, { visitor: V.cheater, body });
+          assert.equal(refused.status, 400, JSON.stringify(refused.body));
+          assert.equal(errorOf(refused), 'unknown_election');
+          assert.equal(refused.headers.get('access-control-allow-origin'), PROD_ORIGIN);
+        }
+
+        // One simulated cheat (N=1) on the CLOSED election: the insider writes pine's database.
+        const before = await call(
+          'GET',
+          `/api/county/pine/reconcile/summary?election=${proxyElectionId}`,
+          { visitor: V.cheater },
+        );
+        assert.equal(before.status, 200, JSON.stringify(before.body));
+        const rosterBefore = ReconcileSummarySchema.parse(before.body).counties.find(
+          (x) => x.snapshot.countyId === 'pine',
+        )?.rosterAliases;
+        assert.ok(rosterBefore !== undefined);
+        const started = await call('POST', SIM_PATHS.cheat, {
+          visitor: V.cheater,
+          body: {
+            electionId: proxyElectionId,
+            method: 'stuff',
+            countyId: 'pine',
+            optionId: 'rivers',
+            count: 1,
+          },
+        });
+        assert.equal(started.status, 202, JSON.stringify(started.body));
+        const job = SimJobViewV6Schema.parse(started.body);
+        assert.equal(job.kind, 'cheat');
+        await waitFor(
+          () => sim.statusV6().job?.jobId === job.jobId && sim.statusV6().job?.state !== 'running',
+          60_000,
+        );
+        const done = sim.statusV6().job;
+        assert.equal(done?.state, 'succeeded', JSON.stringify(done?.error));
+        assert.ok(done?.result?.kind === 'cheat');
+        assert.deepEqual([done.result.tierId, done.result.affected], ['pine', 1]);
+        const after = await call(
+          'GET',
+          `/api/county/pine/reconcile/summary?election=${proxyElectionId}`,
+          { visitor: V.cheater },
+        );
+        assert.equal(
+          ReconcileSummarySchema.parse(after.body).counties.find(
+            (x) => x.snapshot.countyId === 'pine',
+          )?.rosterAliases,
+          rosterBefore + 1,
+        );
+        const listed = SimStatusV6Schema.parse(
+          (await call('GET', SIM_PATHS.statusV6, { visitor: V.cheater })).body,
+        ).elections.find((e) => e.electionId === proxyElectionId);
+        assert.deepEqual(
+          listed?.cheats.map((x) => [x.method, x.countyId, x.requested]),
+          [['stuff', 'pine', 1]],
+        );
+
+        // The count's public routes answer through the proxy (the count has not started).
+        const view = await call('GET', `/api/federal/elections/${proxyElectionId}/count`, {
+          visitor: V.cheater,
+        });
+        assert.equal(view.status, 200, JSON.stringify(view.body));
+        assert.equal(view.headers.get('access-control-allow-origin'), PROD_ORIGIN);
+        const count = CountViewSchema.parse(view.body);
+        assert.equal(count.state, 'CLOSED');
+        assert.equal(count.basis, null);
+        const results = await call('GET', `/api/county/pine/results?election=${proxyElectionId}`, {
+          visitor: V.cheater,
+        });
+        assert.equal(results.status, 200, JSON.stringify(results.body));
+        const pine = TierResultsSchema.parse(results.body);
+        assert.deepEqual([pine.tier, pine.state, pine.basis.status], ['pine', 'CLOSED', 'none']);
+
+        // The deployed site's documents still parse; the cheat job is no job there.
+        const v5 = SimStatusV5Schema.parse(
+          (await call('GET', SIM_PATHS.statusV5, { visitor: V.cheater })).body,
+        );
+        assert.equal(v5.job, null);
+        assert.equal(JSON.stringify(v5).includes('"cheats"'), false);
+        const { status } = await simStatus(V.cheater);
+        assert.equal(status.job, null);
+        SimStatusV3Schema.parse((await call('GET', SIM_PATHS.status, { visitor: V.cheater })).body);
       },
     );
 
@@ -969,6 +1097,11 @@ describe(
           assert.equal(text.includes(visitorIp(n)), false, 'a client address reached a log');
         }
         assert.equal(/bearer\s/i.test(text), false, 'an Authorization value reached a log');
+        // Visitors' free text (an election title, team names) never reaches a log either.
+        for (const word of ['Proxy Test Election', 'Team North', 'Team South']) {
+          assert.equal(text.includes(word), false, `${word} reached a log`);
+        }
+        assert.equal(/postgres(ql)?:\/\//.test(text), false, 'a database URL reached a log');
       }
       for (const line of proxyLogs) assert.ok(line.startsWith('[proxy] '), line);
     });

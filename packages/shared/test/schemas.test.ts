@@ -239,14 +239,68 @@ const boardBodies: Record<BoardEntryType, unknown> = {
   ballot_cast: { electionId: 'demo-2026', countyId: 'pine', alias: ALIAS, seq: 1, tc: K },
   ballot_spoiled: { electionId: 'demo-2026', countyId: 'pine', tc: K },
   alert: alerts.extra_ballot,
-  decryption_share: { electionId: 'demo-2026', share },
+  decryption_share: {
+    format: 'vs-decryption-shares/v1',
+    electionId: 'demo-2026',
+    trusteeId: 'pine',
+    basisHash: K,
+    shares: [share],
+  },
   result: {
+    format: 'vs-result/v1',
     electionId: 'demo-2026',
     countyId: 'pine',
+    tier: 'pine',
+    basisHash: K,
+    status: 'counted',
+    totalsHash: K,
+    ballotCount: 3,
     contests: [{ contestId: 'sheriff-pine', options: [{ optionId: 'spruce', count: 3 }] }],
+    reason: null,
   },
   alias_links_deleted: { electionId: 'demo-2026', countyId: 'pine', deleted: 12, at: T1 },
   demo_year: { record: { format: 'vs-demo-year/v1', year: 2027, at: T1 }, signature: SIG },
+  count_basis: {
+    basis: {
+      format: 'vs-count-basis/v1',
+      electionId: 'demo-2026',
+      manifestHash: K,
+      tallyingRecordHash: K2,
+      at: T1,
+      counties: [
+        {
+          countyId: 'pine',
+          observations: [
+            { role: 'county', tier: 'pine', status: 'ok', digest, asOf: T1, detail: null },
+            { role: 'state', tier: 'aurora', status: 'ok', digest, asOf: T1, detail: null },
+            {
+              role: 'federal',
+              tier: 'federal',
+              status: 'unreachable',
+              digest: null,
+              asOf: null,
+              detail: 'timeout',
+            },
+          ],
+          outcome: 'two_of_three',
+          oddTier: 'federal',
+          reason: null,
+          agreed: digest,
+          totals: {
+            electionId: 'demo-2026',
+            countyId: 'pine',
+            contests: [
+              {
+                contestId: 'sheriff-pine',
+                options: [{ optionId: 'spruce', alpha: K, beta: K2, ballotCount: 1 }],
+              },
+            ],
+          },
+        },
+      ],
+    },
+    signature: SIG,
+  },
 };
 const wireEntry = (entryType: BoardEntryType, body: unknown) => ({
   seq: 1,
@@ -504,6 +558,8 @@ describe('ReconcileTcListSchema', () => {
 
 describe('board entries', () => {
   test('every entry type has a body schema and a valid sample', () => {
+    assert.equal(BOARD_ENTRY_TYPES.length, 13);
+    assert.equal(BOARD_ENTRY_TYPES[12], 'count_basis'); // Phase 5b, appended last
     assert.deepEqual(Object.keys(BoardBodySchemas).sort(), [...BOARD_ENTRY_TYPES].sort());
     for (const t of BOARD_ENTRY_TYPES) {
       assert.deepEqual(validateBoardBody(t, boardBodies[t]), { ok: true }, t);
@@ -519,6 +575,51 @@ describe('board entries', () => {
     assert.equal(
       BoardEntryWireSchema.safeParse({ ...wireEntry('ballot_cast', {}), entryType: 'nope' })
         .success,
+      false,
+    );
+  });
+
+  test('Phase 5b bodies: decryption_share, result and count_basis are the count shapes', () => {
+    // The pre-5b shapes (one share per entry; a result without status) are refused.
+    assert.equal(
+      validateBoardBody('decryption_share', { electionId: 'demo-2026', share }).ok,
+      false,
+    );
+    assert.equal(
+      validateBoardBody('result', {
+        electionId: 'demo-2026',
+        countyId: 'pine',
+        contests: [{ contestId: 'sheriff-pine', options: [{ optionId: 'spruce', count: 3 }] }],
+      }).ok,
+      false,
+    );
+    const shares = boardBodies.decryption_share as Record<string, unknown>;
+    assert.equal(
+      validateBoardBody('decryption_share', { ...shares, trusteeId: 'aurora' }).ok,
+      false,
+      'every share is of the entry trustee',
+    );
+    assert.equal(
+      validateBoardBody('decryption_share', { ...shares, shares: [share, share] }).ok,
+      false,
+      'a target once',
+    );
+    assert.equal(validateBoardBody('decryption_share', { ...shares, shares: [] }).ok, false);
+    const result = boardBodies.result as Record<string, unknown>;
+    assert.equal(validateBoardBody('result', { ...result, contests: null }).ok, false);
+    assert.equal(
+      validateBoardBody('result', {
+        ...result,
+        status: 'disputed',
+        contests: null,
+        reason: 'totals_differ',
+      }).ok,
+      true,
+    );
+    const signed = boardBodies.count_basis as { basis: Record<string, unknown>; signature: string };
+    assert.equal(validateBoardBody('count_basis', signed.basis).ok, false, 'signed form only');
+    assert.equal(
+      validateBoardBody('count_basis', { ...signed, basis: { ...signed.basis, format: 'v2' } }).ok,
       false,
     );
   });

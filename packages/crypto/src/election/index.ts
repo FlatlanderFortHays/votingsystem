@@ -6,3 +6,4 @@ export * from './hashes.js';
 export * from './manifest.js';
 export * from './record.js';
 export * from './demo-year.js';
+export * from './count-basis.js';

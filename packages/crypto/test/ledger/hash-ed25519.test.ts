@@ -127,6 +127,12 @@ describe('tagged signatures', () => {
     assert.equal(verifyTagged(SIG_TAGS.boardEntry, entryHash, sig, hexToBytes(RFC_PUBLIC)), true);
   });
 
+  test('the count basis tag (Phase 5b) is present and distinct', () => {
+    assert.equal(SIG_TAGS.countBasis, 'vs/sig/count-basis/v1');
+    const tags = Object.values(SIG_TAGS);
+    assert.equal(new Set(tags).size, tags.length);
+  });
+
   test('a signature made with one tag fails under every other tag', () => {
     const { secretKey, publicKey } = ed25519Keygen();
     const payload = utf8Encode('payload');

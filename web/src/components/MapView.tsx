@@ -3,11 +3,14 @@
 // external requests; colours come from CSS classes only (the site's CSP allows no inline styles).
 // Every configured county is focusable with an aria-label; Enter, Space or a click selects it. A
 // data table with the same numbers is the accessible alternative, and lists counties that have no
-// shape (the test fixture's fictional ones).
+// shape (the test fixture's fictional ones). Phase 5b: counties flagged for cheating get a red
+// dashed outline over a halo, drawn above the fills; the legend explains it and each flagged
+// county's text and table row say why (never the outline alone).
 import { useId, useMemo, useState, type KeyboardEvent } from 'react';
 import { useApp } from '../app-context.js';
 import {
   countyAriaLabel,
+  FLAG_LEGEND_TEXT,
   groupRowsByState,
   mapCountyRows,
   type MapColouring,
@@ -94,6 +97,18 @@ export function MapView({
               </g>
             );
           })}
+          {colouring.flagged !== undefined && colouring.flagged.size > 0 && (
+            <g aria-hidden="true" className="map-flags">
+              {drawn
+                .filter((r) => colouring.flagged?.has(r.countyId) === true)
+                .map((r) => (
+                  <g key={`flag-${r.countyId}`}>
+                    <path className="map-flag-halo" d={r.shape.d} />
+                    <path className="map-flag-line" d={r.shape.d} />
+                  </g>
+                ))}
+            </g>
+          )}
           <g aria-hidden="true" className="map-overlay">
             {MAP_STATES.map((s) => (
               <path key={`line-${s.fips}`} className="map-state-line" d={s.d} />
@@ -145,6 +160,14 @@ function MapLegend({ colouring }: { colouring: MapColouring }) {
             {l.label}
           </li>
         ))}
+        {colouring.flagged !== undefined && colouring.flagged.size > 0 && (
+          <li key="flagged">
+            <svg className="map-swatch map-swatch-flag" viewBox="0 0 16 16" aria-hidden="true">
+              <rect x="1.5" y="1.5" width="13" height="13" rx="2" />
+            </svg>
+            {FLAG_LEGEND_TEXT}
+          </li>
+        )}
       </ul>
     </div>
   );

@@ -546,7 +546,9 @@ export function prunableTrusteeDir(trusteesDir: string, electionId: string): str
  * Step 12 (Phase 5a spec 7.2; hosting spec 4.6): close every OPEN election the simulator made
  * before `currentId` (its elections index; as the federal admin), in both modes. In public mode,
  * then delete the trustee folder, popularity file and votes folder of each election file beyond the
- * newest SIM_PUBLIC_KEPT_ELECTIONS that federal reports as not OPEN (the index keeps every entry).
+ * newest SIM_PUBLIC_KEPT_ELECTIONS that federal reports as neither OPEN nor TALLYING (the index
+ * keeps every entry; Phase 5b: so do its small cheats and count files, review F5). A pruned
+ * election can no longer be counted: the Count route answers 409 shares_unavailable.
  * Failures are logged and skipped; only an abort (the simulator stopping) passes up. Resolves to
  * how many elections it closed.
  */
@@ -603,7 +605,8 @@ export async function closeAndPrunePrevious(
   for (const file of files.slice(SIM_PUBLIC_KEPT_ELECTIONS)) {
     if (file.electionId === currentId) continue;
     const state = stateOf.get(file.electionId);
-    if (state === undefined || state === 'OPEN') continue; // unknown or still open: keep
+    // Unknown, still open or being counted (Phase 5b: the count needs the trustee folder): keep.
+    if (state === undefined || state === 'OPEN' || state === 'TALLYING') continue;
     throwIfAborted(signal);
     try {
       const dir = prunableTrusteeDir(sim.trusteesDir, file.electionId);

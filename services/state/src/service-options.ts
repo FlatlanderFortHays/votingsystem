@@ -6,6 +6,7 @@
 // ballot routes and POST /roster from its counties; DESIGN 10). The registry extension refuses to
 // start without K_states. No auth routes are mounted at a state.
 import type { RunTierServiceOptions } from '@vs/server-core';
+import { createCountExtension } from '@vs/server-core/count';
 import { createCountsExtension } from '@vs/server-core/counts';
 import { createElectionFollowExtension } from '@vs/server-core/lifecycle';
 import { createVotingExtension } from '@vs/server-core/voting';
@@ -22,6 +23,8 @@ export const stateServiceOptions: Pick<
     (ctx) => [
       createStateRegistryExtension(ctx),
       createElectionFollowExtension(ctx),
+      // Phase 5b: after the follow loop, so one runOnce applies record 5, then counts.
+      createCountExtension(ctx),
       createCountsExtension(ctx, { registeredVoters: stateRegisteredVoters }),
       createVotingExtension(ctx, { rosterReceiver: true }),
     ],

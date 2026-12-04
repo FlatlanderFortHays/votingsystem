@@ -2,13 +2,93 @@
 // the voter cache the status view reads. Voter flows run through forEachLimited with
 // MAX_VOTER_FLOWS, and only one job runs at a time, so at most 8 are in flight overall. The
 // automatic simulated registrar (auto-approve.ts) shares the registrar sessions and the held codes.
-import type { JurisdictionsConfig, SimManualCode, SimMode, SimYearView } from '@vs/shared';
+//
+// Phase 5b: Simulate cheating goes through the demo process's in-memory cheat callback
+// (CheatCallback; tools/demo cheat.ts demoCheats), like the grants callback: the simulator itself
+// still imports no database code. The Count job runs each trustee's `trustee:decrypt` through
+// RunDecryptFn (the trustee CLI's own code, as keygen; tests inject a stub).
+import type {
+  JurisdictionsConfig,
+  SimCheatMethod,
+  SimCountSummary,
+  SimManualCode,
+  SimMode,
+  SimYearView,
+} from '@vs/shared';
 import type { RetrySchedule, VoteDriver, VoteRunResult, VotingClientEnv } from '@vs/voting-client';
 import type { ActorSession, WebIdentity } from './actors.js';
 import type { SimLog } from './log.js';
 import type { Random } from './popularity.js';
-import type { SimIndexEntry, SimStore, SimVoter, SimVotesFile } from './store.js';
+import type { SimCheatEntry, SimIndexEntry, SimStore, SimVoter, SimVotesFile } from './store.js';
 import type { TierClient } from './tiers.js';
+
+/** @vs/trustee/decrypt's runDecrypt (the trustee CLI's own code); tests inject a stub. */
+export type RunDecryptFn = (
+  argv: string[],
+  out: (l: string) => void,
+  err: (l: string) => void,
+  options: { fetch?: typeof fetch },
+) => Promise<number>;
+
+export type CheatMethod = SimCheatMethod; // 'stuff' | 'toss' | 'edit'
+
+/** One cheat the demo's insider carries out (Phase 5b spec 8.1). */
+export interface CheatRequest {
+  method: CheatMethod;
+  electionId: string; // a 'sim-' election
+  countyId: string; // whose ballots
+  tierId: string; // the database written: countyId (stuff, toss) or its state (edit)
+  count: number; // N, 1..SIM_CHEAT.maxBallots
+  optionId: string | null; // stuff/edit: a headline-contest option; toss: null
+}
+
+export interface CheatOutcome {
+  method: CheatMethod;
+  tierId: string;
+  countyId: string;
+  requested: number;
+  affected: number; // rows written / aliases deleted / rows rewritten
+}
+
+export type CheatErrorCode =
+  | 'not_simulator_election'
+  | 'unknown_tier'
+  | 'wrong_tier'
+  | 'too_late'
+  | 'no_manifest'
+  | 'unknown_option'
+  | 'no_ballots'
+  | 'busy'
+  | 'failed';
+
+/** The fixed message of each code: a CheatError never carries database text. */
+const CHEAT_ERROR_TEXT: Record<CheatErrorCode, string> = {
+  not_simulator_election: 'only the simulator elections can be cheated on',
+  unknown_tier: 'that tier is not in the config',
+  wrong_tier: 'that tier does not hold those ballots for this cheat',
+  too_late: 'the election is not open or closed at that tier',
+  no_manifest: 'that tier holds no manifest for the election',
+  unknown_option: 'that team is not on the ballot',
+  no_ballots: 'that database holds no ballots of this county to change',
+  busy: 'the database was busy',
+  failed: 'the database write failed',
+};
+
+/** Thrown by a callback with a fixed message per code; never carries database text. */
+export class CheatError extends Error {
+  readonly code: CheatErrorCode;
+
+  constructor(code: CheatErrorCode, message?: string) {
+    super(message ?? CHEAT_ERROR_TEXT[code]);
+    this.code = code;
+    this.name = 'CheatError';
+  }
+}
+
+/** The demo process's insider (tools/demo cheat.ts demoCheats). null: Simulate cheating is off. */
+export interface CheatCallback {
+  run(request: CheatRequest): Promise<CheatOutcome>;
+}
 
 /** @vs/voting-client's runVote (the website's own flow); tests inject a stub. */
 export type RunVoteFn = (env: VotingClientEnv, driver: VoteDriver) => Promise<VoteRunResult>;
@@ -122,6 +202,14 @@ export interface SimContext {
    * the automatic simulated registrar never approves them (memory only, bounded like checkIns).
    */
   readonly recoveryVehicles: Map<string, CheckIn>;
+  /** Phase 5b: Simulate cheating's insider (null: off; the cheat route answers 503). */
+  readonly cheat: CheatCallback | null;
+  /** Phase 5b: the trustee CLI's decrypt (the Count job's shares). */
+  readonly runDecrypt: RunDecryptFn;
+  /** Phase 5b: the cheats done per election (sim-data/cheats/<id>.json as last read or written). */
+  readonly cheats: Map<string, SimCheatEntry[]>;
+  /** Phase 5b: the Count job's summary per election (sim-data/counts/<id>.json). */
+  readonly counts: Map<string, SimCountSummary>;
 }
 
 /** A remembered check-in (or recovery vehicle): its county and when (sim.now() ms). */

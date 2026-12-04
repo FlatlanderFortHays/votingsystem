@@ -1,7 +1,9 @@
 // Public election status (Phase 3): federal's lifecycle and manifest, verified in this browser
 // against the federal key pinned in the site's build, and every tier's own view side by side
 // (Phase 4a: all 19 tiers, grouped Federal, then each state followed by its counties, plus a county
-// map coloured by each county tier's status).
+// map coloured by each county tier's status). Phase 5b: from TALLYING on, each tier's "Results"
+// (its GET /results, every signature checked here against that tier's pinned key, under the count
+// basis verified here).
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { listTiers, type ElectionDetail, type ElectionList } from '@vs/shared';
 import { useApp } from '../app-context.js';
@@ -34,6 +36,13 @@ import {
   type FederalVerification,
   type TierRow,
 } from '../lib/election.js';
+import {
+  tierResultsCell,
+  verifiedRecord,
+  verifyCount,
+  verifyTierResults,
+  type TierResultsCheck,
+} from '../lib/count.js';
 import { statusColouring } from '../lib/map.js';
 import { describeError } from '../lib/messages.js';
 import { fixedDelay } from '../lib/polling.js';
@@ -68,6 +77,8 @@ function ElectionStatus() {
   const [rows, setRows] = useState<TierRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [checkedAt, setCheckedAt] = useState<Date | null>(null);
+  const [results, setResults] = useState<ReadonlyMap<string, TierResultsCheck> | null>(null);
+  const shareCache = useRef(new Map<string, boolean>());
   // Only the newest refresh may write state (a slow answer for another election is dropped).
   const generation = useRef(0);
 
@@ -98,9 +109,33 @@ function ElectionStatus() {
           ),
         ),
       );
+      // Phase 5b: from TALLYING on, every tier's results under the basis verified here.
+      let nextResults: Map<string, TierResultsCheck> | null = null;
+      if (verifiedRecord(verification, 5) !== null) {
+        nextResults = new Map();
+        try {
+          const view = await api.countView(electionId);
+          const count = verifyCount(cfg, verification, view, shareCache.current);
+          if (count.basis !== null && count.basis.ok) {
+            const basisHash = count.basis.basisHash;
+            const checks = await Promise.all(
+              listTiers(cfg).map((t) =>
+                api.tierResults(t.id, electionId).then(
+                  (answer) => verifyTierResults(cfg, t.id, basisHash, answer, electionId),
+                  () => verifyTierResults(cfg, t.id, basisHash, null, electionId),
+                ),
+              ),
+            );
+            nextResults = new Map(checks.map((c) => [c.tierId, c]));
+          }
+        } catch {
+          // federal's count view did not answer: every Results cell says "–"
+        }
+      }
       if (!current()) return;
       setDetail(nextDetail);
       setRows(nextRows);
+      setResults(nextResults);
       setError(null);
       setCheckedAt(new Date());
     } catch (err) {
@@ -182,6 +217,9 @@ function ElectionStatus() {
             <p className="hint">
               Each tier applies federal's signed records only after verifying them itself. “Match”
               means the tier holds the same latest record and manifest that this browser verified.
+              {results !== null &&
+                " Results: how many of its counties each tier has published, each result's " +
+                  "signature checked in this browser against that tier's key."}
               {checkedAt !== null && <> Last checked {checkedAt.toLocaleTimeString()}.</>}
             </p>
             {rows !== null && (
@@ -194,7 +232,7 @@ function ElectionStatus() {
                   )}
                   caption="County tiers: do they hold the same election as federal?"
                 />
-                <TierTable rows={rows} />
+                <TierTable rows={rows} results={results} />
               </>
             )}
           </section>
@@ -241,8 +279,15 @@ function VerifiedState({
   );
 }
 
-function TierTable({ rows }: { rows: TierRow[] }) {
+function TierTable({
+  rows,
+  results,
+}: {
+  rows: TierRow[];
+  results: ReadonlyMap<string, TierResultsCheck> | null;
+}) {
   const { cfg } = useApp();
+  const span = results === null ? 6 : 7;
   return (
     <div className="table-wrap">
       <table className="data-table">
@@ -254,12 +299,13 @@ function TierTable({ rows }: { rows: TierRow[] }) {
             <th scope="col">Record</th>
             <th scope="col">Board entry</th>
             <th scope="col">Status</th>
+            {results !== null && <th scope="col">Results</th>}
           </tr>
         </thead>
         {tierRowGroups(cfg, rows).map((g) => (
           <tbody key={g.id}>
             <tr className="group-row">
-              <th scope="colgroup" colSpan={6}>
+              <th scope="colgroup" colSpan={span}>
                 {g.label}
               </th>
             </tr>
@@ -284,6 +330,11 @@ function TierTable({ rows }: { rows: TierRow[] }) {
                   )}
                   {r.problem !== null && <span className="hint block">{r.problem}</span>}
                 </td>
+                {results !== null && (
+                  <td>
+                    {results.size === 0 ? '–' : tierResultsCell(results.get(r.tierId) ?? null)}
+                  </td>
+                )}
               </tr>
             ))}
           </tbody>

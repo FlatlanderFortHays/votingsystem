@@ -41,6 +41,16 @@ describe('RATE_LIMITS / scaledRule', () => {
       // Phase 5a: POST /demo-year (Start next year) and every tier's GET /demo-year.
       demoYear: { max: 2, windowMs: 3_600_000 },
       demoYearStatus: { max: 120, windowMs: 60_000 },
+      // Phase 5b (spec 7.1): the count.
+      startCount: { max: 10, windowMs: 3_600_000 },
+      countShares: { max: 30, windowMs: 600_000 },
+      certify: { max: 30, windowMs: 600_000 },
+      countView: { max: 120, windowMs: 60_000 },
+      results: { max: 120, windowMs: 60_000 },
+      totals: { max: 60, windowMs: 60_000 },
+      reconcileSummary: { max: 60, windowMs: 60_000 },
+      reconcileRead: { max: 120, windowMs: 60_000 },
+      alertsRead: { max: 60, windowMs: 60_000 },
     });
     assert.deepEqual(VISITOR_TOTAL_LIMITS, {
       apply: { max: 60, windowMs: 600_000 },
@@ -51,6 +61,8 @@ describe('RATE_LIMITS / scaledRule', () => {
       spoiled: { max: 200, windowMs: 600_000 },
       mismatch: { max: 50, windowMs: 600_000 },
       demoYear: { max: 4, windowMs: 3_600_000 },
+      startCount: { max: 20, windowMs: 3_600_000 },
+      countShares: { max: 100, windowMs: 600_000 },
     });
   });
 

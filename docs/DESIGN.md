@@ -1,7 +1,8 @@
 # VotingSystem: design
 
-Status, 2026-12-03: §18 Must items 1–4, Phase 4a, the hosting phase, the site restructure,
-Phase 4b (voting) and Phase 5a (two wizards, per-year registration, editable elections) are built.
+Status, 2026-12-04: §18 Must items 1–4, Phase 4a, the hosting phase, the site restructure,
+Phase 4b (voting), Phase 5a (two wizards, per-year registration, editable elections) and Phase 5b
+(the count, totals, Simulate cheating and the cheating flags) are built.
 - Built in Phase 1: the workspace skeleton, config and keys, bootstrap SQL, server-core, the signed
   board, the reconciler, and the ballot cryptography package.
 - Built in Phase 2: registration (§5), passkeys and sessions (§6), passkey recovery, and the
@@ -55,8 +56,26 @@ Phase 4b (voting) and Phase 5a (two wizards, per-year registration, editable ele
     manifest with the election's year (§7); voting needs a registration for that year (§10.1);
   - "Lost your passkey?" in the voting wizard, through the simulated registrar (§6, §20);
   - the simulator status is `vs-sim-status/v5` at `/sim/status/v5`; v3 and v4 stay frozen (§20).
-- Not built yet (Phase 5b and after): the count and totals, Simulate cheating and the cheating
-  flags, then the scorecard and the How it's secured page.
+- Built in Phase 5b (2026-12-04), the count, totals, cheating and flags:
+  - **Start the count** (CLOSED → TALLYING): federal takes a fresh look at every county's three
+    databases and signs a **count basis** in the same transaction as record 5. A county is counted
+    from what **two of its three databases** agree on; the odd one is named and ignored, and a
+    county with no two agreeing is withheld (§7, §12);
+  - the trustees' decryption shares from `npm run trustee:decrypt`, uploaded by the election admin
+    and verified at federal and again at every tier; signed per-county results at all three tiers
+    (counted, disputed or withheld); **Certify** (TALLYING → CERTIFIED) once every agreeing tier
+    published exactly federal's numbers (§8.2, §8.6, §12);
+  - the totals, computed in the browser from verified results: the national popular vote, each
+    state's winner, every county's three results side by side and the map coloured by the winner
+    (§15);
+  - **Simulate cheating**: a county stuffs or tosses ballots, a state edits stored ballots, written
+    straight into that tier's database by the demo process as a dishonest insider would; a trustee
+    lies in the count (§20);
+  - the two **cheating flags** on the map, computed in the browser from public data (§11.4);
+  - the simulator status is `vs-sim-status/v6` at `/sim/status/v6`; v5, v4 and v3 stay frozen
+    (§20).
+- Not built yet (after Phase 5b): the attack scenarios marked Must in THREAT_MODEL as one
+  `npm run scorecard`, the scorecard against mail-in, and the How it's secured page.
 
 **Redesign, 2026-12-01 (Patrick).** The demo moves to real places and a simpler election, and the
 rest of the build follows it (§18):
@@ -124,6 +143,7 @@ All voter identities are generated fakes. No real personal data ever enters the 
 | Test controls (2026-12-01, public since 2026-12-02) | A simulator acts as voters, registrars, the admin and the trustees through the **public APIs only**. Its buttons (since Phase 5a on the Simulated elections pages; before that under Manage Election → Dev options) appear whenever it answers: locally with `npm run demo`, and on the public site, where they are **open to every visitor**. Abuse is bounded by rate limits, one job at a time and caps on what can be created, never by a password (§20). |
 | Site structure (2026-12-02) | Two choices: **Vote** (register, sign in, the open elections) and **Manage Election** (dev options, election admin, county registrar, election status). The county map stays on the home page (§15). Replaced in Phase 5a (next row). |
 | Site structure (2026-12-03) | Two wizards in the top menu: **Vote** (one guided flow from registration to the receipt) and **Simulated elections** (the list, New election, a page per election). The staff pages (Election status, Election admin, County registrar, Staff roles) sit under **Behind the scenes**, linked from each election's page. The turnout map moved from the home page to each election's page (§15). |
+| Count basis: two of three (2026-12-04) | A county whose three databases differ no longer blocks the count. Start the count compares each county's snapshot at the county, its state and federal: all three equal is **agreed**, exactly two equal is **two of three** (the third, different or not answering, is the odd tier and is ignored), anything else is **withheld** (not counted, and the page says why). Federal signs the outcome per county with the agreed sealed totals; every state and county re-checks it for its own counties (§12). |
 | Automatic approval (2026-12-02) | In both demos a simulated registrar approves applications from the website within seconds and delivers the code to the applicant's own tab. Held registrations (`pending_review`) are left for a human (§20, THREAT_MODEL R-21). Since Phase 5a it approves at once after the applicant's simulated DMV check-in, and any other application after 20 s (§20). |
 | Team | Solo (Patrick). |
 
@@ -473,8 +493,13 @@ passed year + 1, so it never offers to register again for the year that just end
   key, the audience, the skew window and the replay cache, as for any signed request) is not
   counted, so the 18 followers' polls over loopback never share one bucket; the new
   `GET /applications/:id/registration` shares the `/status` budget (one budget for both); and
-  `recover-account` shares the registrar's enrollment-code and recovery budget. A refused request
-  gets 429 `rate_limited` with `retry-after`. `RATE_LIMIT_MULTIPLIER`
+  `recover-account` shares the registrar's enrollment-code and recovery budget. Since Phase 5b also
+  (§14): at federal, before the session check, Start the count 10 per hour, share uploads 30 and
+  Certify 30 per 10 minutes per client, and `GET /elections/:id/count` 120 per minute; at every tier
+  `GET /results` 120 and `GET /totals` 60 per minute (these reads exempt tier-signed requests, like
+  `GET /demo-year`); and, for visitors of the public site only, `GET /reconcile` with
+  `/reconcile/tcs` 120, `GET /alerts` with `/reconcile/status` 60 and `GET /reconcile/summary` 60
+  per minute (§11.2). A refused request gets 429 `rate_limited` with `retry-after`. `RATE_LIMIT_MULTIPLIER`
   raises every limit for simulator and e2e runs.
   - **Client classes** (2026-12-02). In dev web mode every request is keyed on its socket address.
     In production web mode a request is one of two classes, each with its own budget:
@@ -497,8 +522,10 @@ passed year + 1, so it never offers to register again for the year that just end
     often holds a /56 to /48, so a visitor can rotate keys. The routes that add rows the app can
     never delete therefore also count every visitor together in one bucket (production web mode
     only, times `RATE_LIMIT_MULTIPLIER`): apply 60 per 10 minutes per county, election create 20
-    per hour, registrar enrollment codes and recoveries 200 per 10 minutes per county, and (Phase
-    5a) Start next year 4 per hour, because it disrupts every visitor. A
+    per hour, registrar enrollment codes and recoveries 200 per 10 minutes per county, (Phase
+    5a) Start next year 4 per hour, because it disrupts every visitor, and (Phase 5b) Start the
+    count 20 per hour and share uploads 100 per 10 minutes (a refused upload adds an audit row for
+    good). A
     request refused by either bucket counts against neither. With the visitor caps on elections
     and applications (§14, §17), this bounds address rotation: one visitor can lock others out of
     such a route for one window, but cannot fill storage or the simulator's room (THREAT_MODEL
@@ -519,7 +546,8 @@ passed year + 1, so it never offers to register again for the year that just end
 ## 7. Election lifecycle and manifest
 
 `DRAFT → KEY_CEREMONY → OPEN → CLOSED → TALLYING → CERTIFIED`. The lifecycle is linear and
-forward-only. Phase 3 built it up to CLOSED; TALLYING and CERTIFIED come with the tally (§12).
+forward-only. Phase 3 built it up to CLOSED; Phase 5b built TALLYING and CERTIFIED with the count
+(steps 6 and 7 below, §12).
 
 **Federal drives it, and signs every step.** An election admin (§6) runs each step on the `/manage/admin`
 page. Each admin action is one transaction at federal, under an advisory lock, and records an
@@ -593,9 +621,39 @@ from OPEN on carry the manifest's hash.
    once it has applied CLOSED (409 `election_closed`, §10.3). When a county applies CLOSED, it
    **deletes its alias→voter links for that election in the same transaction**, and in that
    transaction also sets its voters' activity times to the close time, which ends every voter
-   session at that county (§10.1). The final reconciliation (§11) must show every county matching
-   at all three tiers **before** tallying can start.
-6. **TALLYING → CERTIFIED** (§12).
+   session at that county (§10.1). (Before Phase 5b this step said that every county had to match
+   at all three tiers before tallying could start. Since 5b a county is counted from two of its
+   three databases, step 6.)
+6. **TALLYING: Start the count** (Phase 5b; `POST /elections/:id/start-count {confirm: true}`, on
+   `/manage/admin` behind a confirm dialog). Federal takes a fresh look at every county of the
+   manifest (the `/reconcile/summary` snapshot at the county, at its state and its own), decides
+   each county's outcome by two of three, and signs the **count basis** (§12). Record 5
+   (CLOSED → TALLYING), its `state_change` board entry, the basis and its `count_basis` board entry
+   (in that board order) and the `start_count` audit row are **one transaction**.
+   - Record 5 keeps the version 1 record shape, because the deployed site parses records strictly,
+     so it doesn't carry the basis hash. The basis binds to record 5 instead: it carries
+     `tallyingRecordHash` (the hash of record 5) and record 5's `at`, and every verifier checks
+     both. Federal signing two bases for one record 5 is caught as `basis_conflict` at followers
+     and `basis_equivocation` in `trustee:decrypt` (§12).
+   - **The count-look lock.** Start-count holds a session advisory lock (`COUNT_LOOK_LOCK_KEY`,
+     7 316 802 026, in `lifecycle/store.ts`) from before its look until record 5 has committed. The
+     demo's Simulate cheating takes the same lock at federal (§17, §20), so no cheat lands between
+     federal's look at a tier and record 5 (that tier would otherwise refuse a basis that described
+     it truthfully).
+   - **Followers still closing.** A state or county applies CLOSED by pull, seconds after federal.
+     For 60 s after record 4 (`FOLLOWERS_CLOSING_GRACE_MS`), a look that finds any follower still
+     reporting OPEN is refused with 409 `followers_closing` ("try again in a few seconds"), nothing
+     written, because the basis is append-only and that tier's counties would be counted without
+     it for good. After the 60 s a follower still OPEN is a tier that is not closed, like an
+     unreachable one: the odd one for its counties.
+   - Then, in the record 5 transaction under the election lock, federal's own snapshot of every
+     county it observed must be unchanged (409 `snapshot_changed`), and federal checks its own basis
+     with the same `checkCountBasis` every verifier runs.
+7. **CERTIFIED: Certify** (Phase 5b; `POST /elections/:id/certify {confirm: true}`, admin). Once
+   the trustees' shares are in and the tiers have published their results, federal fetches every
+   state's and county's signed results and certifies only when every tier that **agreed** on a
+   counted county published exactly federal's numbers (§12). Success signs record 6
+   (TALLYING → CERTIFIED) with the `certify` audit row; any refusal writes nothing.
 
 The **New election** form (Phase 5a; §15, §20) runs steps 1–4 in one press: the simulator
 creates the election (id `sim-YYYYMMDD-HHMMSS`) with the form's name, team names and optional
@@ -750,7 +808,9 @@ runs the same checks as `trustee:check` (below), in code:
 
 On any conflict, or if a tier hasn't confirmed within a timeout (60 s by default), the job fails
 with `manifest_refused` and the election is left unopened at federal. Pressing New election (or
-Randomize) again creates a new one.
+Randomize) again creates a new one. For the count (Phase 5b) the simulator's Count job calls
+`trustee:decrypt`'s own code for each trustee in the same way, so its shares files land next to
+the share files (§20).
 
 k-of-n with Pedersen DKG [R16] is Could (§18).
 
@@ -776,7 +836,38 @@ server.
   - Exit codes: 0 means everything checked out. 2 means the manifest was refused. 1 means a usage
     or I/O error, or that some tier was unreachable or hadn't synced yet. Trustees should run it
     after finalize, once the tiers have synced, and before the admin opens the election.
-- Decryption shares are added with the tally (§12).
+- `npm run trustee:decrypt -- --share <file> --federal <url> [--out <dir>] [--tier-url <tierId>=<url> ...] [--config <path>]`
+  (Phase 5b, `tools/trustee/src/decrypt.ts`) makes the trustee's **decryption shares** for the
+  count (§8.6, §12). Before the secret touches anything it checks, in order, and the first failure
+  wins:
+  1. the arguments and the share file (errors name the path and fields, never the contents);
+  2. federal's `GET /elections/:id`: exactly `trustee:check`'s manifest check (the same code), so a
+     substituted key is `key_substituted`;
+  3. federal's lifecycle records, verified as a chain under the pinned key: a verified record 5
+     must be there (`not_tallying`);
+  4. federal's `GET /elections/:id/count`: the signed count basis, fully verified
+     (`checkCountBasis`, §12), refused with its reason;
+  5. every state's and county's `GET /results` (`--tier-url`, else the config's address): a tier
+     that accepted **another** basis is federal equivocating (`basis_equivocation`); a tier the
+     basis counts on (an agreeing tier of some counted county) that refused it is
+     `basis_disputed`; an agreeing tier that hasn't answered or re-checked the basis yet means "run
+     again once every tier has re-checked the basis" (exit 1). A tier the basis treats as odd for
+     every county is only warned about.
+
+  Before writing, it prints a **warning** for every county counted two of three (the outvoted
+  tier and both ballot counts: "If the two agreeing tiers colluded, they chose what you decrypt")
+  and for every counted county with 2 or fewer ballots ("its decrypted result shows how those
+  voters voted"), because the trustee can't tell which side of a two-of-three split is honest
+  (THREAT_MODEL S25, R-28). With nothing to decrypt (no county has ballots) it says so and writes
+  nothing. Otherwise it writes `<trustee>.shares.json` (format `vs-trustee-shares/v1`, §8.6) to
+  `--out` (created if missing) or the share file's folder: never over an existing file, mode 0644,
+  and atomically (a temp file in the same folder, hard-linked into place), so a stop or a full disk
+  never leaves a truncated file. It prints the number of shares and counties, the basis summary
+  ("<a> agreed, <t> two of three, <w> withheld") and "Give this file to the election admin to
+  upload on the website's Election admin page." The secret and the share values are never printed.
+  Exit codes as `trustee:check`: 0 written (or nothing to decrypt), 2 refused (manifest, key,
+  basis, equivocation, dispute), 1 a usage, I/O or network error, or a tier that hasn't confirmed
+  the basis yet.
 
 ### 8.3 Encrypting a ballot
 For each contest `c` and option `o`, the browser encrypts `m ∈ {0,1}` with exponential ElGamal [R4]:
@@ -839,6 +930,36 @@ or baby-step giant-step. Combining refuses to run if:
 - a trustee's share is missing or duplicated;
 - any share proof fails.
 
+**As built** (Phase 5b; `packages/crypto/src/ballot/tally.ts` and `election/count-basis.ts`). The
+aggregate ciphertexts are the **agreed totals** in federal's signed count basis (§12): one
+**share target** per option row of every counted county (`basisShareTargets`, in basis county
+order, then totals order; a county with 0 ballots has no rows and no targets). A count may have
+at most 512 targets (start-count answers 409 `count_too_large` beyond that).
+- **The shares file** (`vs-trustee-shares/v1`, written by `trustee:decrypt`, §8.2):
+  `{format, electionId, trusteeId, basisHash, shares: [{trusteeId, countyId, contestId, optionId, share, proof}], createdAt}`,
+  one share `D_i` with its proof per target, no target twice. It holds no secret.
+- **Upload** (`POST /elections/:id/shares`, the election admin's session, §14). The admin uploads a
+  trustee's whole file, as with trustee keys; the proofs are the trustee's evidence, so the route
+  needs no trustee login. Federal checks it **all or nothing** (`verifyTrusteeShares`): the
+  trustee is a manifest trustee, every share names that trustee, every target has exactly one
+  share and nothing else is in the file (`shares_incomplete` otherwise), and every proof verifies
+  against **that trustee's key in the manifest**, the joint key and the target's ciphertext from
+  the basis. A false share is refused with 400 `invalid_share` naming the county, contest and
+  option ("… has no valid proof; nothing was stored"); nothing is stored, and the attempt is
+  recorded as a `shares_refused` row in `election_admin_actions` with the admin's id (THREAT_MODEL
+  S16). An accepted file is stored with one `decryption_share` board entry for the trustee. The
+  same file again answers 200; a different one 409 `shares_exist`.
+- **Every tier verifies again.** Federal publishes the shares (`GET /elections/:id/count`, §14).
+  Every state and county pulls them in its count pass and verifies **every proof itself**
+  (`verifyTrusteeShares` for the counties of its scope) before it stores a trustee's shares, with
+  its own `decryption_share` board entry. A trustee whose shares fail is refused at that tier,
+  nothing of it is stored, and the tier's `/results` says `refused` with the reason; the other
+  trustees' shares are unaffected.
+- **Decrypting** (`decryptCountyResult`): for each contest of the county's ballot style and each
+  option, in manifest order, `decryptTally` over the target's ciphertext with every manifest
+  trustee's share, with the agreed ballot count as the largest possible value; a county whose
+  agreed totals are empty gets zeros. It refuses a missing, extra or invalid share.
+
 ## 9. Keys
 
 | Key | Who holds it | Where | Used for |
@@ -848,7 +969,7 @@ or baby-step giant-step. Combining refuses to run if:
 | Trustee share `s_i` | trustee (the simulator, in test mode) | `trustees/<electionId>/<trustee>.share.json` (gitignored); in the hosted demo `host-data/trustees/` on its server, a demonstration only (THREAT_MODEL R-19). A real trustee's share is **never on a server** | key ceremony, `trustee:check`, partial decryption |
 | Voting passkey, one per voter per election | the voter's authenticator | discoverable, created with a fresh random user handle that is never stored and the `user.name` `Vote key · <year> election` (a version 2 manifest, Phase 5a: never the visitor-chosen name) or `Vote key · <first 48 code points of the title>` (version 1); its public key is stored only in `roster_keys` under the alias, at all three tiers; **never stored with the login passkeys** | signs ballots and spoils (§10.2) |
 | Simulator state: simulated voters' software passkeys (exported from the virtual authenticator, secret keys included) and status tokens, the simulator's registrar and admin passkeys, popularity settings, and since Phase 4b `votes/<electionId>/<county>.json`: each selected voter's voting passkey (secret key included), progress, `seq` and tracking code, the county's turnout, and the ground-truth tally as counts plus `untallied`, with sum(tally) + untallied = voted | the simulator | `sim-data/` (local demo) or `host-data/sim-data/` (hosted demo), gitignored, files mode 0600, written atomically, never printed or logged | test controls (§20) |
-| Simulator counters (no secrets): `grants.json` (how many registrar and admin accounts visitors were given, counts only) and `issued-codes.json` (which applications got an enrollment code from the simulated registrar, by id and expiry only, never the code) | the simulator | the same `sim-data/` folder | the grant cap and replacing codes lost in a restart (§20) |
+| Simulator counters (no secrets): `grants.json` (how many registrar and admin accounts visitors were given, counts only) and `issued-codes.json` (which applications got an enrollment code from the simulated registrar, by id and expiry only, never the code); since Phase 5b `cheats/<electionId>.json` and `counts/<electionId>.json` (what Simulate cheating did and the Count job's summary) | the simulator | the same `sim-data/` folder | the grant cap, replacing codes lost in a restart, the cheat cap and the election page's lists (§20) |
 | `K_states` (HMAC, 32 bytes) | state tiers only | `keys/states_fp.key` (gitignored), or `STATES_FP_KEY`, which wins | cross-state fingerprints (§5) |
 | DB passwords | each tier | `.env` (dev against a database host), `demo-data/secrets.json` (local demo) or `host-data/secrets.json` (hosted demo): generated, gitignored, mode 0600 | Postgres |
 
@@ -873,14 +994,18 @@ one purpose can never be replayed as another.
 | `vs/sig/manifest/v1` | `JCS(manifest)` (§7) |
 | `vs/sig/election-state/v1` | `JCS(record)`: federal's lifecycle records (§7) |
 | `vs/sig/demo-year/v1` | `JCS(record)`: federal's demo-year records (Phase 5a, §7) |
+| `vs/sig/count-basis/v1` | `JCS(basis)`: federal's count basis (Phase 5b, §12) |
 | `vs/sig/request/v1` | tier-to-tier requests: `lp(method) ‖ lp(path) ‖ lp(sender) ‖ lp(audience) ‖ u64(timestampMs) ‖ SHA-256(body)` |
 
 Election hashes are tagged the same way: `SHA-256(lp(tag) ‖ JCS(value))`, with
 `vs/manifest-hash/v1` for the manifest hash that records carry from OPEN on,
 `vs/election-record/v1` for the hash that links each lifecycle record to the one before it, and
 (Phase 5a) `vs/demo-year-record/v1` for a demo-year record's hash, which followers compare to spot
-a replay or a conflict. A test proves that a manifest or lifecycle-record signature never
-verifies as a demo-year record, and the reverse. The states' fingerprint HMAC (§5) uses its own
+a replay or a conflict, and (Phase 5b) `vs/count-basis/v1` for the count basis hash
+(`countBasisHash`), which shares files, `decryption_share` and `result` entries carry. A test
+proves that a manifest or lifecycle-record signature never verifies as a demo-year record, and the
+reverse; another (`count-basis.test.ts`) that a count-basis signature never verifies as a
+manifest, a lifecycle record or a demo-year record, and the reverse. The states' fingerprint HMAC (§5) uses its own
 input tags: `vs/fp/v1` (2026 registrations) and `vs/fp/v2` (every other year, with the year).
 
 The voter's voting passkey signs two tagged challenges (§10.2): `vs/cast/v1` to cast a ballot and
@@ -991,9 +1116,11 @@ registration for that year has closed, so nobody new can join. The voting wizard
 for <Y> has closed, so only voters who registered for <Y> can vote in this election" and offers no
 Register button. Operationally: replace an open election before January 1st.
 
-The state is to check that the number of aliases in a county's roster is no more than the number
-of active registered voters it holds for that county (THREAT_MODEL S14; shown as a cheating flag,
-§11.4). That check comes with Phase 5b.
+The number of aliases in a county's roster must be no more than the voters registered there for
+the election's year (THREAT_MODEL S14). Built in Phase 5b as cheating flag 1, in the browser
+(§11.4): every tier's `GET /reconcile/summary` gives each county's `rosterAliases` (distinct
+aliases in its `roster_keys`), and the website compares them with the state's registry count. It is
+not an alert recorded at the state (the design first said the state would check it).
 
 ### 10.2 What the passkey signs
 The ballot is signed by the voter's **voting passkey** (§10.1), not their login passkey. The exact
@@ -1225,6 +1352,19 @@ tiers that hold that county, as two separate pairs.
 
 Comparison uses the five digest fields only, because `tier` and `asOf` legitimately differ.
 
+`GET /reconcile/summary?election=E` (Phase 5b, every tier) answers `vs-reconcile-summary/v1`: for
+every county of the tier's scope, in config order, the same snapshot `/reconcile` gives, plus
+`rosterAliases` (distinct aliases in `roster_keys` for that election and county), all from one
+repeatable-read snapshot. Federal's start-count, the followers' re-check of the count basis (§12)
+and the website's cheating checks (§11.4) read it.
+
+**Rate limits** (Phase 5b). The website now polls these reads, so for visitors of the public site
+(production web mode, the visitor class, §6) they are limited per client: `/reconcile` and
+`/reconcile/tcs` share 120 per minute, `/alerts` and `/reconcile/status` 60 per minute, and
+`/reconcile/summary` 60 per minute. Dev web mode, the local class (the simulator, peers'
+reconcilers over loopback) and requests signed by another tier are never limited there, so the
+reconcilers, the tests and `npm run demo` are unaffected.
+
 **The loop** runs every 10 s (`RECONCILE_INTERVAL_MS`). When a pair's snapshots differ, the tier
 fetches the peer's `GET /reconcile/tcs` list and diffs it, keyed by `(alias, seq)`. The diff can
 find a missing ballot, an extra ballot, or a conflicting ballot (same `(alias, seq)`, different `tc`).
@@ -1304,36 +1444,188 @@ re-send it unchanged to all three (§10.4). A ballot that a tier missed while th
 closed stays missing there, and the reconciler reports it, until the voter opens the ballot page
 again.
 
-### 11.4 Cheating flags (Phase 5b)
-The map marks a county **flagged for cheating** (red outline, with the reason and evidence) when
-either check fails. Both use only public data, so anyone can recompute them.
+### 11.4 Cheating flags (built in Phase 5b)
+The map marks a county **flagged for cheating** (a red dashed outline, with the reason and the
+evidence) when either check fails. Both are computed **in the browser** from public data only
+(`web/src/lib/flags.ts`, node tests), so anyone can recompute them. The election's page reads,
+while it is visible, every tier's `GET /counts?election=` and `GET /reconcile/summary?election=`
+in parallel, every 10 s while voting is open and every 30 s after (`use-election-checks.ts`).
 
-1. **More votes than registered voters.** At any tier, the county's ballot count is higher than
-   its registered voters (the state's registry count is the reference), or the county's roster
-   has more aliases than that (S14). THREAT_MODEL S23.
-2. **County, state and federal don't match.** Any reconciler alert for that county (§11.2): a
-   missing, extra or conflicting ballot, or a totals or snapshot mismatch (S01–S03). When two tiers
-   agree and the third differs, the flag names the odd one out.
+1. **More votes than registered.** The reference is the state's registry count of voters
+   registered in that county for the election's year (`/counts` of the state). The county is
+   flagged when, at any of its three tiers, the ballot count or the roster's voting aliases
+   (`rosterAliases`, §10.1) exceed it. THREAT_MODEL S14, S23. The reasons name the tier, for
+   example "Dallas County's database holds 141 ballots, but the State of Texas has only 130 voters
+   registered there for 2026." or "Dallas County's roster lists 141 voting aliases, but only 130
+   voters are registered there for 2026." A state that doesn't answer is "could not check: the
+   state did not answer", not a flag.
+2. **The databases don't match.** The county's three snapshots (county, state and federal, from
+   `/reconcile/summary`) are compared on the five digest fields with the same two-of-three rule
+   the count uses (`decideCountyOutcome`, §12). Three observed and not all equal is a flag: two of
+   three names the odd tier ("The databases don't match: Dallas County's differs from the other
+   two."), else "all three differ". Two observed that differ is a flag too ("… differ (<C> did not
+   answer)"). Fewer than two observed is "could not check: <n> of 3 databases did not answer", and
+   two that match with the third silent is "could not check fully"; an unreachable tier is never a
+   cheating flag.
+   - **The reconciler's grace, in the browser.** While voting is open a ballot can be in flight
+     between the three databases, so a difference is raised as flag 2 only when a reconciler alert
+     of a difference kind backs it (missing, extra or conflicting ballot, totals or snapshot
+     mismatch, `stored_ballot_invalid`, `diff_overflow`, equivocation, confirmation mismatch; an
+     unreachable peer alone is not one), or when the same mismatch (the same outcome and odd tier)
+     has lasted 40 s (`FLAG2_GRACE_MS`: the reconciler's 30 s grace plus one poll). Until then the
+     county is listed under "Differ right now": "The databases differ right now (ballots may be in
+     flight between them); checked again in 10 s." After close nothing is in flight, so every
+     difference is a flag at once.
+   - **Evidence** is the three tiers' `/alerts` for that county (`?election=&county=`), fetched
+     only for counties that flag 2 marks, while voting is open only once the mismatch was seen in
+     two polls, again when the county's digests change or 30 s later, and turned into plain text
+     (`evidenceLines`): missing and extra ballots grouped by the tier that holds them ("Dallas
+     County's database holds 12 ballots that the State of Texas and Federal don't." / "The State
+     of Texas and Federal hold 5 ballots that Dallas County's database doesn't."), conflicting
+     ballots, a tier whose sealed totals differ from the other two, "n of <tier>'s stored ballots
+     no longer match their tracking codes (changed after they were cast)", snapshot mismatches, an
+     unreachable peer for more than 5 minutes, and the overflow count. Before any alert arrives:
+     "Waiting for the reconcilers' alerts (they record what they find within about 50 seconds)."
 
-The **Simulate cheating** test buttons (§20) trigger both, for example a county inserting ballots
-straight into its own database, or a state database changing a stored ballot.
+On the page (§15): a red dashed outline over each flagged county on the map (`--map-flag` with a
+halo, so it reads over every fill in both themes), a legend entry "Red dashed outline: flagged for
+cheating", a "Cheating flag" column in the map's table, ", flagged for cheating: <short reasons>"
+in each flagged county's text, and the **Cheating checks** section listing each flagged county
+with its flags, reasons and evidence, the counties that differ right now, and those that could not
+be checked.
+
+The **Simulate cheating** buttons (§20) trigger them: stuffing a county raises flag 2 (the county
+odd) and, once its ballots or roster pass the registered count, flag 1; tossing raises flag 2 (the
+county odd); a state's edit raises flag 2 (the state odd) with its `stored_ballot_invalid` and
+`totals_mismatch` evidence.
 
 ## 12. Tally
 
-1. After CLOSED, the final reconciliation must show every county's `totalsHash` identical at all
-   three tiers. If not, tallying is blocked and the dashboard shows why.
-2. Each trustee downloads the agreed per-county totals, then computes and uploads decryption shares with proofs (§8.6).
-3. Each tier verifies **every** share proof itself, combines them, and publishes per-county
-   results. State totals are the sum of the state's counties, and the federal total is the sum of
-   all counties.
-4. **CERTIFIED** when all three tiers' published results are identical. The results page shows
-   county, state and federal results side by side.
-5. The independent verifier (`tools/verifier`, Should) rebuilds everything from the public boards
-   alone and checks it: every ballot signature and proof, the totals, and the decryption proofs.
+Built in Phase 5b (2026-12-04). The first design blocked the whole count while any county's
+`totalsHash` differed at the three tiers. Since 2026-12-04 (Patrick) **each county is counted from
+what two of its three databases agree on**; the odd one is named and ignored, and only a county
+with no two agreeing is left out.
 
-The **Count votes** test button (Phase 5b, §20) runs steps 2–4 with the simulator acting as all four
-trustees. The map then colours each county by its winner, and the state and federal totals are
-the sums.
+1. **The count basis** (federal, Start the count, §7 step 6; `services/federal/src/elections/count.ts`
+   and `gather.ts`).
+   - **The look.** For every state and county of the manifest, in parallel and over signed peer
+     calls: `GET /election-status/:id`, then `GET /reconcile/summary?election=`. Per county and
+     role (county, state, federal) that gives one **observation**: `ok` with the snapshot's five
+     digest fields and its `asOf`; `unreachable` (`timeout`, `network`, `bad_response` or
+     `http_<status>`); or `not_closed` (`state:<STATE>`, `no_record`, `record_invalid` when its last
+     record isn't federal's signed record 4, or `other_manifest`). Federal's own observation is its
+     own snapshot.
+   - **The two-of-three rule** (`decideCountyOutcome` in `@vs/shared`, the same function the
+     browser's flag 2 uses): three `ok` and equal: **agreed**; exactly two `ok` and equal (the third
+     different, unreachable or not closed): **two_of_three**, and the third is the `oddTier`;
+     anything else: **withheld**, `no_majority` (two or three observed, no two equal) or
+     `too_few_observations` (at most one observed).
+   - **The agreed totals.** For a counted county the basis carries the agreed sealed totals'
+     ciphertexts (`totalsToJson`, the exact JSON `totalsHash` hashes): federal's own copy when its
+     observation is the agreed one, else fetched from an agreeing tier, the county first, then the
+     state, through `GET /totals?election=&county=` (§14) and checked to hash to the agreed
+     `totalsHash`. None obtainable: withheld `totals_unavailable`. Totals that don't fit the
+     county's ballot style (every contest and option, each row's ballot count equal to the agreed
+     count): withheld `totals_malformed`.
+   - **The basis** `{format: "vs-count-basis/v1", electionId, manifestHash, tallyingRecordHash, at, counties}`,
+     each county `{countyId, observations: [county, state, federal], outcome, oddTier, reason, agreed, totals}`,
+     signed by federal under `vs/sig/count-basis/v1` over its JCS bytes (§9), stored in
+     `count_basis` with a `count_basis` board entry in record 5's transaction (§7).
+2. **`checkCountBasis`** (`@vs/crypto/election`), one check run by federal on its own output, by
+   every follower, by `trustee:decrypt`, by the simulator and by the browser. In order, the first
+   failure wins: federal's signature under the pinned key (`malformed`, `bad_signature`); this
+   election (`wrong_election`); the manifest hash (`manifest_mismatch`); record 5 (the verified
+   record 5 of this election, its hash and its `at`: `record_mismatch`); the counties are exactly
+   the manifest's ballot styles in manifest order (`counties_mismatch`); each county observes the
+   county, its configured state and federal (`observations_mismatch`); each outcome follows from
+   the observations by the rule above (`outcome_mismatch`); every counted county's totals hash to
+   the agreed hash and fit the ballot style (`totals_mismatch`). A withheld county must follow from
+   the observations, or be `totals_malformed`, or be `totals_unavailable` **only while federal's
+   own observation isn't the agreed digest**: federal holding the agreed digest held the totals
+   itself, so an honest federal never signs that combination, and every verifier refuses it.
+3. **Every state and county re-checks the basis** for its own counties before storing it
+   (`count/recheck.ts`, in its count pass, below). In order, the first refusal wins:
+   1. `checkCountBasis` against the manifest and record 5 this tier verified itself;
+   2. its own snapshot of each county, now, must equal what the basis says federal saw at this tier
+      (`basis_misstates_self`); a county withheld as `totals_malformed` although this tier agreed
+      and its own (the agreed) totals fit the ballot style is refused (`basis_misstates_totals`). A
+      county withheld as `totals_unavailable` whose agreed totals this tier holds, or withheld as
+      `too_few_observations` with this tier unobserved although it matches federal, is logged at
+      error as evidence (a look can really fail, so it isn't provable);
+   3. federal's `GET /reconcile/summary` now must equal federal's own observation in the basis
+      (`basis_misstates_federal`); federal not answering **postpones** the re-check (nothing
+      stored, tried again next pass);
+   4. the third tier's snapshot (a county asks its state; a state its counties), as **evidence
+      only**: `same`, `differs` (logged at error; it may be the odd tier the basis names),
+      `unreachable` or `not_observed`;
+   5. its own totals against the agreed ones (`agreed`, `differs` or `withheld`).
+
+   A refused basis writes nothing, is logged at error on every pass while it persists, and shows
+   on the tier's `/results` as `refused` with the reason. An accepted one is stored with the
+   checks and the tier's own `count_basis` board entry carrying federal's signed basis word for
+   word. A different, validly signed basis served later is logged as equivocation
+   (`basis_conflict`); the stored one stays.
+4. **Decryption shares.** Each trustee runs `trustee:decrypt` (§8.2), and the election admin
+   uploads each trustee's file (§8.6). Federal verifies every proof (S16: a false share is 400
+   `invalid_share` plus a `shares_refused` audit row, nothing stored) and publishes the shares in
+   `GET /elections/:id/count`. Every state and county verifies every proof again for its scope
+   before it stores them.
+5. **Results at all three tiers** (`count/step.ts`, every tier; federal too). For each county of its
+   scope, once:
+   - basis withheld: **withheld** with the basis's reason, no numbers;
+   - its own `totalsHash` differs from the agreed one (the odd tier, or a tier changed since):
+     **disputed**, reason `totals_differ`, with its own totals hash and ballot count, no numbers;
+   - otherwise, once every manifest trustee's shares for the county are stored: **counted**, with
+     `decryptCountyResult`'s numbers (a county with 0 ballots gets zeros at once, without shares).
+
+   Each result is a `result` board entry signed by that tier
+   (`{format: "vs-result/v1", electionId, countyId, tier, basisHash, status, totalsHash, ballotCount, contests, reason}`)
+   and a `results` row. `GET /results?election=` (`vs-results/v1`, every tier) serves the tier's
+   basis status and checks, each trustee's share status (`stored`, `waiting`, `refused`,
+   `not_needed`) and every result **as its board entry**, so anyone can verify it against the
+   tier's pinned key (`verifyResultEntry`). Only per-county totals are ever decrypted, never a
+   ballot. Results stay per county: no tier signs a state or national sum.
+6. **Certify** (§7 step 7). In order: 409 `invalid_state` unless TALLYING; 409 `shares_missing`
+   ("waiting for the decryption shares of <ids>") while a needed trustee's shares are missing; 409
+   `results_missing` while federal's own results are incomplete (after one more pass). Federal then
+   decrypts its **reference numbers** from the basis totals and asks every state and county for
+   `/results`, in parallel. For every counted county, every **agreeing** role (county, state,
+   federal, in that order) must have published exactly the reference numbers: an answer missing or
+   invalid, or no result for the county yet, is 409 `results_missing` (naming the tier and county;
+   try again); a tier that refused the basis is 409 `basis_refused`; a tier holding another basis, a
+   result that doesn't verify under the tier's pinned key, a result that isn't `counted`, or other
+   numbers is 409 `results_mismatch` (naming the tier and county). Odd tiers (expected to say
+   disputed) and withheld counties aren't checked, so a dishonest odd tier can't block the count.
+   Success signs record 6; any refusal writes nothing.
+7. **The totals** are computed in the browser (`web/src/lib/totals.ts`) from results whose
+   signatures it verified. Per county it resolves the three tiers' results against the basis
+   (`resolveCountyResult`): **counted** when every agreeing tier published the same numbers;
+   waiting, conflict or withheld otherwise. The national popular vote decides (the headline
+   contest's votes over the counted counties; equal top is a tie); each state's winner is shown,
+   and each county's county, state and federal results side by side, each marked identical,
+   disputed, differs, withheld or not yet. The headline says **Winner** only once the count is
+   final (federal's record 6 verified in this browser, and every county counted or withheld);
+   before that it says **Leading** ("Tied so far", "No votes counted yet"). Every county withheld
+   says "No county could be counted: every county was withheld (<reasons>)." (§15).
+8. The independent verifier (`tools/verifier`, Should, not built) would rebuild everything from the
+   public boards alone and check it: every ballot signature and proof, the totals, and the
+   decryption proofs.
+
+**The count loop** (`@vs/server-core/count`, every tier, registered after the follow loop at states
+and counties so one pass applies record 5 and then counts). Every `ELECTION_SYNC_INTERVAL_MS` it
+takes each election that is TALLYING or CERTIFIED and still has fewer results than counties in
+scope, and runs the steps for it in order: federal's count view (followers), the basis (step 3),
+the shares (step 4) and the results (step 5). Every write is one transaction under the election
+lock that re-checks that the row isn't there yet, so the loop, `runForElection` (federal calls it
+right after Start the count and after the last trustee's upload) and a restart can interleave
+safely; refusals live in memory and are re-derived after a restart. **Back-off:** an election that
+makes no progress for 6 passes (an abandoned count whose shares never come, a refused basis) is
+looked at 5 s later, then 10, 20, 40 and at most every 60 s; any progress, or a change in what
+federal serves (a new basis, upload or refusal), resets it. Passes asked for explicitly (`runOnce`
+in tests, `runForElection`) are never throttled. Logs carry ids, counts, hashes and reasons only.
+
+The **Count** test button (§20) runs the whole flow with the simulator acting as the federal admin
+and the four trustees, and a trustee can be made to lie on the way.
 
 ## 13. Storage
 
@@ -1386,7 +1678,7 @@ Phase 3 tables (all append-only, so the app role gets no `UPDATE`):
 | every tier (0006) | `election_records`: federal's signed lifecycle records, as signed or as applied | `SELECT, INSERT` |
 | every tier | `election_manifests`: at most one signed manifest per election | `SELECT, INSERT` |
 | federal (0301) | `election_trustee_keys`: uploaded trustee public keys with their proofs | `SELECT, INSERT` |
-| federal | `election_admin_actions`: every admin action with the admin's principal id | `SELECT, INSERT` |
+| federal | `election_admin_actions`: every admin action with the admin's principal id (since Phase 5b also `start_count`, `shares`, `certify`, and `shares_refused` for a refused share upload, migration 0305) | `SELECT, INSERT` |
 
 `election_records` also has a CHECK that pins the linear lifecycle (record *n* moves into the
 *n*-th state) and ties the stored record's fields to its columns. A link trigger refuses a record
@@ -1448,6 +1740,22 @@ is 2026. `demo_year_records` refuses a record that is not for a later year than 
 (trigger `vs_demo_year_forward_only`, SQLSTATE `VS006`, for the app and the owner role alike), and
 it and the two federal tables are append-only (`VS001`).
 
+The count (Phase 5b: common migration 0009, federal 0305). All three tables are append-only
+(`VS001` on update, delete and truncate, for the app and the owner role alike), and each row's
+statement is also on the tier's board:
+
+| Where | Table | Privileges |
+|---|---|---|
+| every tier (0009) | `count_basis (election_id, basis, basis_hash, signature, checks, board_seq, stored_at)`: federal's signed count basis, one per election, as federal signed it (federal) or as this tier re-checked and accepted it (states, counties), with the re-check in `checks` (federal: `[]`); a CHECK ties `basis` to the format and the election id | `SELECT, INSERT` |
+| every tier (0009) | `decryption_shares (election_id, trustee_id, county_id, contest_id, option_id, share, proof, board_seq, stored_at)`: the trustees' shares this tier verified, one per trustee and target, each with its proof and the seq of this tier's `decryption_share` entry for that trustee | `SELECT, INSERT` |
+| every tier (0009) | `results (election_id, county_id, status, body, board_seq, stored_at)`: this tier's result per county (`counted`, `disputed` or `withheld`), the body of its `result` board entry; a CHECK ties the body's election, county, status and format to the columns | `SELECT, INSERT` |
+
+`decryption_shares` and `results` reference `count_basis`, so nothing of the count is stored before
+a basis is. Common 0009 also widens the board's entry-type CHECK to a thirteenth type,
+`count_basis` (dropped and re-added, as 0008 did). Federal 0305 widens `election_admin_actions`'
+action CHECK to `start_count`, `shares`, `shares_refused` and `certify`. A `shares_refused` row is
+the only thing a refused (false) share upload leaves (THREAT_MODEL S16).
+
 **Append-only.** `BEFORE UPDATE OR DELETE` row triggers and a `BEFORE TRUNCATE` statement trigger
 on `ballots`, `board_entries`, `spoiled_ballots` and the append-only tables above raise SQLSTATE
 `VS001`. The app role has no privilege to drop or
@@ -1473,10 +1781,11 @@ atomically with what it records, and concurrent appends queue instead of forking
 database trigger also refuses any row that doesn't extend the chain (SQLSTATE `VS002`), even if the
 application's lock were bypassed.
 
-Entry types (twelve since Phase 5a): `manifest`, `state_change`, `roster_entry`,
+Entry types (thirteen since Phase 5b): `manifest`, `state_change`, `roster_entry`,
 `credential_enroll`, `credential_revoke`, `ballot_cast`, `ballot_spoiled`, `alert`,
-`decryption_share`, `result`, `alias_links_deleted` and `demo_year`. Each body is validated against
-its type's schema before it is appended. A `demo_year` entry's body is federal's signed demo-year
+`decryption_share`, `result`, `alias_links_deleted`, `demo_year` and `count_basis`. The list is the
+same in `@vs/shared` and `@vs/crypto/ledger`, and a test keeps them equal. Each body is validated
+against its type's schema before it is appended. A `demo_year` entry's body is federal's signed demo-year
 record `{record: {format, year, at}, signature}` word for word (§7): federal appends it when it
 signs, and every state and county when it applies it, so anyone can verify the year change on any
 board against the federal key. It holds no identity.
@@ -1516,6 +1825,24 @@ The Phase 4b voting entries:
 
 An `equivocation` alert (§10.3) is now recorded once per `(alias, seq)` per tier: its dedup key
 leaves out the submitted `tc`.
+
+The Phase 5b count entries (§12). Their bodies changed from the earlier sketch (one share per
+entry), which no board ever held:
+- `count_basis` is federal's signed count basis `{basis, signature}` word for word: federal appends
+  it right after record 5's `state_change`, and every state and county when it accepts the basis,
+  so anyone can verify the basis on any board against the federal key.
+- `decryption_share` is **one entry per trustee per tier**:
+  `{format: "vs-decryption-shares/v1", electionId, trusteeId, basisHash, shares}`, the shares this
+  tier verified and stored for the counties of its scope, in share-target order.
+- `result` is one entry per county per tier:
+  `{format: "vs-result/v1", electionId, countyId, tier, basisHash, status, totalsHash, ballotCount, contests, reason}`.
+  `contests` holds the decrypted counts only when `status` is `counted` (ballot-style order);
+  `disputed` carries this tier's own totals hash and ballot count with reason `totals_differ`;
+  `withheld` carries the basis's reason. `verifyBoardEntry` in `@vs/crypto/ledger` checks such an
+  entry's hash and signature on its own, which is how the browser and certify verify results.
+
+None of them holds an identity: aliases don't appear, only per-county sealed totals, shares and
+counts.
 Countersigned checkpoints between tiers are Could (§18). The three-way ballot comparison already
 covers ballot custody.
 
@@ -1536,6 +1863,8 @@ county 0100 (registration), 0101 (roles), 0102 (voting: `alias_links`, `roster_p
 template options an election includes). State and federal got no voting migration of their own.
 Phase 5a added common 0008 (`demo_year_records`, the twelfth entry type), county 0104, state 0201
 and federal 0304 (the registration year; `election_ballot_labels` and `demo_year_actions`), §13.1.
+Phase 5b added common 0009 (`count_basis`, `decryption_shares`, `results` and the thirteenth entry
+type) and federal 0305 (the count's admin actions), §13.1; county and state got none.
 
 **The full schema is published** (added 2026-12-02), because nobody outside can look inside the
 databases. `npm run schema:generate` builds one database of each tier type from the bootstrap plan
@@ -1585,6 +1914,10 @@ signature (T). The rest are public.
 | federal | `POST /elections/:id/trustees` | A | upload one trustee public key with its proof; 400 `invalid_trustee_key` or `unknown_trustee`, 409 `trustee_exists`, `duplicate_key` or `manifest_finalized` (built) |
 | federal | `POST /elections/:id/finalize` | A | `{opensAt, closesAt}` → the signed manifest (version 2 with the year since Phase 5a); 409 `trustees_missing`, `manifest_exists` or `invalid_labels`, 400 `bad_window` (built) |
 | federal | `POST /elections/:id/open`, `POST /elections/:id/close` | A | KEY_CEREMONY → OPEN (409 `manifest_missing` before finalize; since Phase 5a 409 `election_year_passed`); OPEN → CLOSED (body `{confirm: true}`) (built) |
+| federal | `POST /elections/:id/start-count` | A | Phase 5b, Start the count (§7 step 6, §12): `{confirm: true}`, CLOSED → TALLYING → 201 `vs-count/v1` (the count view, below). In order: 429 `rate_limited` (10 per hour per client, 20 per hour for all visitors, before the session); the session (401/403); 400 `bad_request`; 404 `unknown_election`; 409 `invalid_state` unless CLOSED; 409 `followers_closing` while a state or county still reports OPEN within 60 s of record 4; 409 `count_too_large` beyond 512 share targets; in the record 5 transaction 409 `invalid_state` again and 409 `snapshot_changed` (federal's own database moved during the look). Nothing is written on a refusal (built) |
+| federal | `POST /elections/:id/shares` | A | Phase 5b: one trustee's `vs-trustee-shares/v1` file from `trustee:decrypt` (§8.6), all or nothing → 201 `vs-count/v1`; the same file again 200. In order: 429 `rate_limited` (30 per 10 minutes per client, 100 per 10 minutes for all visitors, before the session); the session; 400 `bad_request` (a bad body, a file for another election, a secret `.share.json`, a share naming another trustee); 404 `unknown_election`; 409 `invalid_state` unless TALLYING; 409 `no_shares_needed`; 400 `unknown_trustee`; 409 `basis_mismatch` (computed for another basis); 409 `shares_exist` (a different file already stored); 400 `shares_incomplete`; 400 `invalid_share` naming the county, contest and option, with a `shares_refused` audit row and nothing else stored (THREAT_MODEL S16). After the last trustee's upload federal computes its own results (built) |
+| federal | `POST /elections/:id/certify` | A | Phase 5b, Certify (§7 step 7, §12 step 6): `{confirm: true}`, TALLYING → CERTIFIED → 200 the election detail. In order: 429 `rate_limited` (30 per 10 minutes per client, before the session); the session; 400 `bad_request`; 404 `unknown_election`; 409 `invalid_state`; 409 `shares_missing`; 409 `results_missing` (federal's own, a tier that didn't answer, or a result not published yet; retry); 409 `basis_refused`; 409 `results_mismatch` (another basis, a result that doesn't verify, not counted, or other numbers), each naming the tier and county. Nothing is written on a refusal (built) |
+| federal | `GET /elections/:id/count` | – | Phase 5b: `vs-count/v1` `{format, electionId, state, basis, basisHash, basisBoardSeq, trustees: [{trusteeId, shares, uploadedAt, boardSeq}], refusals}`: federal's signed count basis (null before the count), each trustee's stored shares in share-target order (null before its upload), and the newest 50 refused uploads `{trusteeId, countyId, contestId, optionId, reason: invalid_share, at}`. The election detail's shape is unchanged; this is a new route. 404 `unknown_election`; 429 (120 per minute per client; a request signed by another tier isn't counted) (built) |
 | federal | `POST /demo-year` | A | Phase 5a, Start next year (§7): `{year, confirm: true}` → 201 `vs-demo-year-status/v1`. 429 `rate_limited` (2 per hour per client, 4 per hour for all visitors, before the session); 409 `demo_year_disabled`, `election_open`, `demo_year_not_next` or `demo_year_limit` (built) |
 | all | `GET /demo-year` | – | Phase 5a: `vs-demo-year-status/v1`, this tier's flag, calendar year, current year and stored year records (§7). 429 `rate_limited` (120 per minute per client; a request signed by a configured state or county isn't counted) (built) |
 | all | `GET /election-status/:id` | – | this tier's own view: state, stored manifest hash, last applied federal record; all nulls for an election it doesn't know yet (built) |
@@ -1592,16 +1925,17 @@ signature (T). The rest are public.
 | all | `POST /ballots/spoiled` | spoil signature (voting passkey) | `{electionId, countyId, alias, ballot, tc, webauthn}`, never the randomness (§8.5) → `{tier, electionId, countyId, tc, boardSeq, spoiledAt}`. The intake's step 1–5 codes; 409 `already_cast`; spoiling the same `tc` again answers the stored row; 429 per client and for all visitors together (built) |
 | all | `GET /ballots/:tc` | – | Check my vote (`vs-ballot-check/v1`, §10.5), in every election state. 404 `not_found`; 409 `stored_ballot_invalid` (built) |
 | all | `GET /ballots?election=&county=&alias=[&seq=]` | – | `vs-alias-ballots/v1`: the alias's newest `(seq, tc)` at this tier, and one stored cast request word for word (the newest, or that `seq`'s), for the client's catch-up (§10.4). 404 `county_not_in_scope`; 409 `stored_ballot_invalid`; shares the Check my vote limit (built) |
-| all | `GET /reconcile?election=&county=`, `GET /reconcile/tcs?election=&county=` | – | reconciler (built, §11.2) |
+| all | `GET /reconcile?election=&county=`, `GET /reconcile/tcs?election=&county=` | – | reconciler (built, §11.2). Since Phase 5b visitors of the public site share 120 per minute per client across both (429 `rate_limited`); local, dev-mode and tier-signed requests are not limited |
+| all | `GET /reconcile/summary?election=` | – | Phase 5b: `vs-reconcile-summary/v1`, every county of this tier's scope with its `/reconcile` snapshot and `rosterAliases` (§11.2). 400 `bad_request`; 429 for visitors only (60 per minute per client) (built) |
+| all | `GET /totals?election=&county=` | – | Phase 5b: `vs-totals/v1` `{format, tier, electionId, countyId, state, totals, totalsHash, asOf}`, this tier's sealed totals of the county as ciphertexts (what federal fetches when it is itself the odd tier, §12). 400 `bad_request`; 404 `county_not_in_scope`; 409 `election_not_closed` before this tier applied CLOSED ("totals are public only after the election closed"); 429 (60 per minute per client; tier-signed requests aren't counted) (built) |
+| all | `GET /results?election=` | – | Phase 5b: `vs-results/v1` `{format, tier, kind, electionId, state, basis: {status: none / accepted / refused, basisHash, reason, detail, checks}, shares: [{trusteeId, status: stored / waiting / refused / not_needed, reason, boardSeq}], results}`, each result as its signed `result` board entry (§12, §13.2); 200 with `state: null` and nothing in it for an unknown election. 400 `bad_request`; 429 (120 per minute per client; tier-signed requests aren't counted) (built) |
 | all | `POST /alerts/mismatch` | evidence: a confirmation signed by another of the county's tiers | `{claim, reported}`, recorded only when provable (§10.4) → `{tier, recorded, alertId, boardSeq}`. 400 `evidence_invalid`; 404 `county_not_in_scope`; 409 `not_verifiable`; 429 per client and for all visitors together (built) |
 | all | `GET /health` | – | tier id and kind, database status, board seq; 503 if the database is down (built) |
 | all | `GET /board?after=&limit=`, `GET /board/head` | – | public board (built). Unknown query parameters are rejected with 400 |
-| all | `GET /reconcile/status`, `GET /alerts` | – | per-pair reconciler status and recorded alerts (built) |
+| all | `GET /reconcile/status`, `GET /alerts` | – | per-pair reconciler status and recorded alerts (built). Since Phase 5b visitors of the public site share 60 per minute per client across both |
 | all | `GET /counts?election=` | – | per county in this tier's scope: registered voters (county: its own; state: its registry; federal: `null`; since Phase 5a for the election's year, else the current year), and with `?election=` the ballot count and submissions; format `vs-counts/v1`, rate-limited (built, §11.1) |
-| all | `GET /results` | – | results after the tally |
 | state, federal | `POST /roster` | T (county) | `{entry}`: the county's signed `roster_entry`, verified against its pinned key and stored as this tier's own copy (§10.1) → `{tier, electionId, countyId, alias, countyBoardSeq, applied, boardSeq}`. An entry already applied, or older, answers 200 `applied: false`. 403 `county_not_in_scope`; 400 `county_mismatch` or `entry_invalid`; 503 `election_not_open_yet`; 409 `election_closed`, `alias_conflict` or `credential_conflict` (built) |
 | all | `GET /roster?election=&county=&after=&limit=` | – | `vs-roster/v1`: the county's roster, aliases in byte order with all their keys (revoked ones too), never a name. `limit` 1–1000 (default 500); `next` is the `after` of the next page. 404 `county_not_in_scope` (built) |
-| all | `POST /elections/:id/shares` | trustee proof | decryption shares |
 
 **Limits for the hosted demo** (2026-12-02; `BALLOT_SEQ_LIMIT` since Phase 4b). Five optional
 variables bound what the open public demo can store. Unset means no limit; `npm run host` sets
@@ -1621,9 +1955,16 @@ its total.
 
 The simulator's own `/sim` routes are not tier routes; they are listed in §20, including the
 hosting phase's `POST /sim/my-code`, `POST /sim/become-registrar` and `POST /sim/become-admin`,
-Phase 4b's `GET /sim/status/v4`, `POST /sim/vote` and `POST /sim/close`, and Phase 5a's
+Phase 4b's `GET /sim/status/v4`, `POST /sim/vote` and `POST /sim/close`, Phase 5a's
 `GET /sim/status/v5`, `POST /sim/elections`, `POST /sim/check-in`, `POST /sim/recovery-check-in`
-and `POST /sim/next-year`.
+and `POST /sim/next-year`, and Phase 5b's `GET /sim/status/v6`, `POST /sim/count` and
+`POST /sim/cheat`.
+
+**Compatibility** (Phase 5b). Nothing the deployed site parses changed shape: the election list and
+detail (also every admin action's answer that existed), `/counts`, `/election-status`,
+`/demo-year`, the registration and voting answers. Everything the count needs is a new route.
+Records 5 and 6 keep the version 1 record shape, which the deployed site's chain check already
+accepts (§17).
 
 ## 15. Website (Vite + React SPA)
 
@@ -1639,16 +1980,16 @@ are real places, so the site must never look like official election infrastructu
 | `/vote/check?county=` | anyone with a receipt or a tracking code | Check my vote: the 3-line status from `tc`, no sign-in (§10.5; built in Phase 4b, below) |
 | `/elections` | anyone | the **election wizard's list** (Phase 5a, below): the demo year with Start next year, New election, and the simulator's elections (built) |
 | `/elections/new` | anyone | the **New election** form (Phase 5a, below) (built) |
-| `/elections/view?election=` | anyone | **one election's page** (Phase 5a, below): setup steps, simulated registration and voting, Vote yourself, the turnout map, Close voting, Behind the scenes (built) |
+| `/elections/view?election=` | anyone | **one election's page** (Phase 5a, below): setup steps, simulated registration and voting, Vote yourself, the turnout map, Close voting, Behind the scenes (built); since Phase 5b also Cheating checks, Simulate cheating, Count and Totals (built) |
 | `/manage` | anyone | **Behind the scenes** (Phase 5a; before, Manage Election): the staff pages as cards, reached from each election's page rather than the main menu. Every page under it has a sub-navigation (Election status, Election admin, County registrar, Staff roles) (built) |
 | `/manage/dev` | anyone | **Staff roles** (Phase 5a; before, Dev options with the test controls): Become a registrar, Become election admin, the simulated registrar's status and the limits (below) |
-| `/manage/admin` | election admin | passkey sign-in at federal; create, start the key ceremony, upload trustee `.pub.json` files (checked in the browser first), finalize with the voting window, open, close behind a confirm dialog (built). Tally later |
+| `/manage/admin` | election admin | passkey sign-in at federal; create, start the key ceremony, upload trustee `.pub.json` files (checked in the browser first), finalize with the voting window, open, close behind a confirm dialog (built). Since Phase 5b, next to the key ceremony: at CLOSED **Start the count…** behind a confirm dialog ("Start the count?": "Federal takes a fresh look at every county's three databases, signs the count basis and moves the election to Tallying at every tier. This cannot be undone.", with the hint to wait until Election status shows every tier Closed); at TALLYING the basis per county, "Decryption shares: N of 4" with each trustee's state and any refused upload, **Upload decryption shares (.shares.json)** (at most 1 MiB, checked in the browser first: a secret `.share.json` is refused without sending anything, then the schema, the election, the basis hash and every proof), and **Certify** with federal's 409 texts; at CERTIFIED a "Certified" notice (built) |
 | `/manage/registrar` | registrar | queue, approve, reject, enrollment codes, recovery (built) |
-| `/manage/election` | public | the election at every tier: state, manifest hash, last record, Match / Catching up / Mismatch. The browser verifies federal's manifest and records against the pinned key and re-checks each tier's record itself. Built for all 19 tiers: the map coloured by each county's sync status, plus a list grouped by state |
+| `/manage/election` | public | the election at every tier: state, manifest hash, last record, Match / Catching up / Mismatch. The browser verifies federal's manifest and records against the pinned key and re-checks each tier's record itself. Built for all 19 tiers: the map coloured by each county's sync status, plus a list grouped by state. Since Phase 5b, from TALLYING on, each tier's row has a **Results** cell from its `/results` (polled with the page, every 5 s), every entry verified in the browser: "3 of 3 published ✓", "basis refused (<reason>)", "waiting for shares (2 of 4)", "did not answer" or "–" |
 | `/manage/enroll` | registrar, election admin | staff enrollment: a county's code (any role) or, with "Federal election office", an election admin's code → passkey, then the registrar or admin page (built) |
 | old URLs | anyone | ten redirects (`OLD_PATH_REDIRECTS`): `/register` and `/login` → `/vote`; `/enroll` → `/manage/enroll`; `/registrar` → `/manage/registrar`; `/election` → `/manage/election`; `/admin` → `/manage/admin`; (Phase 4b) `/check` → `/vote/check`; and (Phase 5a) `/vote/register`, `/vote/sign-in` and `/vote/ballot`, now steps of the voting wizard, → `/vote`. Each keeps the query string, so `/vote/ballot?county=&election=` opens the wizard on that election. Each target is a fixed page path in `web/src/lib/routes.ts`, never taken from the URL, so there is no open redirect and no redirect chain. Any other path shows "Page not found" |
-| `/dashboard` | public | folded into the map: clicking a county shows its ballot counts **at all 3 tiers side by side**, registered voters, sealed-total match ✓/✗, alerts and cheating flags (§11.4) |
-| `/results` | public | folded into the map after the count: county winners as colours, county / state / federal results side by side |
+| `/dashboard` | public | folded into each election's page: the map's table lists every county's ballot counts **at all 3 tiers side by side** and registered voters, and the Cheating checks section the flags with their evidence (§11.4) |
+| `/results` | public | folded into each election's page (Phase 5b): the Totals section with the map coloured by county winner and county / state / federal results side by side. There is no separate page |
 | `/secured` | public | **How it's secured** (after Phase 5b): one plain-language section per part of the system, each tagged with its course concept (confidentiality, integrity, availability, authentication, access control, privacy, separation of duties, auditing) and linked to the test button that demonstrates it |
 | `/outbox` | dev | simulated email: vote notices, enrollment letters (Should) |
 
@@ -1862,7 +2203,8 @@ answer". No sign-in and no polling, and it works after close.
 
 **The election wizard** (Simulated elections, Phase 5a, 2026-12-03). Its logic is in
 `web/src/lib/elections.ts` (node tests). It talks to the simulator (`/sim/status/v5` and the job
-routes, §20) and checks everything federal signs in the browser. Election and team names are
+routes, §20; since Phase 5b `/sim/status/v6`, and the site never reads v5 any more) and checks
+everything federal signs in the browser. Election and team names are
 untrusted free text: rendered only as text, never in a URL or an interpreted attribute.
 - **`/elections`, the list.**
   - **Demo year: <Y>**, from federal's `GET /demo-year` verified in the browser (§7), with
@@ -1875,9 +2217,15 @@ untrusted free text: rendered only as text, never in a URL or an interpreted att
   - A table of the simulator's elections, newest first: name (a link to its page) and id, year,
     teams, status ("federal says <state>", federal's unsigned list, labelled as its claim),
     turnout (federal's `/counts?election=` ballots over the three states' registered voters for the
-    election's year, for the 10 newest elections), and a Winner column ("In the next phase").
-    The table refreshes every 30 s while visible. Below 600 px wide each election becomes a
-    stacked card (one labelled line per column) and the Winner column is hidden.
+    election's year, for the 10 newest elections), and a **Winner** column (Phase 5b; "In the
+    next phase" before): "Counting" while federal says TALLYING; once CERTIFIED (for the 10
+    newest elections), "federal says <team>" (or "federal says Tie") from federal's
+    `GET /results`, every entry verified in the
+    browser against federal's pinned key under one basis hash, federal's counted numbers summed,
+    with " (n counties not counted by federal)" when some are disputed or withheld, else
+    "Certified"; "–" otherwise. The table refreshes every 30 s while visible. Below 600 px wide
+    each election becomes a stacked card (one labelled line per column), the Winner line included
+    (before 5b that column was hidden there).
   - The running job's progress.
 - **`/elections/new`, the form.** Pre-filled with a fresh Randomize draw (`drawElectionForm`):
   the name ("<year> Presidential Election"), then one row per option of the headline (first)
@@ -1903,19 +2251,68 @@ untrusted free text: rendered only as text, never in a URL or an interpreted att
      `?election=`), **this election's turnout map** (`MapView` with `/counts?election=`), and **Close
      voting** behind a confirm dialog ("Close <id>? Every database stops accepting ballots and each
      county deletes which alias belongs to which voter.");
-  5. Simulate cheating, Count and Totals, shown disabled as "Coming in the next phase" (Phase 5b);
+  5. Phase 5b replaced the greyed-out "After voting closes … Coming in the next phase" section
+     with four sections, each shown by the state verified in this browser (`electionSections` in
+     `lib/checks.ts`):
+     - **Cheating checks** (from OPEN on): the two flags of §11.4, computed in the browser: each
+       flagged county with "Flag 1: more votes than registered" and its reasons, "Flag 2: the
+       databases don't match" with the odd tier and the evidence list, then "Differ right now"
+       (while open, a difference still inside the grace) and "Not fully checked"; the note
+       "Computed in your browser from public data: each database's ballot and roster counts and
+       its reconcile snapshot". The turnout map above carries the flags' red outlines;
+     - **Simulate cheating** (OPEN or CLOSED, before the count; off with a note when the simulator
+       has no cheat callback, the election already has 10 cheats, or a job runs): a radio group of
+       the three methods (A county stuffs ballots, A county tosses ballots, A state edits stored
+       ballots), each with what it does and what should catch it; the county grouped by state
+       ("Whose ballots (the state's copy is changed)" for an edit); the team (stuff and edit, the
+       verified team names); "How many ballots (1–50)"; errors next to their fields. **Simulate
+       cheating…** opens a confirm dialog, "Write into <tier>'s database?", with "This writes
+       straight into <tier>'s database, as a dishonest insider would. Only a demo reset undoes
+       it.", then posts `POST /sim/cheat` (§20). Below, "Cheating done in this election" (from the
+       v6 status, for example "12:03 · Dallas County stuffed 12 ballots for Blue Herons (12
+       written)") and the running job;
+     - **Count** (from CLOSED on): at CLOSED "A trustee lies in the count" (None, or a trustee by
+       name) and **Count**, which posts `POST /sim/count` (§20), with a note on what it does. From
+       TALLYING on, checked-off steps, each **from data verified in this browser**: Count started
+       (record 5); "Count basis: <a> agreed, <t> two of three, <w> withheld (signed by federal,
+       checked here)" with each county's line ("all three databases agree"; "two of three agree;
+       <tier>'s database is the odd one (12 ballots there, 9 in the two that agree)", both ballot
+       counts always shown, or why the odd one wasn't observed; "withheld — no two databases
+       agree" and the other reasons); "Trustees' decryption shares: N of 4 (every proof checked
+       here)" with any refused upload ("The Team A observer's first upload was refused: the share
+       for Dallas County, President, Blue Herons has no valid proof. Nothing of it was stored.");
+       "Results published: N of 19 (signatures checked here)" with every tier's results grouped
+       Federal and by state; and Certified (record 6);
+     - **Totals** (from TALLYING on, once at least one county is counted; before that "Totals
+       appear once the databases' results are verified (N of 19 so far)"): the popular vote with
+       each team's votes and the headline (§12 step 7: "Leading: <team>" until record 6 is
+       verified and every county is counted or withheld, then "Winner: <team>" or "Tie"; "No
+       county could be counted: every county was withheld (<reasons>)." when none could be), the
+       counties left out and why, **State winners**, **County results side by side** (county,
+       state and federal cells, each with its numbers and a mark: identical ✓, disputed, differs
+       ✗, withheld or not yet), the map coloured by winner with the flags on top, and the line
+       compared with the simulator: "Counted <c> ballots: <s> chosen by simulated voters, <u> cast
+       by simulated voters whose choice the simulator did not record, and <p> cast by people on
+       this site." (a negative remainder says "… fewer than the simulator cast: see the cheating
+       checks"), or "The simulator's own tally appears after its Count job." Only these aggregate
+       numbers are compared, never a per-team split. At phone width the side-by-side and state
+       tables stack as cards, one labelled line per cell;
   6. **Behind the scenes**: Election status (for this election), Election admin, County registrar,
      and Become a registrar or election admin (Staff roles).
 
-  The page polls the election's detail every 5 s and the map every 10 s while visible.
+  The page polls, while visible, the election's detail every 5 s; the cheating checks (every
+  tier's `/counts` and `/reconcile/summary`, which also feed the turnout map) every 10 s while
+  voting is open and every 30 s after, plus the flagged counties' `/alerts`; and while TALLYING,
+  federal's count view and every tier's `/results` every 10 s, once CERTIFIED every 60 s until every
+  tier's results are complete, then not at all.
 - Errors, as before: on a 429 the page keeps the last status with a "Refresh paused" note; a
-  simulator whose status fails the site's schema, or answers 404 on `/sim/status/v5` (an older
-  server), shows "The simulator answered in a format this site does not understand", not "not
-  answering".
+  simulator whose status fails the site's schema, or answers 404 on `/sim/status/v6` (since Phase
+  5b; an older server), shows "The simulator answered in a format this site does not understand",
+  not "not answering".
 
 **Staff roles** (`/manage/dev`; until Phase 5a **Dev options**, which also held the job buttons,
-now on the election wizard's pages). It reads `GET /sim/status/v5` and appears whenever the
-simulator answers (§20): locally with `npm run demo`, and on the public site when the build has an
+now on the election wizard's pages). It reads `GET /sim/status/v6` (v5 before Phase 5b) and
+appears whenever the simulator answers (§20): locally with `npm run demo`, and on the public site when the build has an
 API origin.
 - **The simulated registrar.** Whether the automatic simulated registrar is on, waiting for setup
   or off; the last pass and the totals since the simulator started, as counts only (approvals,
@@ -1941,9 +2338,30 @@ grey for context, drawn as inline SVG from US Census Bureau county shapes (publi
 shapes are converted once by a script and committed as a generated file, so the site loads nothing
 from other origins and the CSP stays as it is. Since Phase 5a the map is on **each election's
 page**, coloured by that election's **turnout** (built in Phase 4b, then on the home page for the
-newest election), because per-team counts stay sealed until the count; after the count it will
-be the winning team (Phase 5b). Each county is keyboard-focusable and labelled, and a table lists
-the same numbers for screen readers.
+newest election), because per-team counts stay sealed until the count; in the Totals section the
+same map is coloured by the winning team (Phase 5b, below). Each county is keyboard-focusable and
+labelled, and a table lists the same numbers for screen readers.
+
+**Winner colours and cheating flags** (Phase 5b). The Totals map (`winnerColouring` in
+`lib/totals.ts`) fills each county by its winner in the headline contest: team colour tokens by
+the team's position on the ballot (`--map-team-1` to `--map-team-3`, and `--map-team-4` for any
+later team), `--map-tie` for a tie, `--map-withheld` for a withheld county, and the existing "none"
+fill for no result yet or no ballots. Never colour alone: each county's text says it ("Blue Herons
+won (41 of 80 ballots)", "tie between …", "withheld: no two databases agree"), and the legend
+names each team with its verified name, plus Tie, Withheld and "No result yet" / "No ballots" when
+they occur. The table adds a column per team. Both maps carry the cheating flags (`withFlags` in
+`lib/map.ts`, §11.4): a `<g aria-hidden="true">` overlay drawn after the fills, per flagged county a
+halo stroke (`--map-flag-halo`) under a red dashed line (`--map-flag`), a legend item with an
+outlined swatch "Red dashed outline: flagged for cheating", a "Cheating flag" table column, and the
+flag's short reasons in the county's text. The CSP's `style-src 'self'` means colours come only
+from CSS classes (`.map-fill-team-1` … `.map-fill-team-4`, `.map-fill-tie`, `.map-fill-withheld`,
+`.map-flag-halo`, `.map-flag-line`), never inline styles. The tokens (light / dark): team 1
+`#9ecae1` / `#1f4e79`, team 2 `#fdd49e` / `#7a4a0a`, team 3 `#a1d99b` / `#1e5a33`, team 4
+`#d9d9d9` / `#3d4450`, tie `#d4b9da` / `#4b3a63`, withheld `#bdbdbd` / `#4a4a4a`, flag `#a50f15` /
+`#ff9494`, flag halo `#ffffff` / `#14171c`. A test (`web/test/styles.test.ts`) checks in both
+themes that the flag line or its halo contrasts at least 3:1 with every fill, the flag with its
+halo, `--map-edge` with every team, tie and withheld fill, and that the team and tie fills are
+distinct.
 
 Turnout (`web/src/lib/map.ts`) asks every state, county and federal for `GET /counts?election=`.
 It is the county's ballot count (else the state's, else federal's) divided by the registered
@@ -1985,8 +2403,10 @@ is never meant to be framed, and the CSP limits what an injected script could re
   demo at its own address" with a link.
 - `/manage/election`, the simulator status, the register flow (2–60 s, above), the voting wizard's
   year (every 30 s) and open elections (every 15 s), the ballot's wait for the voting passkey
-  (every 2 s), the elections list (every 30 s), and an election's page (its detail every 5 s, its
-  map every 10 s) poll only while the page is visible
+  (every 2 s), the elections list (every 30 s), an election's page (its detail every 5 s; since
+  Phase 5b its cheating checks and map every 10 s while open and 30 s after, and its count data
+  every 10 s while tallying and 60 s once certified until complete) and `/manage/admin`'s count
+  view (every 10 s) poll only while the page is visible
   (`document.visibilityState`), in every mode; returning to the tab polls at once.
 
 ## 16. Repo layout (npm workspaces)
@@ -2000,16 +2420,20 @@ packages/crypto/                 pure TS, no I/O, browser + Node; tsconfig forbi
   src/ballot/                    ElGamal, proofs, ballot encrypt/verify/audit, tally and decryption
   src/election/                  manifest build/sign/verify (versions 1 and 2), lifecycle records and
                                  chain checks, the demo-year record (demo-year.ts: sign, verify,
-                                 evaluateDemoYearRecords) (@vs/crypto/election; used by tiers, the
-                                 browser, the simulator and tools/trustee)
+                                 evaluateDemoYearRecords), Phase 5b's count basis (count-basis.ts:
+                                 sign, checkCountBasis, share targets, verifyTrusteeShares,
+                                 decryptCountyResult, verifyResultEntry) (@vs/crypto/election; used
+                                 by tiers, the browser, the simulator and tools/trustee)
 packages/shared/                 zod schemas: config, API bodies, manifest, ballot, confirmation, board
                                  entries, alerts, reconcile, voting (voting.ts), the simulator's
                                  formats; log-redact.ts (redactLoggedUrl, used by the tiers' request
                                  logs and the front proxy); Phase 5a: year.ts (calendarYear in
                                  America/Chicago, effectiveYear, manifestYear), labels.ts (the
                                  bounds of names), demo-year.ts and sim-form.ts (the New election
-                                 form, its validation and the Randomize draw); Node-only helpers
-                                 under @vs/shared/node
+                                 form, its validation and the Randomize draw); Phase 5b: count.ts
+                                 (the count's formats, the two-of-three rule decideCountyOutcome,
+                                 totalsFitStyle, resolveCountyResult, compareWithSimulated);
+                                 Node-only helpers under @vs/shared/node
 packages/identities/             deterministic fake identities (regulars, cross-state movers, namesakes)
 packages/voting-client/          @vs/voting-client (Phase 4b): the one ballot library for the website,
                                  the simulator and the e2e tests; browser-safe, stores nothing. Loads
@@ -2026,14 +2450,20 @@ packages/server-core/            Fastify app, env config, pg pool, migrations (+
                                  shared intake, totals, confirmations, spoils, Check my vote, the
                                  alias lookup (alias-ballots.ts), mismatch reports, the roster, the
                                  voter-signature checks (voter-sig.ts), the stored-row check
-                                 (stored.ts), the election gate and the locks)
+                                 (stored.ts), the election gate and the locks); count/
+                                 (@vs/server-core/count, Phase 5b: the count loop at every tier,
+                                 store.ts, the basis re-check recheck.ts, step.ts, GET /totals and
+                                 GET /results in routes.ts); signed-tier.ts (tier-signed GETs exempt
+                                 from per-client limits)
 services/county/                 applications (per year, renewal, recover-account), registrar routes,
                                  sync with the state; voting/ (Phase 4b: aliases, GET /me/ballot,
                                  the voting key, the roster push loop, and the close hook that
                                  deletes the alias links)
 services/state/                  DMV seed and check, registry (per year), fingerprints, sync with federal
-services/federal/                fingerprints and flags; elections/ (lifecycle admin routes);
-                                 demo-year.ts (POST /demo-year, Phase 5a)
+services/federal/                fingerprints and flags; elections/ (lifecycle admin routes; Phase
+                                 5b: count.ts with start-count, shares and certify, gather.ts for
+                                 the look at every tier, count-view.ts for GET
+                                 /elections/:id/count); demo-year.ts (POST /demo-year, Phase 5a)
 services/launcher/               starts every tier instance in config (dev); only its CLI reads .env
                                  (the demo uses it as a library and never does)
 web/                             the SPA (Phase 5a): Vote, the voting wizard (VoteWizardPage,
@@ -2043,7 +2473,9 @@ web/                             the SPA (Phase 5a): Vote, the voting wizard (Vo
                                  ElectionWizardPage, lib/elections.ts); lib/demo-year.ts (the year
                                  verified in the browser); Behind the scenes (admin, registrar,
                                  election status, Staff roles, staff enrollment); the county map
-                                 (generated SVG shapes)
+                                 (generated SVG shapes); Phase 5b: lib/flags.ts, lib/count.ts,
+                                 lib/totals.ts, lib/cheat.ts, lib/checks.ts and the CheatingChecks,
+                                 CheatPanel, CountPanel and TotalsPanel sections
 db/                              plan.ts + bootstrap.ts: emit bootstrap SQL (roles, databases, grants);
                                  schema/: the generated schema of each tier type (county, state, federal)
 tools/keys/                      keys:generate (tier keys and K_states)
@@ -2052,8 +2484,9 @@ tools/e2e/                       cross-tier end-to-end tests (all six tiers in-p
                                  cluster harness as @vs/e2e/harness; votes through @vs/voting-client
 tools/test-harness/              npm test: embedded throwaway Postgres + every workspace's tests;
                                  @vs/test-harness/postgres is shared with the demo
-tools/trustee/                   trustee:keygen and trustee:check (built); decryption shares later
-                                 (keys stay off-server)
+tools/trustee/                   trustee:keygen, trustee:check and (Phase 5b) trustee:decrypt
+                                 (decrypt.ts, decrypt-main.ts; @vs/trustee/decrypt for the
+                                 simulator) (keys stay off-server)
 tools/verifier/                  independent verifier (packages/crypto only)
 tools/simulator/                 test-controls service (127.0.0.1:8700), run inside the demo, local or
                                  public mode: New election and Randomize (create.ts), simulated
@@ -2061,16 +2494,19 @@ tools/simulator/                 test-controls service (127.0.0.1:8700), run ins
                                  registrar (approve.ts, auto-approve.ts), my-code, the DMV check-in
                                  and recovery check-in (check-in.ts), Start next year (next-year.ts)
                                  and the demo year (demo-year.ts), become-registrar/admin, voting
-                                 (vote.ts, through @vs/voting-client) and close; status v5 with the
-                                 frozen v4 and v3 projections (status-v4.ts, status-v3.ts) (built);
-                                 count, cheating later (§20). Imports no database code
+                                 (vote.ts, through @vs/voting-client) and close; Phase 5b: Count
+                                 (count.ts) and Simulate cheating (cheat.ts, through the demo's
+                                 callback); status v6 with the frozen v5, v4 and v3 projections
+                                 (status-v5.ts, status-v4.ts, status-v3.ts) (built). Imports no
+                                 database code
 tools/map/                       npm run map:generate: Census county shapes → web's generated SVG (built)
 tools/schema/                    npm run schema:generate: migrations → db/schema/*.sql and docs/SCHEMA.md,
                                  read back from the PostgreSQL catalog (§13.3)
 tools/demo/                      npm run demo: local embedded Postgres + all tiers + simulator + Vite;
                                  npm run host (--hosted): the same without Vite, plus the front proxy
                                  (proxy.ts), the storage guard and the hosted env (built, §17); its
-                                 hosted e2e votes through @vs/voting-client
+                                 hosted e2e votes through @vs/voting-client; Phase 5b: cheat.ts, the
+                                 Simulate cheating callback (demoCheats, §17, §20)
 tools/virtual-authenticator/     software WebAuthn authenticator (built); can export and restore its
                                  credentials, so the simulator keeps voters' passkeys in sim-data/
 demo-data/, sim-data/, trustees/ local state of the demo, the simulator and the trustees (gitignored)
@@ -2099,7 +2535,8 @@ How the demo works (built in Phase 4a, `tools/demo`):
   - `demo-data/pg/`: the PostgreSQL data, on `127.0.0.1:8690` (`--pg-port` or `DEMO_PG_PORT`);
   - `demo-data/secrets.json`: the generated superuser and role passwords, mode 0600;
   - `sim-data/`: the simulator's accounts and voters (§20);
-  - `trustees/sim-*/`: the share files of simulated elections;
+  - `trustees/sim-*/`: the share files of simulated elections, and since Phase 5b the
+    `<trustee>.shares.json` files the Count job writes next to them;
   - `keys/`: the tier keys, created if missing.
 - **First run.** The first run initializes the cluster, applies the real bootstrap plan and
   migrations, and prints a ready line after about 15–20 s. Later runs reuse the data.
@@ -2115,6 +2552,31 @@ How the demo works (built in Phase 4a, `tools/demo`):
   `--no-sim` skip the last two. The simulator runs in local mode (§20); since 2026-12-02 its
   my-code and become-registrar/admin routes work locally too, and since the site restructure its
   automatic simulated registrar runs in both demos.
+- **The cheat callback** (Phase 5b, `tools/demo/src/cheat.ts`, `demoCheats`). Both `npm run demo`
+  and `npm run host` hand the simulator a third in-memory callback, the one Simulate cheating
+  writes through (§20), so the simulator itself still imports no database code. It plays a
+  dishonest insider with database rights and control of the server:
+  - it connects as the target tier's **owner** role (`MIGRATION_DATABASE_URL_<TIER>` from the
+    demo's own secrets: NOSUPERUSER, table owner, connection limit 2, statement timeout 5 s), one
+    connection per cheat, closed afterwards; a tier uses its owner role only for migrations at
+    start;
+  - it signs the board entries it writes with the tier's own key from `keys/`;
+  - it refuses any election whose id doesn't start with `sim-`, a tier that isn't the county
+    (stuff, toss) or the county's state (edit), and an election that tier doesn't hold as OPEN or
+    CLOSED (`too_late`); its write takes the tier's election lock first, so it never interleaves
+    with the tier applying record 5;
+  - it also takes federal's **count-look lock** (`COUNT_LOOK_LOCK_KEY`, §7) through federal's owner
+    role (`MIGRATION_DATABASE_URL_FEDERAL`, one more connection) and re-checks that federal still
+    has the election OPEN or CLOSED, holding the lock until its own write has committed, so a cheat
+    never races Start the count. This is the demo keeping its story consistent, not an insider
+    power; a 3 s lock wait answers `busy`;
+  - its errors never pass through: the simulator sees only a fixed code (`not_simulator_election`,
+    `unknown_tier`, `wrong_tier`, `too_late`, `no_manifest`, `unknown_option`, `no_ballots`, `busy`,
+    `failed`), never database text, which may hold a URL. Nothing in it logs.
+
+  The callback is passed in both modes, so on the public site any visitor can make it write, within
+  the simulator's limits (§20, THREAT_MODEL R-27). Without the demo (the simulator as a library, or
+  tests that leave it out) Simulate cheating answers 503 `cheat_unavailable`.
 - **Measured** (19 tiers, 2026-12-01): about 2.5 GB for the Node processes, and 0.7–1.5 GB for
   PostgreSQL.
 - **Stopping.** Ctrl+C (SIGINT), SIGTERM, SIGBREAK and SIGHUP (a closed terminal) all run the
@@ -2166,7 +2628,8 @@ registrar and election admin.
   `VISITOR_APPLICATION_LIMIT=1800`, (Phase 4b) `BALLOT_SEQ_LIMIT=20` (§6, §14) and (Phase 5a)
   `DEMO_YEAR_ENABLED=true`, so Start next year works on the public demo (§7). Defaults the
   shell may override: `LOG_LEVEL=warn`, `REGISTRATION_SYNC_INTERVAL_MS=1000`,
-  `ELECTION_SYNC_INTERVAL_MS=5000`, `ROSTER_PUSH_INTERVAL_MS=2000`.
+  `ELECTION_SYNC_INTERVAL_MS=5000` (since Phase 5b also every tier's count loop, §12),
+  `ROSTER_PUSH_INTERVAL_MS=2000`.
 - **Voting variables** (Phase 4b; `.env.example` lists them for `npm run dev`):
   - `BALLOT_SEQ_LIMIT`: the highest `seq` an alias may cast (§10.6); unset means no limit. It must
     be the same at every tier;
@@ -2201,7 +2664,9 @@ registrar and election admin.
   the demo. It routes the paths in §3 and refuses everything else. It routes by prefix, so Phase
   5a's new routes (`/api/.../demo-year`, `/api/county/<id>/applications/<id>/registration`, the
   new `/sim/...` routes) needed no proxy change, and every new `/sim` body fits the 16 KiB limit;
-  the hosted e2e checks they pass. Its checks, in order:
+  the hosted e2e checks they pass. Phase 5b's routes (`/sim/status/v6`, `/sim/count`,
+  `/sim/cheat`, `/api/federal/elections/<id>/count`, `/api/<tier>/results`,
+  `/api/<tier>/reconcile/summary`) needed none either, and the hosted e2e runs them through it. Its checks, in order:
   1. method and target: GET, POST and OPTIONS only (405 `method_not_allowed`; `/healthz` is GET
      only); GET and OPTIONS carry no body (400 `bad_request`); the target is origin-form, at most
      2048 bytes, with no `#`, `\`, space or control character, and its path has no `%2e`, `%2f`
@@ -2319,6 +2784,23 @@ registrar and election admin.
   The rule: no New election, Randomize, finalize or Start next year in the window, and push `main`
   right after `/sim/status/v5` answers on the server, before January 1st. With the new site and an
   old server, the election wizard shows the format notice (404 on `/sim/status/v5`).
+
+  Phase 5b is another, server first (branch `phase-5b`, then `main`), with no reset: the tiers run
+  common migration 0009 and federal 0305 when they start, existing elections keep working, and a
+  CLOSED election can be counted while its trustee folder still exists (§20). Then check
+  `/sim/status/v6`, `/sim/status/v5`, `/sim/status/v4`, `/sim/status` and `/healthz` before
+  pushing `main`. Against the new server the deployed site (bd3c087) keeps working: nothing it
+  parses changed shape (§14, Compatibility); `/sim/status/v5` is a frozen projection of v6 in which
+  a count or cheat job shows as no job (§20); and records 5 and 6 keep the version 1 record shape,
+  which its bundled chain check accepts. Its election page treats any state after OPEN as closed
+  and keeps the greyed-out "Coming in the next phase", its admin page shows TALLYING and CERTIFIED
+  with the badge, verification and record table only, its ballot page says closed, and its
+  Winner column stays "In the next phase", so a counted election shows gracefully, without count
+  controls. With the new site and an old server, the election wizard shows the format notice (404
+  on `/sim/status/v6`) and the count's reads answer 404. Phase 5b adds **no environment variable**:
+  the count loops (federal's included) run on `ELECTION_SYNC_ENABLED` and
+  `ELECTION_SYNC_INTERVAL_MS` (2 s in `npm run demo`, 5 s in `npm run host`), and the cheat
+  callback is wired in code in both modes.
 - **Runbook.** The operator's step-by-step setup (keys, service unit, tunnel, Pages variable,
   checks, updates) is in `docs/OPS.local.md`, which is gitignored: it names the server.
 
@@ -2406,16 +2888,19 @@ Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at th
      - editable election and team names in a version 2 manifest with the election's year, and
        eligibility by that year (§7, §10.1);
      - simulator status v5, with v3 and v4 frozen for older sites (§20).
-   - **Phase 5b — next:**
-     - Count: decryption shares from the simulator acting as the four trustees, results at all
-       three tiers, the certification check (§12), and the election page's Count step;
+   - **Phase 5b — the count, totals, cheating and flags. Done (2026-12-04).**
+     - Count: Start the count with federal's signed two-of-three count basis, re-checked by every
+       state and county; `trustee:decrypt` and the admin's share upload, verified at federal and
+       again at every tier; signed per-county results at all three tiers; Certify (§7, §8.2,
+       §8.6, §12), and the election page's Count section with every step verified in the browser;
      - Totals: the national popular vote decides, each state's winner is shown, county, state and
-       federal results side by side, and the map coloured by winner;
-     - Simulate cheating with three methods (a county stuffs or tosses ballots, a state edits a
-       stored ballot, a trustee lies in the count) and the two cheating flags (§11.4), with the
-       roster-size check;
-   - **after 5b:** the attack scenarios marked Must in THREAT_MODEL, the scorecard against mail-in
-     with real sources, and the How it's secured page (§15).
+       federal results side by side, and the map coloured by winner (§15);
+     - Simulate cheating with three methods through the demo's cheat callback (a county stuffs or
+       tosses ballots, a state edits stored ballots) and a trustee lying in the count, and the two
+       cheating flags (§11.4), with the roster-size check as flag 1;
+     - simulator status v6, with v5 frozen for the deployed site (§20);
+   - **next:** the attack scenarios marked Must in THREAT_MODEL as `npm run scorecard`, the
+     scorecard against mail-in with real sources, and the How it's secured page (§15).
 8. (Merged into 5–7: the simulator, the dashboard and the tally.)
 
 **Should**
@@ -2424,7 +2909,7 @@ Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at th
   missed (§10.4); the tier-to-tier forwarder (§11.3) is not built.
 - Vote notices (outbox).
 - Passkey recovery. **Done (Phase 2).**
-- Roster-size check. **Moved into Phase 5b** (cheating flag 1).
+- Roster-size check. **Done (Phase 5b)**, as cheating flag 1 in the browser (§10.1, §11.4).
 - Independent verifier CLI.
 - The remaining attack scenarios.
 - Public deployment: website on Cloudflare Pages, tier servers behind the Cloudflare Tunnel (§3, §17).
@@ -2443,9 +2928,9 @@ Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at th
 ## 19. Testing
 
 `npm test` runs every workspace's tests with `node --test`, plus `web/test` and `tools/e2e`. After
-Phase 5a (2026-12-03) there are 2232 tests, 2229 passing (1881 after Phase 4b, 1557 after the site
-restructure, 1447 after the hosting phase, 1270 after Phase 4a); 3 are skipped on
-Windows (POSIX file-mode checks for key, share and sim-data files). Tests never depend on the real
+Phase 5b (2026-12-04) there are 2493 tests, 2490 passing (2232 after Phase 5a, 1881 after Phase 4b,
+1557 after the site restructure, 1447 after the hosting phase, 1270 after Phase 4a); 3 are skipped
+on Windows (POSIX file-mode checks for key, share and sim-data files). Tests never depend on the real
 calendar year: they pin the clock (the e2e harness's `startAt`) or derive the year from it. Every test runs against the six-tier fixture (§3); only a few config tests
 load the 19-tier default on purpose.
 
@@ -2700,9 +3185,86 @@ load the 19-tier default on purpose.
     steps), `elections.test.ts` (the form from a draw, re-roll, every validation message, list rows,
     setup steps checked only from verified data), and updates to the routes (the ten redirects),
     voter (eligibility per year), simulator-client (v5) and register-flow tests.
-- **Still to come (Phase 5b):** county, state and federal results equal each other **and** the
-  simulator's ground truth; all attack scenarios produce their expected outcome;
-  `npm run scorecard` exits non-zero on any regression.
+- **Phase 5b (2026-12-04), the count, totals, cheating and flags:**
+  - shared contracts (`packages/shared/test`): `count-schemas.test.ts` (every count schema and each
+    broken rule; `decideCountyOutcome` for every combination of equal, differing, unreachable and
+    not-closed observations and a digest differing in each field; `totalsFitStyle`;
+    `resolveCountyResult`; `compareWithSimulated` with the remainder positive, zero and negative),
+    `sim-v6-schemas.test.ts` (every v6 shape and the count and cheat request rules, with three
+    frozen bd3c087 v5 documents in `test/fixtures/` that still parse), and the thirteen entry
+    types in `schemas.test.ts`;
+  - crypto: `election/count-basis.test.ts` (sign, verify, the hash and its tag, tag separation
+    both ways, every `checkCountBasis` refusal in order with a minimal change, including
+    `totals_unavailable` where federal held the agreed digest; the share targets;
+    `verifyTrusteeShares` with a share moved by G; `decryptCountyResult` equal to the encrypted
+    choices and zeros for an empty county; `verifyResultEntry`), the board's thirteen types and
+    `verifyBoardEntry`, and `totalsJsonHash`;
+  - migrations and grants: `privileges.test.ts` (the three count tables append-only for the app and
+    owner roles, their CHECKs, the `count_basis` entry type), the migration lists, federal's
+    action CHECK, and `adjustTotals` in `voting/totals.test.ts`;
+  - the count at every tier (`packages/server-core/test/count/`, real test databases and stub
+    peers): `store.test.ts` (round trips, a corrupted row refused), `recheck.test.ts` (every
+    refusal: each `checkCountBasis` reason, `basis_misstates_self`, `_federal` and `_totals`, the
+    logged `totals_unavailable` evidence, the postponement, peer evidence), `step.test.ts` (basis,
+    shares per trustee, counted, disputed, withheld and empty counties, idempotence and a race with
+    `runForElection`, the back-off), `routes.test.ts` (`/totals`, `/results`,
+    `/reconcile/summary`, every limit and the tier-signed exemption), plus `snapshot.test.ts`;
+  - federal: `count-start.test.ts` (every refusal in order; agreed, two of three with each odd
+    role, every observation detail; federal odd fetching the totals from the county, then the
+    state, else `totals_unavailable`; record 5 and the basis in one transaction; `snapshot_changed`;
+    `followers_closing` within the grace and the odd tier after it; concurrent starts sign one
+    record 5; the limits), `count-shares.test.ts` (every refusal in order, `invalid_share` with its
+    audit row and nothing stored, re-upload 200, different 409, the last upload counting),
+    `count-certify.test.ts` (every refusal; odd tiers and withheld counties not required; record
+    6) and `count-view.test.ts`;
+  - `tools/trustee/test/decrypt.test.ts`: a verifiable file, 0644, never overwritten, a missing
+    `--out` created and no temp file left; a substituted key, a tampered basis, another record 5 and
+    no record 5 refused; equivocation, dispute, an unconfirmed agreeing tier and a refusing odd tier;
+    nothing to decrypt; usage errors;
+  - the simulator: `count.test.ts` (CLOSED to CERTIFIED with the comparison, the lying trustee
+    refused then the honest file, `lie_accepted`, resuming from TALLYING, `basis_refused` from an
+    agreeing tier only, `basis_equivocation`, `count_unconfirmed`, certify retries, decrypt
+    failures, `followers_closing` retried, a truncated shares file made again, the route checks
+    and limits, v5 and v4 showing no job meanwhile), `cheat.test.ts` (each method against the right
+    database, `cheat_too_late`, each code's fixed text and no foreign message, the route order, the
+    10-cheat cap, the limits), `status-v5.test.ts` (every v6 job kind and state projected onto valid
+    v5, v4 and v3; the bd3c087 documents round-trip), pruning that keeps a TALLYING election
+    (`create.test.ts`), the cheats and count files (`store.test.ts`) and `partial_cast` voters
+    (`vote.test.ts`);
+  - the demo's insider (`tools/demo/test/cheat.test.ts`, real test databases): stuff writes N
+    ballots, N roster keys and 2N signed board entries whose totals decrypt to the stuffed team
+    and pass the chain and the sweep; toss deletes whole aliases with totals and counters matching
+    what is left; edit rewrites rows the stored-ballot check then refuses, `tc` unchanged; it waits
+    for federal's count-look lock (`busy`, nothing written); CLOSED allowed, TALLYING `too_late`;
+    `not_simulator_election`, `unknown_tier`, `wrong_tier`; a bad owner URL fails without the URL
+    in the message;
+  - the count e2e (`tools/e2e/test/count.e2e.test.ts`, 11 scenarios on the six-tier fixture):
+    voters cast known choices and every tier closes; start-count with every county agreed and the
+    basis on every board after record 5; `trustee:decrypt` for every trustee; a lying trustee's
+    `invalid_share` with its audit row; the honest uploads; a follower refusing a tampered share
+    from a stub federal, then completing; every tier's results verified and equal to the choices
+    cast, with the 5a shapes unchanged at TALLYING; certify refused while cedar is down, then record
+    6 everywhere; a county withheld with its county and state down, and a misstating basis refused;
+    a forged result at a follower refused by certify (`results_mismatch`); no title or team label in
+    any tier log;
+  - the cheat and count e2e (`tools/demo/test/cheat-count.e2e.test.ts`: the cluster, `demoCheats`
+    and the simulator in process): New election, registration and voting; stuffing at pine flagged
+    by aurora and federal with pine's roster grown; tossing at cedar, and stuffing harbor while
+    borealis edits it (all three differ); Close voting and Count with a lying trustee (refused, two
+    of three, withheld, certified); a second election where a state edits pine's ballots, the state
+    is the odd tier and the result is honest; the frozen statuses parsing throughout and no title,
+    team name or URL in any log. The hosted e2e runs status v6, cheat and count refusals with CORS,
+    one cheat and the count routes through the front proxy;
+  - the website (`web/test`): `flags.test.ts` (each flag at each tier, the two-of-three wording,
+    "could not check", the grace and its alert confirmation, every evidence text), `count.test.ts`
+    (the basis and each refusal, trustees, results per tier, the steps, the shares file with a
+    secret share never accepted), `totals.test.ts` (resolution, popular vote, ties, withheld,
+    Leading versus Winner, every map cell with text, the comparison never per team),
+    `cheat.test.ts`, `checks.test.ts`, and additions to the simulator client (v6), elections (the
+    Winner texts), map (`withFlags`), API, election status and styles tests (flag and winner
+    contrast in both themes, no inline style, the Winner column at phone width).
+- **Still to come:** all attack scenarios produce their expected outcome in one
+  `npm run scorecard`, which exits non-zero on any regression.
 - **Manual:**
   - `npm run demo`, then the full button sequence on the 19-tier map;
   - the site walkthrough: Home, Vote, Register to vote with a Regular sample through to the
@@ -2732,6 +3294,11 @@ load the 19-tier default on purpose.
     redirect. It was checked at 390 px (no sideways scroll) and 1280 px, in light and dark. The
     virtual authenticator has no account chooser, so the drive removed voting keys before each
     sign-in; a real device lists both passkeys;
+  - the count walkthrough (Phase 5b): on 2026-12-04 a local demo was driven in headless Edge, at
+    1280 and 390 px, in light and dark: a new election, Simulate registration and voting, a county
+    stuffing ballots and its flag appearing on the map and in Cheating checks, Close voting, Count
+    with a lying trustee (its upload refused, then the count certified), and Totals with the
+    popular vote, the side-by-side results and the map coloured by winner;
   - `npm run host` on the server, then the same sequence on the public site (runbook checks in
     `docs/OPS.local.md`);
   - real passkeys on a phone and a laptop, including QR cross-device sign-in;
@@ -2755,7 +3322,9 @@ replaced Approve pending registrations, and status format `vs-sim-status/v3`. Bu
 (2026-12-03): **New election** with the form's values (Randomize became New with a random draw),
 Simulate voting and Close voting for a chosen election, the **DMV check-in** and the **recovery
 check-in**, **Start next year**, Simulate registration renewing for the current year, and status
-format `vs-sim-status/v5` at `/sim/status/v5`; v3 and v4 are frozen projections of it.
+format `vs-sim-status/v5` at `/sim/status/v5`; v3 and v4 are frozen projections of it. Built in
+Phase 5b (2026-12-04): **Count** and **Simulate cheating** (below), and status format
+`vs-sim-status/v6` at `/sim/status/v6`; v5 became a frozen projection of it, as v4 did in 5a.
 
 **It has no back door.** After first-run setup it only uses the same public HTTP APIs real users
 use, so every simulated registration and ballot passes the full checks, and the cheating checks are
@@ -2764,7 +3333,11 @@ First-run setup uses the same one-time bootstrap codes a real office would (`adm
 §6) to enroll the simulator's own software passkeys as the federal admin and as a registrar in
 each county. The demo process creates those codes and hands them over through an in-memory
 callback: they are never printed or written to disk. The Become a registrar and Become election
-admin controls use a second callback of the same kind (below).
+admin controls use a second callback of the same kind (below). **Simulate cheating** (Phase 5b) is
+the one deliberate exception, and it is a door on purpose: it plays the dishonest insider the
+checks exist for, through a third callback from the demo process that writes straight into a
+tier's database (`demoCheats`, §17). The simulator still holds no database code; the source test
+keeps enforcing that.
 
 **Its state** (§9) lives in the gitignored `sim-data/` (`host-data/sim-data/` in the hosted demo),
 folder 0700, files 0600, written atomically, never printed:
@@ -2791,6 +3364,20 @@ folder 0700, files 0600, written atomically, never printed:
   tally is kept as counts per option, plus `untallied`: voters found already voted whose choice
   this simulator never recorded, so that sum(tally) + untallied = voted. A choice itself is never
   stored. Public-mode pruning deletes an old election's votes folder with its popularity file.
+  Since Phase 5b a simulated voter whose ballot two of the three tiers confirmed (the third
+  refused or never answered) fails as `partial_cast` but is counted once in `untallied`, because
+  the count will count it; so sum(tally) + untallied = voted + `partial_cast` voters. A later cast
+  by that voter supersedes it and moves it into the tally;
+- `cheats/<electionId>.json` (Phase 5b, `vs-sim-cheats/v1`): each Simulate cheating done on the
+  election, at most 10: method, the tier written, the county, the team, N requested, how many were
+  affected, the time and the visitor's 8-hex client tag (`local` in local mode). The client tag
+  stays in the file; the status shows the rest;
+- `counts/<electionId>.json` (Phase 5b, `vs-sim-count/v1`): the summary of the simulator's last
+  Count job for the election: when it finished, the basis hash, whether it was certified, federal's
+  refused uploads, and per county the simulator's ground truth as aggregates only
+  (`{countyId, simulated, untallied}`: how many simulated voters' choices it recorded, and how many
+  ballots it cast without recording the choice). Never the per-team split: next to the county's
+  decrypted result it would reveal how the people on the site voted.
 
 Check-ins (below) live in memory only, never in `sim-data/`. Log lines carry only ids, counts,
 years and error codes; never an election or team name, which visitors type.
@@ -2829,19 +3416,22 @@ tiers count it as local (§6); the one exception is my-code (below).
 
 In both modes every answer is `no-store`, `nosniff` JSON (except a 204 preflight). Errors are
 `{ error, message? }`, and a 429 carries `retry-after`. The website's election wizard and Staff
-roles appear whenever `/sim/status/v5` answers (§15).
+roles appear whenever `/sim/status/v6` answers (§15; `/sim/status/v5` before Phase 5b).
 
 | Route | Does |
 |---|---|
-| `GET /sim/status/v5` | `vs-sim-status/v5` (Phase 5a): everything in v4 below except the single newest `election` and `voting`, plus `year` (`calendar`, `current`, whether federal reports `DEMO_YEAR_ENABLED`, and when the simulator last read and verified federal's `/demo-year`), `elections` (the simulator's elections from the index, newest 50, each with its name, year, creation time, teams and, when a votes file is cached, each county's target and how many voted), `voters` per county with `enrolled` (with a passkey) and `registered` (for the current year), the job in the v5 view (kinds `setup`, `create`, `register`, `vote`, `close`, `next_year`, plus the `electionId` it acts on once known), `checkInsWaiting` (a count) and the v5 limits. The popularity percentages are never shown |
-| `GET /sim/status/v4` | `vs-sim-status/v4` (Phase 4b), **frozen** at its 0e245c0 shape for the site deployed then, and since Phase 5a a projection of v5: mode, ready flag, setup progress, simulated voters per county, the running or last job, `codesWaiting` (how many unexpired enrollment codes are held for people's own applications; never the codes), `autoApprove` (the simulated registrar: `enabled`, `state` off / waiting_for_setup / on, the last pass and the totals, counts only), `access` (whether grants work, registrar and admin grants so far, how many remain), `limits` (the limits in force in public mode, v4 keys only; null in local mode) and `voting` (for the newest simulator election, each county's target and how many voted, from the votes files; null when there are none). A create job shows as the old `randomize` kind and result, a register result loses its per-year fields, and a `next_year` job shows as no job |
-| `GET /sim/status` | `vs-sim-status/v3`, unchanged for sites built before Phase 4b: the v4 status without `voting`, with only the v3 limits, and with `job: null` while the running or last job is a vote or close job. All three status routes share one limit |
+| `GET /sim/status/v6` | `vs-sim-status/v6` (Phase 5b): everything in v5 below, plus the job in the v6 view (kinds adding `count` and `cheat`, with their results), each election's `cheats` (from its cheats file, oldest first, without the client tag) and `count` (its count summary, or null), `cheat: {available}` (whether a cheat callback is configured, so the page can say "Simulated cheating is off on this server"), and in public mode the v6 limits (the v5 ones plus `countPerClient`, `countGlobal`, `cheatPerClient`, `cheatGlobal`, `cheatsPerElection` and `cheatMaxBallots`) |
+| `GET /sim/status/v5` | `vs-sim-status/v5` (Phase 5a), **frozen** at its bd3c087 shape since Phase 5b, a projection of v6 (`toStatusV5`): exactly the v5 keys in the v5 order; elections lose `cheats` and `count`; `cheat` is dropped; the limits keep only the v5 keys; a count or cheat job shows as no job. Its content as built in 5a: everything in v4 below except the single newest `election` and `voting`, plus `year` (`calendar`, `current`, whether federal reports `DEMO_YEAR_ENABLED`, and when the simulator last read and verified federal's `/demo-year`), `elections` (the simulator's elections from the index, newest 50, each with its name, year, creation time, teams and, when a votes file is cached, each county's target and how many voted), `voters` per county with `enrolled` (with a passkey) and `registered` (for the current year), the job in the v5 view (kinds `setup`, `create`, `register`, `vote`, `close`, `next_year`, plus the `electionId` it acts on once known), `checkInsWaiting` (a count) and the v5 limits. The popularity percentages are never shown |
+| `GET /sim/status/v4` | `vs-sim-status/v4` (Phase 4b), **frozen** at its 0e245c0 shape for the site deployed then, and since Phase 5a a projection of v5 (since 5b of the projected v5): mode, ready flag, setup progress, simulated voters per county, the running or last job, `codesWaiting` (how many unexpired enrollment codes are held for people's own applications; never the codes), `autoApprove` (the simulated registrar: `enabled`, `state` off / waiting_for_setup / on, the last pass and the totals, counts only), `access` (whether grants work, registrar and admin grants so far, how many remain), `limits` (the limits in force in public mode, v4 keys only; null in local mode) and `voting` (for the newest simulator election, each county's target and how many voted, from the votes files; null when there are none). A create job shows as the old `randomize` kind and result, a register result loses its per-year fields, and a `next_year` job shows as no job |
+| `GET /sim/status` | `vs-sim-status/v3`, unchanged for sites built before Phase 4b: the v4 status without `voting`, with only the v3 limits, and with `job: null` while the running or last job is a vote or close job. All four status routes share one limit |
 | `POST /sim/elections` | Phase 5a: the New election form `{title, options: [{optionId, label, percent}]}` (the headline contest's options in template order, every required one, any optional one that runs) → starts a `create` job (202, v5 job view). 400 `bad_request` when the schema or the form's own checks refuse it (`electionFormIssues`, the same as the website's), and nothing is counted |
 | `POST /sim/randomize` | starts a Randomize job (202): since Phase 5a a `create` job with a random draw of the form, answered as a v4 job view of kind `randomize` for older sites |
 | `POST /sim/register` | `{}`, `{scale}` or `{perCounty}`: starts a Simulate registration job (202, v4 job view) |
 | `POST /sim/vote` | `{}` or (Phase 5a) `{electionId}`: starts a Simulate voting job (202, v4 job view, Phase 4b). An id that isn't one of the simulator's elections is 400 `unknown_election` before any job starts |
 | `POST /sim/close` | `{}` or (Phase 5a) `{electionId}`: starts a Close voting job (202, v4 job view, Phase 4b); 400 `unknown_election` as for vote |
 | `POST /sim/next-year` | Phase 5a: `{year, confirm: true}` → starts a Start next year job (202, v5 job view) |
+| `POST /sim/count` | Phase 5b: `{electionId, lyingTrustee}` (`lyingTrustee` a trustee id or null) → starts a Count job (202, v6 job view). In order, nothing counted on a refusal: 400 `bad_request`; 400 `unknown_election` (not one of the simulator's); 400 `bad_request` for a `lyingTrustee` that isn't a configured trustee; 409 `shares_unavailable` when any of the four trustees' share files is missing (public mode: "This election is too old to count on the shared demo: its trustees' key files were deleted to save space (the newest 5 simulator elections keep theirs)."; local mode: "The trustees' key files of this election are missing from the trustees folder."); the limits (429); 409 `job_running` |
+| `POST /sim/cheat` | Phase 5b: `{electionId, method: stuff / toss / edit, countyId, optionId, count}` (`optionId` a team of the election for stuff and edit, null for toss; `count` 1–50) → starts a Simulate cheating job (202, v6 job view). In order, nothing counted on a refusal: 400 `bad_request`; 400 `unknown_election`; 400 `unknown_county`; 400 `unknown_option`; 503 `cheat_unavailable` without a cheat callback ("Simulated cheating runs only in npm run demo and npm run host"); 409 `cheat_limit` once the election has 10 cheats; the limits (429); 409 `job_running` |
 | `POST /sim/check-in` | Phase 5a: `{countyId, applicationId, statusToken}`, the voting wizard's DMV check-in (200 `vs-sim-check-in/v1`, below) |
 | `POST /sim/recovery-check-in` | Phase 5a: `{countyId, applicationId, statusToken}`, "Lost your passkey?" (200 `vs-sim-recovery/v1` with the code, below) |
 | `POST /sim/my-code` | `{countyId, applicationId, statusToken}`: the applicant's own enrollment code, if one is held (200, below) |
@@ -2970,8 +3560,8 @@ counted.
 
 | What | Limit | Counted |
 |---|---|---|
-| `GET /sim/status`, `/sim/status/v4` and `/sim/status/v5` together, per client | 1200 per 10 minutes | every request |
-| job starts (New election, Randomize, Simulate registration, Simulate voting, Close voting, Start next year), per client | 10 per 10 minutes | only when a job starts |
+| `GET /sim/status`, `/sim/status/v4`, `/sim/status/v5` and (Phase 5b) `/sim/status/v6` together, per client | 1200 per 10 minutes | every request |
+| job starts (New election, Randomize, Simulate registration, Simulate voting, Close voting, Start next year, and since Phase 5b Count and Simulate cheating), per client | 10 per 10 minutes | only when a job starts |
 | New election and Randomize together, per client | 4 per hour | only when it starts |
 | New election and Randomize together, all clients | 12 per hour | only when it starts |
 | Start next year, per client (Phase 5a) | 2 per hour | only when it starts |
@@ -2980,6 +3570,12 @@ counted.
 | Simulate voting, all clients | 12 per hour | only when it starts |
 | Close voting, per client | 4 per hour | only when it starts |
 | Close voting, all clients | 12 per hour | only when it starts |
+| Count, per client (Phase 5b) | 4 per hour | only when it starts |
+| Count, all clients (Phase 5b) | 12 per hour | only when it starts |
+| Simulate cheating, per client (Phase 5b) | 4 per hour | only when it starts |
+| Simulate cheating, all clients (Phase 5b) | 12 per hour | only when it starts |
+| Simulate cheating, per election (both modes, Phase 5b) | 10, ever (the cheats file is never pruned, so the cap never resets until a demo reset) | when it starts |
+| ballots per cheat (both modes, Phase 5b) | 1–50 | per request |
 | grants (both kinds), per client | 5 per hour | only when granted |
 | grants, all clients | 60 per hour | only when granted |
 | grants ever, per data folder (both modes) | 500 | when granted |
@@ -2994,7 +3590,9 @@ new cap: at most 130 simulated voters per county, ever.
 
 **Jobs.** One job runs at a time, and a second request answers 409 `job_running`. Every job runs
 the setup steps it still needs first, so pressing any button also retries a failed setup. The
-exception is Simulate voting, which needs no simulator account (below).
+exception is Simulate voting, which needs no simulator account (below); since Phase 5b also
+Simulate cheating, which writes through the demo's callback, while Count signs in only as the
+federal admin.
 - Requests that create something are sent **at most once**: applications, passkey verification,
   and the election create, ceremony, trustee, finalize and open calls. They are retried only
   when the connection was refused, so the request was never sent, and the job's abort doesn't cut
@@ -3014,13 +3612,13 @@ exception is Simulate voting, which needs no simulator account (below).
 
 | Button | What the simulator does |
 |---|---|
-| New election (Phase 5a; before, Randomize election) | Starts from a form: from `POST /sim/elections` (the website's New election form), or for `POST /sim/randomize` a random draw of it (`drawElectionForm`): Team C runs with probability 1/3; Team A and Team B are each drawn from 44–52% and Team C from 1–6%, rounded to whole percents of at least 1 that sum to 100; the name is "<year> Presidential Election" and the teams keep the template's names. The form's percents are the headline contest's national popularity. Each county then gets a random lean of −15 to +15 points: Team A gains half and Team B loses half, then the county's shares are normalised again. Twelve steps: sign in as the federal admin; read and verify the demo year (§7); create (id `sim-YYYYMMDD-HHMMSS`, with the form's name, team names and optional teams; the job now knows the election's id); the key ceremony (all four trustee keys through the trustee CLI's keygen); upload the keys; finalize; the trustees' checks, now also the name, the team names and the year (§8.2); the follower cross-check; open; wait for all 18 followers; and "Closing the previous simulator elections", which since Phase 5a runs **in both modes** (before, public mode only): it closes every earlier simulator election that federal still reports OPEN, so one simulator election is open at a time. In public mode the same step also deletes the trustee folders (only `sim-` ids inside the trustees folder), popularity files and votes folders of those beyond the newest 5 that are no longer OPEN; it never touches the elections index. A failure there is logged and skipped, never fails the job. The popularity numbers stay in `sim-data/`; no tier ever sees them, and `/sim` doesn't show them either. A 409 `election_limit` from federal fails the job with `election_limit` ("the operator can reset the demo") |
+| New election (Phase 5a; before, Randomize election) | Starts from a form: from `POST /sim/elections` (the website's New election form), or for `POST /sim/randomize` a random draw of it (`drawElectionForm`): Team C runs with probability 1/3; Team A and Team B are each drawn from 44–52% and Team C from 1–6%, rounded to whole percents of at least 1 that sum to 100; the name is "<year> Presidential Election" and the teams keep the template's names. The form's percents are the headline contest's national popularity. Each county then gets a random lean of −15 to +15 points: Team A gains half and Team B loses half, then the county's shares are normalised again. Twelve steps: sign in as the federal admin; read and verify the demo year (§7); create (id `sim-YYYYMMDD-HHMMSS`, with the form's name, team names and optional teams; the job now knows the election's id); the key ceremony (all four trustee keys through the trustee CLI's keygen); upload the keys; finalize; the trustees' checks, now also the name, the team names and the year (§8.2); the follower cross-check; open; wait for all 18 followers; and "Closing the previous simulator elections", which since Phase 5a runs **in both modes** (before, public mode only): it closes every earlier simulator election that federal still reports OPEN, so one simulator election is open at a time. In public mode the same step also deletes the trustee folders (only `sim-` ids inside the trustees folder), popularity files and votes folders of those beyond the newest 5 that federal reports as neither OPEN nor (since Phase 5b) TALLYING, so a count never loses its trustee files mid-way; it never touches the elections index, nor (Phase 5b) the small cheats and count files. A pruned election can no longer be counted: Count answers 409 `shares_unavailable`. A failure there is logged and skipped, never fails the job. The popularity numbers stay in `sim-data/`; no tier ever sees them, and `/sim` doesn't show them either. A 409 `election_limit` from federal fails the job with `election_limit` ("the operator can reset the demo") |
 | Simulate registration | Registers fake voters in every county through `/applications`, approves them as that county's registrar, and enrolls their software passkeys. The target per county is `clamp(round(population / 20 000), 20, 130)`, times an optional `scale` (0–10), or exactly `perCounty`; the six-tier fixture has no populations and defaults to 3. Pressing it again tops up to the target and resumes unfinished voters. Simulated voters live in real towns of their county with fictional streets. Since Phase 5a it registers for the simulator's current year `Y` (§5, read at the job's start): a voter with a passkey but no registration for `Y` **renews** (applies for `Y` with the same identity and is approved; the county links the existing account, so the same passkey signs in and no code is needed; counted as `renewed`); a voter without a passkey goes through the whole flow. A 503 `year_not_current` is retried until the job's timeout; a 409 `registration_year_passed` (the demo moved on during the run) fails the job with `year_changed` ("press again"). The repair rules below are scoped to `Y` |
 | Simulate voting | Built in Phase 4b (`tools/simulator/src/vote.ts`). It needs no simulator account: each voter signs in with their own login passkey. The target is the election named in the request (Phase 5a; it must be one of the simulator's), else the newest simulator election, and its federal records must verify against the pinned key and end in OPEN; otherwise the job fails with `no_open_election`. Since Phase 5a only voters registered for the election's year (`manifestYear` of the verified manifest) with a login passkey are eligible, since the county gives no one else an alias. Per county, the turnout is drawn once (55–85%) and kept in the votes file (§9), and the target is `round(eligible voters × turnout)`; a re-press selects more random voters until the target is met, so it tops up after new registrations. Every selected voter not yet voted, failed ones included, runs `@vs/voting-client`'s `runVote`, at most 8 at once: the same functions the ballot page calls, in the same order (load and verify, complete a ballot one tier lacks, the voting passkey, encrypt, sign, cast to all three tiers in parallel, check all three confirmations). A voting passkey lives in its own software authenticator, is saved before anything is cast, and is reused on a later press. Each choice is drawn from the county's popularity, so Team A usually wins but not always; it is never sent anywhere but encrypted, and only the tally counts are kept. A voter found already voted at all three tiers counts as voted, and as `untallied`. Each failure is recorded with its code (a tier's code, or `ballot_conflict` and `resend_failed` from the catch-up). The result lists per county the enrolled, turnout, target, voted and failed counts, plus `castThisRun` and `skipped`, every selected voter who had already voted. The job fails with `voting_failed` only when every voter it processed failed, and with `manifest_refused` at once if a ballot doesn't verify |
 | Close voting | Built in Phase 4b (`tools/simulator/src/close.ts`). As the federal admin, it closes the same target election (the one named in the request since Phase 5a, else the newest OPEN simulator election) through the admin API (§7, sent once), then asks every state and county for `/election-status` until all follow or the follow timeout runs out. A follower counts as closed only when it reports CLOSED or later with a federal record that verifies against the pinned key. A timeout is not a failure: the result says how many of the followers closed. Each county deletes its alias links as it applies CLOSED (§10.1) |
 | Start next year | Phase 5a (`tools/simulator/src/next-year.ts`), `POST /sim/next-year {year, confirm: true}`. As the federal admin: re-read and verify the demo year (federal's `DEMO_YEAR_ENABLED` off fails the job with `demo_year_disabled`; a year other than current + 1 with `demo_year_not_next`); close every election federal lists as OPEN, each detail verified first; ask federal once to sign the record (`POST /demo-year`, §7; federal's 409s fail the job with the same codes: `election_open`, `demo_year_not_next`, `demo_year_limit`, `demo_year_disabled`); then wait until every state and county reports the new year with that record verifying under the pinned key, at most the follow timeout (a timeout is not a failure: the result says how many followers reached it). Then it re-reads the year. Every earlier registration stops counting; the next Simulate registration renews the simulated voters. Logs carry years and counts only |
-| Count votes (Phase 5b) | Acts as the four trustees: downloads the agreed totals, posts decryption shares with proofs (§12) |
-| Simulate cheating (Phase 5b) | Plays a dishonest insider by writing straight into one tier's database, the attack the checks exist for: for example, stuffing ballots at a county, or changing a stored ballot at a state (§11.4, THREAT_MODEL S01, S03, S23) |
+| Count (Phase 5b) | `tools/simulator/src/count.ts`, `POST /sim/count`, the election page's Count section. The simulator acts as the federal election admin and the four trustees and runs the whole count of a closed simulator election, checking each step as the browser does. Nine steps: (1) sign in as the federal admin; (2) read federal's election and verify its manifest and records against the pinned key (OPEN or earlier fails `not_closed`, "close voting first"); (3) at CLOSED, wait until every state and county reports CLOSED with a verified record, or the follow timeout (not a failure); (4) at CLOSED, Start the count (sent once; 409 `followers_closing` is retried every poll interval for up to 90 s; 409 `invalid_state` means someone else started it), then require a verified record 5; (5) verify the basis with `checkCountBasis` (`basis_refused` with its reason) and poll every state's and county's `/results` until every tier the basis counts on has accepted that basis hash ("N of M states and counties re-checked it"): a tier holding another basis fails `basis_equivocation`, an agreeing tier refusing it `basis_refused`, a timeout `count_unconfirmed`; a refusing odd tier is only a warning; (6) for each trustee, `trustee:decrypt`'s own code makes `<trustee>.shares.json` in the election's trustee folder (exit 2 is `basis_refused`, anything else `trustee_decrypt_failed`; its output lines are never logged); a file that is unreadable or for another basis, left by an earlier stop, is deleted and made again once. With a **lying trustee**, before that trustee's honest upload it uploads the same file with one random target's share moved by k·G (k 1–9, the proof unchanged): federal must refuse it with `invalid_share`, and accepting it fails the job with `lie_accepted`. Then each honest file is uploaded as the admin (409 `shares_exist` means it is already there); (7) wait until every tier has, for every county of its scope, a result that verifies under its pinned key and the basis hash, or the timeout (not a failure; "N of 19 tiers"); (8) at TALLYING, Certify, retrying 409 `results_missing` every poll interval until the follow timeout (then `results_missing` with federal's message), failing at once on `results_mismatch`, `basis_refused` or `shares_missing`, then require a verified record 6; (9) resolve every county from the verified results and compare with the simulator's own tally: counted = simulated choices + untallied + votes cast by people on the site (aggregates only), write `counts/<id>.json` and answer the result: each county's outcome and odd tier or reason, federal's refused uploads, results published N of M tiers, certified, and the comparison. Pressing it again resumes from wherever the election is (CLOSED, TALLYING or CERTIFIED). Logs carry ids, counts and codes only |
+| Simulate cheating (Phase 5b) | `tools/simulator/src/cheat.ts`, `POST /sim/cheat`, the election page's Simulate cheating section. Plays a dishonest insider by writing straight into one tier's database, the attack the checks exist for, through the demo's cheat callback (§17). Four steps: (1) federal's records verified against the pinned key; anything after CLOSED fails `cheat_too_late` ("the count has started; cheating is possible only before it"); (2) "Writing into <tier>'s database as a dishonest insider": the callback's codes become `cheat_failed` with a fixed text ("the count has started at that tier", "that database holds no ballots of this county to change", "the database was busy; try again", else "the database write failed"), never the callback's message; (3) record it in `cheats/<id>.json`; (4) the result: method, tier, county, team, requested and affected. The three methods: **stuff** (the county's database): N fake ballots for the chosen team under made-up aliases, each a valid encryption with valid proofs but a WebAuthn signature nobody made and a voting key nobody holds, with a `roster_entry` and a `ballot_cast` entry signed by the county, the roster, totals and counters updated as N first ballots, and nothing pushed to the state or federal; **toss** (the county's database): N random voters' aliases deleted with all their ballots, the append-only trigger disabled for that one transaction, and their active ballots subtracted from the totals (the board keeps their entries); **edit** (the county's **state** database): N of the county's active ballots rewritten into a fresh valid encryption for the chosen team under the same alias, the `tc` column and the stored `tc` and signature left alone, the trigger disabled for that transaction, and the state's totals adjusted. What catches each one is in THREAT_MODEL S01–S03 and §11.4: the reconcilers report extra, missing or `stored_ballot_invalid` and `totals_mismatch`, the flags show it, and the two-of-three basis ignores the odd database, so the result stays honest. Logs carry ids, counts and the client tag; never an election or team name |
 
 Patrick, or anyone on the public site, can also register and vote in the voting wizard (Vote, or
 Vote yourself on an election's page, §15) at any point while the election is open, alongside the
@@ -3036,9 +3634,14 @@ that isn't the simulator's), `not_submitted` 409 and `not_ready` 503 (recovery c
 county's `no_registration`, `held_for_review`, `registration_year_passed` and `invalid_status` 409
 passed through by the recovery check-in, and the job failures `year_changed` (Simulate
 registration), `election_open`, `demo_year_not_next`, `demo_year_limit` and `demo_year_disabled`
-(Start next year), and `manifest_refused` when the year changed during creation.
+(Start next year), and `manifest_refused` when the year changed during creation. Phase 5b added
+the route codes `shares_unavailable` 409 (Count), `cheat_unavailable` 503, `cheat_limit` 409 and
+`unknown_option` 400 (Simulate cheating), and the job failures `not_closed`, `basis_refused`,
+`basis_equivocation`, `count_unconfirmed`, `trustee_decrypt_failed`, `lie_accepted`,
+`results_missing`, `results_mismatch` and `shares_missing` (Count), and `cheat_too_late` and
+`cheat_failed` (Simulate cheating).
 
 In test mode one machine holds every trustee share and every simulated voter's keys. That is a
 demonstration of the mechanisms, not a real separation of power (THREAT_MODEL R-11). The hosted
 demo is the same on its server, and there anyone can also hold a registrar or admin role
-(THREAT_MODEL R-17 to R-19).
+(THREAT_MODEL R-17 to R-19) and, since Phase 5b, press Simulate cheating (R-27).

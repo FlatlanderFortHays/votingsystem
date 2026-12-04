@@ -1,15 +1,20 @@
 // Federal election admin (Phase 3): passkey sign-in at the federal tier, then the lifecycle
 // DRAFT -> KEY_CEREMONY (trustee keys, manifest) -> OPEN -> CLOSED. Every federal answer is
 // verified in this browser against the pinned federal key before its manifest hash is shown.
+// Phase 5b: CLOSED -> TALLYING (Start the count), the trustees' decryption shares (each
+// .shares.json checked in this browser before it is sent; federal checks every proof again), and
+// TALLYING -> CERTIFIED (Certify).
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ElectionIdSchema,
   optionalOptionRefs,
+  type CountView,
   type CreateElectionRequestInput,
   type ElectionDetail,
   type ElectionList,
   type FinalizeManifestRequest,
   type TrusteePublicKeyWire,
+  type TrusteeSharesFile,
 } from '@vs/shared';
 import { useApp } from '../app-context.js';
 import {
@@ -27,6 +32,9 @@ import {
   useTierDeployed,
 } from '../components.js';
 import { Link, useQueryParam } from '../router.js';
+import { basisCountyText, parseSharesFile, verifyCount } from '../lib/count.js';
+import { fixedDelay } from '../lib/polling.js';
+import { usePolling } from '../use-polling.js';
 import {
   includedOptionsText,
   isoToLocalInput,
@@ -47,6 +55,9 @@ import { RecordTable } from './ElectionPage.js';
 
 /** A trustee .pub.json is about 200 bytes; anything far larger is not one. */
 const MAX_KEY_FILE_BYTES = 16 * 1024;
+/** A trustee's .shares.json: at most 512 shares of about 400 bytes. */
+const MAX_SHARES_FILE_BYTES = 1024 * 1024;
+const COUNT_POLL_MS = 10_000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function AdminPage() {
@@ -249,6 +260,31 @@ function AdminConsole({
           onClose={() =>
             act('The election is closed.', () => api.closeElection(token, detail.electionId))
           }
+          onStartCount={() =>
+            act(
+              "The count has started: federal looked at every county's three databases, signed " +
+                'the count basis and moved the election to Tallying.',
+              async () => {
+                await api.startCount(token, detail.electionId);
+                return api.electionDetail(detail.electionId);
+              },
+            )
+          }
+          onUploadShares={(file) =>
+            act(
+              `The decryption shares of trustee ${file.trusteeId} were uploaded; federal checked ` +
+                'every proof.',
+              async () => {
+                await api.uploadShares(token, detail.electionId, file);
+                return api.electionDetail(detail.electionId);
+              },
+            )
+          }
+          onCertify={() =>
+            act('The election is certified (record 6).', () =>
+              api.certify(token, detail.electionId),
+            )
+          }
           onError={(message) => {
             setNotice(null);
             setError(message);
@@ -362,6 +398,9 @@ function ElectionConsole({
   onFinalize,
   onOpen,
   onClose,
+  onStartCount,
+  onUploadShares,
+  onCertify,
   onError,
 }: {
   detail: ElectionDetail;
@@ -370,10 +409,14 @@ function ElectionConsole({
   onFinalize: (votingWindow: FinalizeManifestRequest) => Promise<void>;
   onOpen: () => Promise<void>;
   onClose: () => Promise<void>;
+  onStartCount: () => Promise<void>;
+  onUploadShares: (file: TrusteeSharesFile) => Promise<void>;
+  onCertify: () => Promise<void>;
   onError: (message: string) => void;
 }) {
   const { cfg } = useApp();
   const [confirmClose, setConfirmClose] = useState(false);
+  const [confirmCount, setConfirmCount] = useState(false);
   const verification = useMemo(() => verifyFederalDetail(cfg, detail), [cfg, detail]);
   const allUploaded = detail.trustees.every((t) => t.key !== null);
   const state = detail.state;
@@ -459,14 +502,64 @@ function ElectionConsole({
       )}
 
       {state === 'CLOSED' && (
-        <Alert tone="info" title="The election is closed">
-          <p>The tiers no longer accept ballots. Tallying comes in a later phase.</p>
+        <>
+          <h3>Next step: the count</h3>
+          <p>
+            The tiers no longer accept ballots. Starting the count makes federal take a fresh look
+            at every county's three databases (the county's, its state's and its own), sign the
+            count basis and move the election to Tallying at every tier.
+          </p>
+          <p className="hint">
+            Wait until the{' '}
+            <Link to={electionStatusPath(detail.electionId)}>election status page</Link> shows every
+            tier Closed: a tier that has not closed yet counts as not answering.
+          </p>
+          <div className="actions">
+            <button type="button" className="button-danger" onClick={() => setConfirmCount(true)}>
+              Start the count…
+            </button>
+          </div>
+        </>
+      )}
+
+      {state === 'TALLYING' && (
+        <CountAdmin
+          detail={detail}
+          verification={verification}
+          onUploadShares={onUploadShares}
+          onCertify={onCertify}
+          onError={onError}
+        />
+      )}
+
+      {state === 'CERTIFIED' && (
+        <Alert tone="info" title="Certified">
+          <p>
+            Every database that agrees with the count basis published exactly federal's numbers;
+            federal signed record 6. The results are on the election's page.
+          </p>
         </Alert>
       )}
 
       <h3>Verified in this browser</h3>
       <VerificationSummary verification={verification} recordCount={detail.records.length} />
       <RecordTable detail={detail} verification={verification} />
+
+      <ConfirmDialog
+        open={confirmCount}
+        title="Start the count?"
+        confirmLabel="Start the count"
+        onCancel={() => setConfirmCount(false)}
+        onConfirm={() => {
+          setConfirmCount(false);
+          void onStartCount();
+        }}
+      >
+        <p>
+          Federal takes a fresh look at every county's three databases, signs the count basis and
+          moves the election to Tallying at every tier. This cannot be undone.
+        </p>
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={confirmClose}
@@ -581,9 +674,193 @@ function TrusteeUpload({
         {disabled
           ? 'Every trustee has uploaded a key.'
           : 'Each trustee runs the command shown next to their name and sends you the .pub.json ' +
-            'file. Never upload a .share.json file: it is the secret share and stays with the trustee.'}
+            'file. Never upload a .share.json file: it is the secret share and stays with the ' +
+            'trustee (the same goes for the decryption shares upload later).'}
       </p>
     </div>
+  );
+}
+
+/** TALLYING: the basis per county, the trustees' shares (upload) and Certify. */
+function CountAdmin({
+  detail,
+  verification,
+  onUploadShares,
+  onCertify,
+  onError,
+}: {
+  detail: ElectionDetail;
+  verification: ReturnType<typeof verifyFederalDetail>;
+  onUploadShares: (file: TrusteeSharesFile) => Promise<void>;
+  onCertify: () => Promise<void>;
+  onError: (message: string) => void;
+}) {
+  const { api, cfg } = useApp();
+  const id = useId();
+  const [view, setView] = useState<CountView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const cache = useRef(new Map<string, boolean>());
+  const pollNow = usePolling(
+    async (isCurrent) => {
+      try {
+        const next = await api.countView(detail.electionId);
+        if (isCurrent()) setView(next);
+        return { ok: true, running: false };
+      } catch {
+        return { ok: false, running: false };
+      }
+    },
+    fixedDelay(COUNT_POLL_MS),
+    detail.electionId,
+  );
+  const count = useMemo(
+    () => verifyCount(cfg, verification, view, cache.current),
+    [cfg, verification, view],
+  );
+  const basis = count.basis;
+  const manifest = verification.manifest?.ok === true ? verification.manifest.manifest : null;
+  const needed = count.trustees.filter((t) => t.status !== 'not_needed');
+  const verified = count.trustees.filter((t) => t.status === 'verified').length;
+
+  const onFile = async (input: HTMLInputElement) => {
+    const file = input.files?.[0];
+    input.value = '';
+    if (file === undefined) return;
+    if (file.size > MAX_SHARES_FILE_BYTES) {
+      onError("This file is too large to be a trustee's decryption shares (.shares.json).");
+      return;
+    }
+    if (basis === null || !basis.ok || manifest === null) {
+      onError('The count basis is not verified in this browser yet, so no shares can be checked.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const text = await file.text();
+      // Checked here before anything is sent: a secret share is refused and never leaves the tab.
+      const result = parseSharesFile(cfg, text, {
+        electionId: detail.electionId,
+        manifest,
+        basis: basis.basis,
+        basisHash: basis.basisHash,
+      });
+      if (!result.ok) {
+        onError(result.message);
+        return;
+      }
+      await onUploadShares(result.file);
+      pollNow();
+    } catch {
+      onError('The file could not be read.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <h3>The count basis</h3>
+      {basis === null ? (
+        <p role="status">Reading federal's count basis…</p>
+      ) : !basis.ok ? (
+        <Alert tone="error" title={`Count basis refused in this browser (${basis.reason})`}>
+          <p>{basis.detail}</p>
+        </Alert>
+      ) : (
+        <>
+          <p className="hint">
+            Signed by federal; checked in this browser against federal's key, record 5 and the
+            manifest. Basis hash{' '}
+            <HashText hash={basis.basisHash} short={shortHash(basis.basisHash)} />
+          </p>
+          <ul className="plain-list count-list">
+            {basis.basis.counties.map((c) => (
+              <li key={c.countyId}>{basisCountyText(cfg, c)}</li>
+            ))}
+          </ul>
+        </>
+      )}
+
+      <h3>
+        Decryption shares:{' '}
+        {needed.length === 0 && count.trustees.length > 0
+          ? 'not needed'
+          : `${verified} of ${count.trustees.length}`}
+      </h3>
+      <ul className="plain-list">
+        {count.trustees.map((t) => {
+          const command =
+            `npm run trustee:decrypt -- --share <the ${t.trusteeId}.share.json file> ` +
+            '--federal <federal URL>';
+          return (
+            <li key={t.trusteeId} className="trustee-slot">
+              <div className="recent-head">
+                <strong>
+                  {t.name} <span className="hint mono">({t.trusteeId})</span>
+                </strong>
+                <span
+                  className={`badge ${
+                    t.status === 'verified' || t.status === 'not_needed'
+                      ? 'badge-ok'
+                      : t.status === 'invalid'
+                        ? 'badge-tier-mismatch'
+                        : 'badge-waiting'
+                  }`}
+                >
+                  {t.status === 'verified'
+                    ? 'Proofs verified here'
+                    : t.status === 'not_needed'
+                      ? 'Not needed'
+                      : t.status === 'invalid'
+                        ? 'Proof refused here'
+                        : 'Waiting'}
+                </span>
+              </div>
+              {t.detail !== null && <p className="hint">{t.detail}</p>}
+              {t.status === 'waiting' && basis !== null && basis.ok && (
+                <div className="command">
+                  <code className="code-block">{command}</code>
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {count.refusals.length > 0 && (
+        <p className="hint">
+          Federal refused {count.refusals.length} false upload
+          {count.refusals.length === 1 ? '' : 's'} (recorded in its audit trail).
+        </p>
+      )}
+      <div className="field">
+        <label htmlFor={`${id}-shares`}>Upload decryption shares (.shares.json)</label>
+        <input
+          id={`${id}-shares`}
+          type="file"
+          accept=".json,application/json"
+          disabled={busy || basis === null || !basis.ok || needed.length === 0}
+          aria-describedby={`${id}-shares-hint`}
+          onChange={(e) => void onFile(e.currentTarget)}
+        />
+        <p className="hint" id={`${id}-shares-hint`}>
+          Each trustee runs npm run trustee:decrypt and sends you their &lt;trustee&gt;.shares.json
+          file. It is checked in this browser before it is sent (every proof, against the trustee's
+          key in the manifest and the basis totals); federal checks every proof again. Never upload
+          a .share.json file: it is the secret share and stays with the trustee.
+        </p>
+      </div>
+
+      <h3>Certify</h3>
+      <p>
+        Federal fetches every state's and county's published results and certifies only when every
+        database that agrees with the count basis published exactly federal's numbers.
+      </p>
+      <div className="actions">
+        <AsyncButton onClick={onCertify} busyLabel="Certifying…">
+          Certify
+        </AsyncButton>
+      </div>
+    </>
   );
 }
 

@@ -21,6 +21,15 @@ import type { PoolClient, Queryable } from '../db.js';
 /** pg_advisory_xact_lock key held by every lifecycle write (federal admin actions, follow applies). */
 export const ELECTION_LOCK_KEY = 7_316_802_024;
 
+/**
+ * Federal's "count look" lock (Phase 5b review F3), on federal's database: start-count holds it as a
+ * session lock from its look at the three databases until record 5 has committed, and the demo's
+ * Simulate cheating callback holds it (transaction lock) from its check of federal's state until its
+ * write at the cheated tier commits. A cheat therefore never lands between federal's look at a tier
+ * and record 5, which would leave that tier refusing a basis that described it truthfully.
+ */
+export const COUNT_LOOK_LOCK_KEY = 7_316_802_026;
+
 export interface StoredElectionRecord {
   seq: number;
   signed: SignedElectionRecord;

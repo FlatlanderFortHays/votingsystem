@@ -3,6 +3,7 @@
 // loop states and counties run to verify and apply what federal signs.
 export {
   applyElectionRecord,
+  COUNT_LOOK_LOCK_KEY,
   ELECTION_LOCK_KEY,
   listElectionRecords,
   listUnfinishedElectionIds,

@@ -101,6 +101,9 @@ describe('db helpers', { skip: underHarness() ? false : 'run through npm test' }
           const pid = (await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid'))
             .rows[0]!.pid;
           const sleeping = client.query('SELECT pg_sleep(5)');
+          // Handled at once: the kill can reject it before `await sleeping` below, and the test
+          // runner fails a test on a rejection that is unhandled even briefly.
+          sleeping.catch(() => undefined);
           await new Promise((resolve) => setTimeout(resolve, 100));
           await kill(pid);
           await sleeping;

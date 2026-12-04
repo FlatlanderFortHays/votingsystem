@@ -200,6 +200,9 @@ describe(
         'roster_keys',
         'spoiled_ballots',
         'demo_year_records',
+        'count_basis',
+        'decryption_shares',
+        'results',
       ]) {
         await app.query(`SELECT * FROM ${t} LIMIT 1`);
       }
@@ -344,6 +347,144 @@ describe(
         ),
         '23514',
       );
+    });
+
+    it('0009 count tables: append-only for the app and the owner; CHECKs tie each row to its body', async () => {
+      const K = Buffer.from(bytes32('k')).toString('base64url');
+      const digest = {
+        ballotCount: 1,
+        submissionCount: 1,
+        activeSetHash: K,
+        submissionSetHash: K,
+        totalsHash: K,
+      };
+      const basis = {
+        format: 'vs-count-basis/v1',
+        electionId: ELECTION,
+        manifestHash: K,
+        tallyingRecordHash: K,
+        at: AT,
+        counties: [
+          {
+            countyId: 'pine',
+            observations: [
+              { role: 'county', tier: 'pine', status: 'ok', digest, asOf: AT, detail: null },
+              { role: 'state', tier: 'aurora', status: 'ok', digest, asOf: AT, detail: null },
+              { role: 'federal', tier: 'federal', status: 'ok', digest, asOf: AT, detail: null },
+            ],
+            outcome: 'agreed',
+            oddTier: null,
+            reason: null,
+            agreed: digest,
+            totals: {
+              electionId: ELECTION,
+              countyId: 'pine',
+              contests: [
+                {
+                  contestId: 'sheriff-pine',
+                  options: [{ optionId: 'spruce', alpha: K, beta: K, ballotCount: 1 }],
+                },
+              ],
+            },
+          },
+        ],
+      };
+      // The board accepts the 13th entry type (0009 re-adds the entry_type CHECK).
+      const basisEntry = await withTransaction(app, (c) =>
+        board.append(c, 'count_basis', { basis, signature: SIG }),
+      );
+      const insertBasis = (q: pg.Client | Pool, body: unknown, checks = '[]') =>
+        q.query(
+          `INSERT INTO count_basis (election_id, basis, basis_hash, signature, checks, board_seq,
+             stored_at) VALUES ($1, $2::jsonb, $3, $4, $5::jsonb, $6, $7)`,
+          [
+            ELECTION,
+            JSON.stringify(body),
+            Buffer.from(bytes32(`basis-${JSON.stringify(body)}`)),
+            Buffer.alloc(64),
+            checks,
+            basisEntry.seq,
+            AT,
+          ],
+        );
+      await expectCode(insertBasis(app, { ...basis, electionId: 'other-election' }), '23514');
+      await expectCode(insertBasis(app, { ...basis, format: 'vs-count-basis/v2' }), '23514');
+      await expectCode(insertBasis(app, basis, '{}'), '23514');
+      await insertBasis(app, basis);
+
+      const share = {
+        trusteeId: 'aurora',
+        countyId: 'pine',
+        contestId: 'sheriff-pine',
+        optionId: 'spruce',
+        share: K,
+        proof: { a: K, b: K, z: K },
+      };
+      const sharesEntry = await withTransaction(app, (c) =>
+        board.append(c, 'decryption_share', {
+          format: 'vs-decryption-shares/v1',
+          electionId: ELECTION,
+          trusteeId: 'aurora',
+          basisHash: K,
+          shares: [share],
+        }),
+      );
+      const insertShare = (shareBytes: Buffer, proof: string, trusteeId = 'aurora') =>
+        app.query(
+          `INSERT INTO decryption_shares (election_id, trustee_id, county_id, contest_id, option_id,
+             share, proof, board_seq, stored_at)
+           VALUES ($1, $2, 'pine', 'sheriff-pine', 'spruce', $3, $4::jsonb, $5, $6)`,
+          [ELECTION, trusteeId, shareBytes, proof, sharesEntry.seq, AT],
+        );
+      await expectCode(insertShare(Buffer.alloc(31), JSON.stringify(share.proof)), '23514');
+      await expectCode(insertShare(Buffer.alloc(32), '[]'), '23514');
+      await expectCode(insertShare(Buffer.alloc(32), '{}', 'Aurora'), '23514');
+      await insertShare(Buffer.alloc(32), JSON.stringify(share.proof));
+      await expectCode(insertShare(Buffer.alloc(32), '{}'), '23505'); // one share per target
+
+      const result = {
+        format: 'vs-result/v1',
+        electionId: ELECTION,
+        countyId: 'pine',
+        tier: 'pine',
+        basisHash: K,
+        status: 'counted',
+        totalsHash: K,
+        ballotCount: 1,
+        contests: [{ contestId: 'sheriff-pine', options: [{ optionId: 'spruce', count: 1 }] }],
+        reason: null,
+      };
+      const resultEntry = await withTransaction(app, (c) => board.append(c, 'result', result));
+      const insertResult = (status: string, body: unknown) =>
+        app.query(
+          `INSERT INTO results (election_id, county_id, status, body, board_seq, stored_at)
+           VALUES ($1, 'pine', $2, $3::jsonb, $4, $5)`,
+          [ELECTION, status, JSON.stringify(body), resultEntry.seq, AT],
+        );
+      await expectCode(insertResult('disputed', result), '23514'); // status column vs body
+      await expectCode(insertResult('counted', { ...result, countyId: 'cedar' }), '23514');
+      await expectCode(insertResult('counted', { ...result, format: 'vs-result/v2' }), '23514');
+      await expectCode(insertResult('lost', { ...result, status: 'lost' }), '23514');
+      await insertResult('counted', result);
+
+      const { rows } = await app.query<{ n: number }>(
+        `SELECT (SELECT count(*) FROM count_basis)::int + (SELECT count(*) FROM decryption_shares)::int
+           + (SELECT count(*) FROM results)::int AS n`,
+      );
+      assert.equal(rows[0]?.n, 3);
+
+      for (const [table, column] of [
+        ['count_basis', 'stored_at'],
+        ['decryption_shares', 'stored_at'],
+        ['results', 'stored_at'],
+      ] as const) {
+        await expectCode(app.query(`UPDATE ${table} SET ${column} = ${column}`), '42501');
+        await expectCode(app.query(`DELETE FROM ${table}`), '42501');
+        await expectCode(app.query(`TRUNCATE ${table}`), '42501');
+        await expectCode(owner.query(`UPDATE ${table} SET ${column} = ${column}`), 'VS001');
+        await expectCode(owner.query(`DELETE FROM ${table}`), 'VS001');
+        await expectCode(owner.query(`TRUNCATE ${table} CASCADE`), 'VS001');
+      }
     });
   },
 );

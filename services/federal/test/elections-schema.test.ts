@@ -4,7 +4,8 @@
 // admin, a configured-format trustee id or a canonical key. 0303_election_ballot_options (Phase 4a):
 // the create request's choice of optional ballot options, one append-only row per election.
 // 0304 (Phase 5a): each election's name and team names, and who started each demo year, both
-// append-only and without PII.
+// append-only and without PII. 0305 (Phase 5b): the count's admin actions (start_count, shares,
+// shares_refused, certify) in the audit trail.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -140,9 +141,28 @@ describe('federal schema (0301)', { skip: underHarness() ? false : 'run through 
     const k2 = generateTrusteeKey(E, 'aurora').json;
     await expectCode(trusteeKey('aurora', k2, k2.publicKey), '23505');
     await expectCode(trusteeKey('pine', { ...k, trusteeId: 'pine' }, k.publicKey), '23505');
-    // only the six lifecycle actions
+    // only the lifecycle and count actions
     await expectCode(action('delete_everything'), '23514');
     for (const a of ['start_ceremony', 'finalize', 'open', 'close']) await action(a);
+  });
+
+  // ---- 0305_count_actions ----
+
+  it('0305: the action CHECK accepts the four count actions and refuses another', async () => {
+    for (const a of ['start_count', 'shares', 'shares_refused', 'certify']) await action(a);
+    for (const a of ['tally', 'shares_accepted', 'decrypt', 'START_COUNT']) {
+      await expectCode(action(a), '23514');
+    }
+    const { rows } = await app.query<{ action: string }>(
+      `SELECT action FROM election_admin_actions
+       WHERE election_id = $1 AND action IN ('start_count', 'shares', 'shares_refused', 'certify')
+       ORDER BY id`,
+      [E],
+    );
+    assert.deepEqual(
+      rows.map((r) => r.action),
+      ['start_count', 'shares', 'shares_refused', 'certify'],
+    );
   });
 
   // ---- 0303_election_ballot_options ----
@@ -154,7 +174,7 @@ describe('federal schema (0301)', { skip: underHarness() ? false : 'run through 
       [electionId, json, T0],
     );
 
-  it('the federal migrations are 0300-0304, in order', async () => {
+  it('the federal migrations are 0300-0305, in order', async () => {
     const files = await listMigrations(FEDERAL_MIGRATION_DIRS);
     assert.deepEqual(
       files.filter((f) => f.number >= 300).map((f) => f.version),
@@ -164,6 +184,7 @@ describe('federal schema (0301)', { skip: underHarness() ? false : 'run through 
         '0302_admin_roles',
         '0303_election_ballot_options',
         '0304_registration_year_and_labels',
+        '0305_count_actions',
       ],
     );
   });

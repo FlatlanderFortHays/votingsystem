@@ -31,7 +31,8 @@
 // /sim/status/v5 (v3 and v4 stay frozen projections for the deployed site), POST /sim/elections
 // (New election with the form's values), POST /sim/next-year, POST /sim/check-in and POST
 // /sim/recovery-check-in, behind the same gate; /sim/vote and /sim/close take an optional
-// election id.
+// election id. Phase 5b adds GET /sim/status/v6 (v5 becomes a frozen projection of it), POST
+// /sim/count (the Count job) and POST /sim/cheat (Simulate cheating), behind the same gate.
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import type { z } from 'zod';
 import {
@@ -46,6 +47,7 @@ import {
   type SimCloseRequest,
   type SimJobView,
   type SimJobViewV5,
+  type SimJobViewV6,
   type SimMode,
   type SimMyCodeResponse,
   type SimNextYearRequest,
@@ -54,6 +56,7 @@ import {
   type SimStatus,
   type SimStatusV3,
   type SimStatusV5,
+  type SimStatusV6,
   type SimVoteRequest,
 } from '@vs/shared';
 import { addressBucket, CLIENT_IP_HEADER, parseClientIp } from '@vs/shared/node';
@@ -90,8 +93,10 @@ export interface SimRoutes {
   status(req: SimRequestInfo): SimStatusV3;
   /** GET /sim/status/v4 (Phase 4b; frozen at its 0e245c0 shape since Phase 5a). */
   statusV4(req: SimRequestInfo): SimStatus;
-  /** GET /sim/status/v5 (Phase 5a). */
+  /** GET /sim/status/v5 (Phase 5a; a frozen projection of v6 since Phase 5b). */
   statusV5(req: SimRequestInfo): SimStatusV5;
+  /** GET /sim/status/v6 (Phase 5b). */
+  statusV6(req: SimRequestInfo): SimStatusV6;
   /** The v4 job view (the deployed site parses it): a create job shown as 'randomize'. */
   randomize(req: SimRequestInfo): SimJobView;
   /** POST /sim/elections: parses and checks its own body (electionFormIssues) before any limit. */
@@ -107,6 +112,10 @@ export interface SimRoutes {
   recoveryCheckIn(body: unknown, req: SimRequestInfo): Promise<SimRecoveryResponse>;
   becomeRegistrar(body: unknown, req: SimRequestInfo): Promise<SimAccessGrant>;
   becomeAdmin(body: unknown, req: SimRequestInfo): Promise<SimAccessGrant>;
+  /** POST /sim/count (Phase 5b): parses its own body before any limit. */
+  count(body: unknown, req: SimRequestInfo): Promise<SimJobViewV6>;
+  /** POST /sim/cheat (Phase 5b): parses its own body before any limit. */
+  cheat(body: unknown, req: SimRequestInfo): Promise<SimJobViewV6>;
 }
 
 export interface SimServerOptions {
@@ -285,6 +294,7 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
   app.get(SIM_PATHS.status, async (request) => routes.status(infoOf(request.raw)));
   app.get(SIM_PATHS.statusV4, async (request) => routes.statusV4(infoOf(request.raw)));
   app.get(SIM_PATHS.statusV5, async (request) => routes.statusV5(infoOf(request.raw)));
+  app.get(SIM_PATHS.statusV6, async (request) => routes.statusV6(infoOf(request.raw)));
 
   app.post(SIM_PATHS.randomize, async (request, reply) => {
     parseBody(SimRandomizeRequestSchema, request.body);
@@ -333,6 +343,14 @@ export function buildSimServer(options: SimServerOptions): FastifyInstance {
 
   app.post(SIM_PATHS.becomeAdmin, async (request, reply) =>
     send(reply, 201, await routes.becomeAdmin(request.body, infoOf(request.raw))),
+  );
+
+  app.post(SIM_PATHS.count, async (request, reply) =>
+    send(reply, 202, await routes.count(request.body, infoOf(request.raw))),
+  );
+
+  app.post(SIM_PATHS.cheat, async (request, reply) =>
+    send(reply, 202, await routes.cheat(request.body, infoOf(request.raw))),
   );
 
   return app;

@@ -53,14 +53,24 @@ import {
 import { readBallotLabels, readIncludeOptional } from './views.js';
 
 export type ElectionAdminAction =
-  'create' | 'start_ceremony' | 'trustee_key' | 'finalize' | 'open' | 'close';
+  | 'create'
+  | 'start_ceremony'
+  | 'trustee_key'
+  | 'finalize'
+  | 'open'
+  | 'close'
+  // Phase 5b (0305): the count (count.ts); shares_refused records a refused (false) share upload.
+  | 'start_count'
+  | 'shares'
+  | 'shares_refused'
+  | 'certify';
 
 /** Who acts: the admin session's principal (a row in principals, the audit trail's FK). */
 export interface ElectionActor {
   principalId: string;
 }
 
-type Detail = Record<string, string | number>;
+export type Detail = Record<string, string | number>;
 
 // Constraint names PostgreSQL gives 0003 / 0301's keys.
 const UNIQUE_ERRORS: readonly [string, HttpError][] = [
@@ -76,7 +86,7 @@ const UNIQUE_ERRORS: readonly [string, HttpError][] = [
 ];
 
 /** The one shape of every action: lock, act, audit row; log after commit. */
-async function runAction(
+export async function runAction(
   ctx: TierContext,
   actor: ElectionActor,
   action: ElectionAdminAction,
@@ -116,7 +126,7 @@ async function runAction(
 }
 
 /** An election with a lifecycle (record 1) here, or 404. */
-async function lifecycleHead(
+export async function lifecycleHead(
   client: PoolClient,
   electionId: string,
 ): Promise<ElectionHead & { last: StoredElectionRecord }> {
@@ -127,7 +137,7 @@ async function lifecycleHead(
   return { ...head, last: head.last };
 }
 
-function requireState(head: ElectionHead, state: ElectionHead['state']): void {
+export function requireState(head: ElectionHead, state: ElectionHead['state']): void {
   if (head.state !== state) {
     throw new HttpError(
       409,
@@ -138,7 +148,7 @@ function requireState(head: ElectionHead, state: ElectionHead['state']): void {
 }
 
 /** Signs the next lifecycle record and applies it (board entry, election_state, election_records). */
-async function advance(
+export async function advance(
   ctx: TierContext,
   client: PoolClient,
   input: {

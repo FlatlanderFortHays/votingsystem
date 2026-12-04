@@ -12,6 +12,7 @@ import {
   BoardQuerySchema,
   ElectionIdSchema,
   ReconcileQuerySchema,
+  ReconcileSummaryQuerySchema,
   redactLoggedUrl,
   type AlertList,
   type BoardHead as BoardHeadWire,
@@ -20,6 +21,7 @@ import {
   type Health,
   type JurisdictionsConfig,
   type ReconcileStatus,
+  type ReconcileSummary,
   type TierElectionStatus,
   type TierInfo,
 } from '@vs/shared';
@@ -33,9 +35,20 @@ import { HttpError, installErrorHandlers, parseOrBadRequest } from './http.js';
 import type { TierIdentity } from './identity.js';
 import { readDemoYearStatus } from './lifecycle/demo-year.js';
 import { readTierElectionStatus } from './lifecycle/status.js';
-import { clientRateLimiter, enforceClientRateLimit, RATE_LIMITS } from './rate-limit.js';
+import {
+  clientRateLimiter,
+  enforceClientRateLimit,
+  isPublicVisitor,
+  RATE_LIMITS,
+  type ClientRateLimiter,
+} from './rate-limit.js';
 import type { Reconciler } from './reconcile/reconciler.js';
-import { computeReconcileSnapshot, computeReconcileTcList } from './reconcile/snapshot.js';
+import {
+  computeReconcileSnapshot,
+  computeReconcileSummary,
+  computeReconcileTcList,
+} from './reconcile/snapshot.js';
+import { createSignedTierCheck } from './signed-tier.js';
 import {
   ReplayCache,
   registerRawBody,
@@ -187,21 +200,56 @@ export function buildTierApp(deps: TierAppDeps): FastifyInstance {
     );
   });
 
+  // Phase 5b (spec 7.1, 7.2): the website's cheating checks poll the reconcile and alert reads, so
+  // visitors of the public site (production web mode, the visitor class) are limited there. The
+  // local class (the simulator, peers' reconcilers over loopback), dev web mode and signed tier
+  // requests never are, so nothing existing changes for the reconciler, tests or `npm run demo`.
+  const webMode = deps.webMode ?? 'dev';
+  const limitEnv = {
+    rateLimitMultiplier: deps.env?.rateLimitMultiplier ?? 1,
+    localRateLimitMultiplier:
+      deps.env?.localRateLimitMultiplier ?? deps.env?.rateLimitMultiplier ?? 1,
+  };
+  const signedTier = createSignedTierCheck({
+    tier,
+    jurisdictions: deps.jurisdictions,
+    maxSkewMs: deps.env?.requestMaxSkewMs ?? 60_000,
+  });
+  const summaryLimiter = clientRateLimiter(RATE_LIMITS.reconcileSummary, limitEnv);
+  const reconcileReadLimiter = clientRateLimiter(RATE_LIMITS.reconcileRead, limitEnv);
+  const alertsReadLimiter = clientRateLimiter(RATE_LIMITS.alertsRead, limitEnv);
+  const visitorLimit = (limiter: ClientRateLimiter, request: FastifyRequest): void => {
+    if (!isPublicVisitor(request, webMode) || signedTier(request)) return;
+    enforceClientRateLimit(limiter, request, webMode);
+  };
+
   app.get('/reconcile', async (request) => {
+    visitorLimit(reconcileReadLimiter, request);
     const { electionId, countyId } = reconcileQuery(request.query);
     return computeReconcileSnapshot(pool, tier.id, electionId, countyId);
   });
 
   app.get('/reconcile/tcs', async (request) => {
+    visitorLimit(reconcileReadLimiter, request);
     const { electionId, countyId } = reconcileQuery(request.query);
     return computeReconcileTcList(pool, tier.id, electionId, countyId);
   });
 
-  app.get('/reconcile/status', async (): Promise<ReconcileStatus> => {
+  // Phase 5b: every county of this tier's scope in one snapshot, with its roster size (federal's
+  // start-count, the followers' basis re-check and the website's cheating checks read it).
+  app.get('/reconcile/summary', async (request): Promise<ReconcileSummary> => {
+    visitorLimit(summaryLimiter, request);
+    const q = parseOrBadRequest(ReconcileSummaryQuerySchema, request.query);
+    return computeReconcileSummary(pool, tier, q.election);
+  });
+
+  app.get('/reconcile/status', async (request): Promise<ReconcileStatus> => {
+    visitorLimit(alertsReadLimiter, request);
     return { tier: tier.id, pairs: deps.reconciler?.status() ?? [] };
   });
 
   app.get('/alerts', async (request): Promise<AlertList> => {
+    visitorLimit(alertsReadLimiter, request);
     const q = parseOrBadRequest(AlertQuerySchema, request.query);
     const filter: { electionId?: string; countyId?: string; limit: number } = { limit: q.limit };
     if (q.election !== undefined) filter.electionId = q.election;

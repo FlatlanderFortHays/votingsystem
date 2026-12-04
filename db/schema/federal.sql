@@ -127,7 +127,7 @@ CREATE TABLE board_entries (
   CONSTRAINT board_entries_pkey PRIMARY KEY (seq),
   CONSTRAINT board_entries_entry_hash_key UNIQUE (entry_hash),
   CONSTRAINT board_entries_entry_hash_check CHECK (octet_length(entry_hash) = 32),
-  CONSTRAINT board_entries_entry_type_check CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text, 'demo_year'::text])),
+  CONSTRAINT board_entries_entry_type_check CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text, 'demo_year'::text, 'count_basis'::text])),
   CONSTRAINT board_entries_prev_hash_check CHECK (octet_length(prev_hash) = 32),
   CONSTRAINT board_entries_seq_check CHECK (seq >= 1),
   CONSTRAINT board_entries_sig_check CHECK (octet_length(sig) = 64)
@@ -510,6 +510,77 @@ CREATE TRIGGER demo_year_records_no_truncate BEFORE TRUNCATE ON demo_year_record
 GRANT SELECT, INSERT ON demo_year_records TO vote_app;
 
 
+-- Table count_basis
+CREATE TABLE count_basis (
+  election_id text NOT NULL,
+  basis jsonb NOT NULL,
+  basis_hash bytea NOT NULL,
+  signature bytea NOT NULL,
+  checks jsonb NOT NULL,
+  board_seq bigint NOT NULL,
+  stored_at timestamp with time zone NOT NULL,
+  CONSTRAINT count_basis_pkey PRIMARY KEY (election_id),
+  CONSTRAINT count_basis_basis_hash_key UNIQUE (basis_hash),
+  CONSTRAINT count_basis_board_seq_key UNIQUE (board_seq),
+  CONSTRAINT count_basis_board_seq_fkey FOREIGN KEY (board_seq) REFERENCES board_entries(seq),
+  CONSTRAINT count_basis_election_id_fkey FOREIGN KEY (election_id) REFERENCES election_state(election_id),
+  CONSTRAINT count_basis_basis_hash_check CHECK (octet_length(basis_hash) = 32),
+  CONSTRAINT count_basis_check CHECK ((basis ->> 'format'::text) = 'vs-count-basis/v1'::text AND (basis ->> 'electionId'::text) = election_id),
+  CONSTRAINT count_basis_checks_check CHECK (jsonb_typeof(checks) = 'array'::text),
+  CONSTRAINT count_basis_signature_check CHECK (octet_length(signature) = 64)
+);
+CREATE TRIGGER count_basis_append_only BEFORE DELETE OR UPDATE ON count_basis FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER count_basis_no_truncate BEFORE TRUNCATE ON count_basis FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
+GRANT SELECT, INSERT ON count_basis TO vote_app;
+
+
+-- Table decryption_shares
+CREATE TABLE decryption_shares (
+  election_id text NOT NULL,
+  trustee_id text NOT NULL,
+  county_id text NOT NULL,
+  contest_id text NOT NULL,
+  option_id text NOT NULL,
+  share bytea NOT NULL,
+  proof jsonb NOT NULL,
+  board_seq bigint NOT NULL,
+  stored_at timestamp with time zone NOT NULL,
+  CONSTRAINT decryption_shares_pkey PRIMARY KEY (election_id, trustee_id, county_id, contest_id, option_id),
+  CONSTRAINT decryption_shares_board_seq_fkey FOREIGN KEY (board_seq) REFERENCES board_entries(seq),
+  CONSTRAINT decryption_shares_election_id_fkey FOREIGN KEY (election_id) REFERENCES count_basis(election_id),
+  CONSTRAINT decryption_shares_contest_id_check CHECK (contest_id ~ '^[a-z0-9][a-z0-9-]{0,47}$'::text),
+  CONSTRAINT decryption_shares_county_id_check CHECK (county_id ~ '^[a-z][a-z0-9-]{0,31}$'::text),
+  CONSTRAINT decryption_shares_option_id_check CHECK (option_id ~ '^[a-z0-9][a-z0-9-]{0,47}$'::text),
+  CONSTRAINT decryption_shares_proof_check CHECK (jsonb_typeof(proof) = 'object'::text),
+  CONSTRAINT decryption_shares_share_check CHECK (octet_length(share) = 32),
+  CONSTRAINT decryption_shares_trustee_id_check CHECK (trustee_id ~ '^[a-z][a-z0-9-]{0,31}$'::text)
+);
+CREATE TRIGGER decryption_shares_append_only BEFORE DELETE OR UPDATE ON decryption_shares FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER decryption_shares_no_truncate BEFORE TRUNCATE ON decryption_shares FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
+GRANT SELECT, INSERT ON decryption_shares TO vote_app;
+
+
+-- Table results
+CREATE TABLE results (
+  election_id text NOT NULL,
+  county_id text NOT NULL,
+  status text NOT NULL,
+  body jsonb NOT NULL,
+  board_seq bigint NOT NULL,
+  stored_at timestamp with time zone NOT NULL,
+  CONSTRAINT results_pkey PRIMARY KEY (election_id, county_id),
+  CONSTRAINT results_board_seq_key UNIQUE (board_seq),
+  CONSTRAINT results_board_seq_fkey FOREIGN KEY (board_seq) REFERENCES board_entries(seq),
+  CONSTRAINT results_election_id_fkey FOREIGN KEY (election_id) REFERENCES count_basis(election_id),
+  CONSTRAINT results_check CHECK ((body ->> 'electionId'::text) = election_id AND (body ->> 'countyId'::text) = county_id AND (body ->> 'status'::text) = status AND (body ->> 'format'::text) = 'vs-result/v1'::text),
+  CONSTRAINT results_county_id_check CHECK (county_id ~ '^[a-z][a-z0-9-]{0,31}$'::text),
+  CONSTRAINT results_status_check CHECK (status = ANY (ARRAY['counted'::text, 'disputed'::text, 'withheld'::text]))
+);
+CREATE TRIGGER results_append_only BEFORE DELETE OR UPDATE ON results FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER results_no_truncate BEFORE TRUNCATE ON results FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
+GRANT SELECT, INSERT ON results TO vote_app;
+
+
 -- Table fingerprints
 CREATE TABLE fingerprints (
   state_id text NOT NULL,
@@ -591,7 +662,7 @@ CREATE TABLE election_admin_actions (
   CONSTRAINT election_admin_actions_pkey PRIMARY KEY (id),
   CONSTRAINT election_admin_actions_election_id_fkey FOREIGN KEY (election_id) REFERENCES election_state(election_id),
   CONSTRAINT election_admin_actions_principal_id_fkey FOREIGN KEY (principal_id) REFERENCES principals(id),
-  CONSTRAINT election_admin_actions_action_check CHECK (action = ANY (ARRAY['create'::text, 'start_ceremony'::text, 'trustee_key'::text, 'finalize'::text, 'open'::text, 'close'::text]))
+  CONSTRAINT election_admin_actions_action_check CHECK (action = ANY (ARRAY['create'::text, 'start_ceremony'::text, 'trustee_key'::text, 'finalize'::text, 'open'::text, 'close'::text, 'start_count'::text, 'shares'::text, 'shares_refused'::text, 'certify'::text]))
 );
 CREATE INDEX election_admin_actions_by_election ON election_admin_actions USING btree (election_id, id);
 CREATE TRIGGER election_admin_actions_append_only BEFORE DELETE OR UPDATE ON election_admin_actions FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();

@@ -9,8 +9,10 @@ export {
   storedTcFor,
 } from './intake.js';
 export type { Intake, IntakeOutcome } from './intake.js';
-export { applyBallotToTotals } from './totals.js';
-export type { TotalsUpdate } from './totals.js';
+export { adjustTotals, applyBallotToTotals } from './totals.js';
+export type { TotalsAdjustment, TotalsUpdate } from './totals.js';
+export { STORED_BALLOT_COLUMNS, verifiedStoredRequest } from './stored.js';
+export type { StoredBallotRowFull } from './stored.js';
 export { checkBallot } from './check.js';
 export { reportMismatch } from './mismatch.js';
 export type { MismatchOutcome } from './mismatch.js';

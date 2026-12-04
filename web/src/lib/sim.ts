@@ -7,34 +7,41 @@
 // client never calls fetch and the panels stay hidden. Pure: no DOM, no Vite, so web/test covers
 // it. Nothing here logs or stores anything: an enrollment, recovery or bootstrap code is shown once
 // and dropped. GET /sim/status (v3) and /sim/status/v4 stay frozen for the site before 5a; this
-// site never reads them, and never calls POST /sim/randomize (New election replaces it).
+// site never reads them, and never calls POST /sim/randomize (New election replaces it). Phase 5b:
+// the status comes from GET /sim/status/v6 (v5 stays frozen for the 5a site and is never read
+// here), plus Count (POST /sim/count) and Simulate cheating (POST /sim/cheat).
 import {
   SIM_PATHS,
   SimAccessGrantSchema,
   SimCheckInResponseSchema,
   SimJobViewSchema,
   SimJobViewV5Schema,
+  SimJobViewV6Schema,
   SimMyCodeResponseSchema,
   SimRecoveryResponseSchema,
-  SimStatusV5Schema,
+  SimStatusV6Schema,
+  type JurisdictionsConfig,
   type SimAccessGrant,
   type SimAutoApprove,
+  type SimCheatRequest,
   type SimCheckInRequest,
   type SimCheckInResponse,
   type SimElectionForm,
-  type SimJobKindV5,
+  type SimJobKindV6,
   type SimJobView,
   type SimJobViewV5,
-  type SimLimitsV5,
+  type SimJobViewV6,
+  type SimLimitsV6,
   type SimMyCodeRequest,
   type SimMyCodeResponse,
   type SimRate,
   type SimRecoveryCheckInRequest,
   type SimRecoveryResponse,
   type SimRegisterRequest,
-  type SimStatusV5,
+  type SimStatusV6,
 } from '@vs/shared';
 import { ApiError, sendJson, type CallOptions, type FetchLike, type Schema } from './api.js';
+import { tierNameInText } from './flags.js';
 import { federalEnrollPath, PAGE_PATHS, registrarPath, staffEnrollPath } from './routes.js';
 import { simBaseUrl, simOrigin, type ApiTarget } from './tiers.js';
 
@@ -61,7 +68,7 @@ export type SimAction = 'register' | 'vote' | 'close';
 
 export interface SimActionInfo {
   action: SimAction;
-  kind: SimJobKindV5;
+  kind: SimJobKindV6;
   /** A SIM_PATHS value (it includes the /sim prefix). */
   path: string;
   label: string;
@@ -130,13 +137,15 @@ export function nextYearConfirmText(current: number): { title: string; paragraph
   };
 }
 
-export const SIM_JOB_LABELS: Record<SimJobKindV5, string> = {
+export const SIM_JOB_LABELS: Record<SimJobKindV6, string> = {
   setup: 'Setup',
   create: 'New election',
   register: 'Simulate registration',
   vote: 'Simulate voting',
   close: 'Close voting',
   next_year: 'Start next year',
+  count: 'Count',
+  cheat: 'Simulate cheating',
 };
 
 /** The simulator client. Every answer is parsed with the shared schemas. */
@@ -166,9 +175,32 @@ export function createSimClient(options: SimClientOptions) {
   return {
     /** False when this build has no API origin: the panels are never shown and nothing is fetched. */
     available: simBaseUrl(options.target) !== null,
-    /** GET /sim/status/v5 (Phase 5a). A simulator before 5a answers 404. */
-    status(): Promise<SimStatusV5> {
-      return call(SIM_PATHS.statusV5, { method: 'GET' }, SimStatusV5Schema);
+    /** GET /sim/status/v6 (Phase 5b). A simulator before 5b answers 404. */
+    status(): Promise<SimStatusV6> {
+      return call(SIM_PATHS.statusV6, { method: 'GET' }, SimStatusV6Schema);
+    },
+    /**
+     * POST /sim/count { electionId, lyingTrustee }: the Count job (start the count, the trustees'
+     * decryption shares, every database's results, certify). `lyingTrustee` (a configured trustee
+     * id, or null) first uploads a false share, which federal must refuse.
+     */
+    count(electionId: string, lyingTrustee: string | null = null): Promise<SimJobViewV6> {
+      return call(
+        SIM_PATHS.count,
+        { method: 'POST', body: { electionId, lyingTrustee } },
+        SimJobViewV6Schema,
+      );
+    },
+    /** POST /sim/cheat: Simulate cheating (a county stuffs or tosses, a state edits). */
+    cheat(request: SimCheatRequest): Promise<SimJobViewV6> {
+      const body = {
+        electionId: request.electionId,
+        method: request.method,
+        countyId: request.countyId,
+        optionId: request.optionId,
+        count: request.count,
+      };
+      return call(SIM_PATHS.cheat, { method: 'POST', body }, SimJobViewV6Schema);
     },
     /** POST /sim/register (`{}`, `{scale}` or `{perCounty}`); answers the v4 job view. */
     register,
@@ -273,7 +305,7 @@ export function afterStatusFailure<S>(
 }
 
 /**
- * What a panel says while it has no status to show. A 404 from the v5 route, or a 2xx answer that
+ * What a panel says while it has no status to show. A 404 from the v6 route, or a 2xx answer that
  * fails the shared schema, means the simulator runs, but as another version than this website
  * (review F1: the website and the demo server deploy separately; the server must be updated
  * first). Anything else: it is not answering.
@@ -313,7 +345,7 @@ export function simPollDelay(last: { ok: boolean; running: boolean }): number {
 }
 
 /** True while a job runs (the buttons are disabled). */
-export function jobRunning(status: Pick<SimStatusV5, 'job'> | null): boolean {
+export function jobRunning(status: Pick<SimStatusV6, 'job'> | null): boolean {
   return status?.job?.state === 'running';
 }
 
@@ -322,7 +354,7 @@ export function jobRunning(status: Pick<SimStatusV5, 'job'> | null): boolean {
  * done, or a sign-in lost) does not disable them: every job runs the setup steps it needs first,
  * so pressing a button is also how setup is retried.
  */
-export function actionsEnabled(status: Pick<SimStatusV5, 'job'> | null): boolean {
+export function actionsEnabled(status: Pick<SimStatusV6, 'job'> | null): boolean {
   return status !== null && !jobRunning(status);
 }
 
@@ -343,7 +375,7 @@ export function parseScale(
 }
 
 /** Progress text, e.g. "12 of 40". Null when the job has no countable total. */
-export function jobProgressText(job: Pick<SimJobViewV5, 'done' | 'total'>): string | null {
+export function jobProgressText(job: Pick<SimJobViewV6, 'done' | 'total'>): string | null {
   return job.total > 0 ? `${job.done} of ${job.total}` : null;
 }
 
@@ -355,7 +387,11 @@ function sum<T>(rows: readonly T[], pick: (r: T) => number): number {
  * A finished job's result in words (counts, years and ids only: never an alias, a credential, a
  * tracking code, a choice, an election name or a team name). Null when there is nothing to say.
  */
-export function jobResultText(job: Pick<SimJobViewV5, 'result'>): string | null {
+/** With `cfg`, tiers are named ("Dallas County", "the State of Texas") instead of shown as ids. */
+export function jobResultText(
+  job: Pick<SimJobViewV6, 'result'>,
+  cfg?: JurisdictionsConfig,
+): string | null {
   const r = job.result;
   if (r === null) return null;
   switch (r.kind) {
@@ -404,6 +440,28 @@ export function jobResultText(job: Pick<SimJobViewV5, 'result'>): string | null 
         `: ${r.followers.current} of ${r.followers.total} state and county servers have checked ` +
         "federal's signed record so far."
       );
+    case 'count': {
+      const n = (o: string) => r.counties.filter((c) => c.outcome === o).length;
+      const refused = r.refusals.length;
+      return (
+        `Counted ${r.electionId}: count basis ${n('agreed')} agreed, ${n('two_of_three')} two ` +
+        `of three, ${n('withheld')} withheld; ` +
+        (refused > 0
+          ? `${count(refused, 'false decryption share upload')} refused by federal; `
+          : '') +
+        `results verified at ${r.results.published} of ${r.results.total} servers; ` +
+        (r.certified ? 'certified (record 6).' : 'not certified yet.')
+      );
+    }
+    case 'cheat': {
+      const verb = r.method === 'stuff' ? 'written' : r.method === 'toss' ? 'deleted' : 'rewritten';
+      const name = (id: string): string => (cfg === undefined ? id : tierNameInText(cfg, id));
+      return (
+        `Simulated cheating (${r.method}) in ${name(r.tierId)}'s database, ${name(r.countyId)}'s ` +
+        `ballots: ${r.affected} of ${r.requested} ${r.requested === 1 ? 'ballot' : 'ballots'} ${verb}` +
+        (r.affected < r.requested ? ' (no more ballots were there to change).' : '.')
+      );
+    }
     case 'setup':
       return null;
   }
@@ -422,11 +480,12 @@ export function rateText(rate: SimRate): string {
 }
 
 /** The public simulator's limits in words, one sentence each (hosting spec 4.5, 5.3). */
-export function limitsDescription(limits: SimLimitsV5): string[] {
+export function limitsDescription(limits: SimLimitsV6): string[] {
   return [
     `New election: at most ${rateText(limits.randomizePerClient)} from you, ` +
       `${rateText(limits.randomizeGlobal)} in total.`,
-    `Starting any job (new election, registration, voting, closing, next year): at most ` +
+    `Starting any job (new election, registration, voting, closing, next year, count, ` +
+      `simulated cheating): at most ` +
       `${rateText(limits.jobsPerClient)} from you. One job runs at a time for everyone.`,
     `Become a registrar or election admin: at most ${rateText(limits.grantsPerClient)} from ` +
       `you, ${rateText(limits.grantsGlobal)} in total, and ${limits.grantsTotal} ever until the ` +
@@ -437,12 +496,17 @@ export function limitsDescription(limits: SimLimitsV5): string[] {
       `${rateText(limits.closeGlobal)} in total.`,
     `Start next year: at most ${rateText(limits.nextYearPerClient)} from you, ` +
       `${rateText(limits.nextYearGlobal)} in total.`,
+    `Count: at most ${rateText(limits.countPerClient)} from you, ` +
+      `${rateText(limits.countGlobal)} in total.`,
+    `Simulate cheating: at most ${rateText(limits.cheatPerClient)} from you, ` +
+      `${rateText(limits.cheatGlobal)} in total; 1 to ${limits.cheatMaxBallots} ballots each ` +
+      `time, and at most ${limits.cheatsPerElection} simulated cheats per election.`,
     `DMV check-ins: at most ${rateText(limits.checkInPerClient)} from you. Passkey recovery ` +
       `("Lost your passkey?"): at most ${rateText(limits.recoveryPerClient)} from you.`,
     `Fetching your own enrollment code: at most ${rateText(limits.myCodePerClient)} from you.`,
     `Status refreshes: at most ${rateText(limits.statusPerClient)} from you.`,
     `Each new simulated election closes the previous simulator election; trustee key files are ` +
-      `kept for the newest ${limits.keptElections}.`,
+      `kept for the newest ${limits.keptElections}, so an older election can no longer be counted.`,
   ];
 }
 

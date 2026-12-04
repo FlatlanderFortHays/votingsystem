@@ -41,6 +41,7 @@ import {
   parseTrusteeKeyFile,
   recordRows,
   shortHash,
+  STATE_LABELS,
   suggestElectionId,
   tierRow,
   tierRowGroups,
@@ -51,6 +52,8 @@ import {
   type TierRow,
 } from '../src/lib/election.js';
 import { TierNotDeployedError } from '../src/lib/tiers.js';
+import { tierResultsCell, verifyTierResults } from '../src/lib/count.js';
+import { countWorld, ELECTION as COUNT_ELECTION } from './count-fixtures.js';
 import { cfg as repoCfg } from './helpers.js';
 
 const ELECTION = 'web-test-2026';
@@ -684,6 +687,50 @@ describe('manifest facts and trustee proofs (Phase 5a)', () => {
     assert.deepEqual(
       [trusteeProofRows(cfg, missing)[1]?.uploaded, trusteeProofRows(cfg, missing)[1]?.proofOk],
       [false, false],
+    );
+  });
+});
+
+// ---- Phase 5b: records 5 and 6, and the /manage/election Results cell ----
+
+describe('records 5 and 6 and each tier results cell (Phase 5b)', () => {
+  const w = countWorld();
+
+  it('verifies Tallying and Certified like records 1 to 4', () => {
+    const v = verifyFederalDetail(w.cfg, w.detail(6));
+    assert.ok(v.records.ok);
+    assert.equal(v.records.head?.state, 'CERTIFIED');
+    assert.deepEqual(
+      v.records.verified.map((r) => STATE_LABELS[r.record.to]),
+      ['Draft', 'Key ceremony', 'Open', 'Closed', 'Tallying', 'Certified'],
+    );
+    // A tier at record 5 matches federal's verified chain.
+    const federal = { detail: w.detail(5), verification: verifyFederalDetail(w.cfg, w.detail(5)) };
+    const last = w.records[4];
+    assert.ok(last);
+    const row = tierRow(w.cfg, 'pine', federal, {
+      ok: true,
+      status: {
+        tier: 'pine',
+        electionId: COUNT_ELECTION,
+        state: 'TALLYING',
+        manifestHash: w.manifestHash,
+        lastRecord: last,
+        lastRecordBoardSeq: 5,
+        updatedAt: last.record.at,
+      },
+    });
+    assert.equal(row.status, 'match');
+  });
+
+  it("each tier's Results cell from its verified /results", () => {
+    const check = (tierId: string) =>
+      verifyTierResults(w.cfg, tierId, w.basisHash, w.tierResults(tierId), COUNT_ELECTION);
+    assert.equal(tierResultsCell(check('federal')), '3 of 3 published ✓');
+    assert.equal(tierResultsCell(check('pine')), '1 of 1 published ✓');
+    assert.equal(
+      tierResultsCell(verifyTierResults(w.cfg, 'pine', w.basisHash, null, COUNT_ELECTION)),
+      'did not answer',
     );
   });
 });

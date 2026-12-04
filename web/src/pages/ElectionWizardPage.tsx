@@ -7,11 +7,13 @@
 //   3. simulated voters registered for the year, and Simulate registration;
 //   4. while open: Simulate voting, Vote yourself (the voting wizard), this election's turnout map,
 //      Close voting;
-//   5. after close: Simulate cheating, Count and Totals, coming in the next phase;
+//   5. Phase 5b: the turnout map with the cheating flags, Cheating checks (from OPEN on), Simulate
+//      cheating (OPEN or CLOSED, before the count), Count (from CLOSED on) and Totals (from
+//      TALLYING on), each checked off only from what this browser verified;
 //   6. Behind the scenes: the staff pages.
 // Names and team names are untrusted text, rendered as text only.
 import { useMemo, useState } from 'react';
-import { ElectionIdSchema, listTiers, type ElectionDetail, type TierCounts } from '@vs/shared';
+import { ElectionIdSchema, listTiers, type ElectionDetail } from '@vs/shared';
 import { useApp } from '../app-context.js';
 import {
   Alert,
@@ -20,9 +22,15 @@ import {
   PageTitle,
   useTierDeployed,
 } from '../components.js';
+import { CheatingChecks } from '../components/CheatingChecks.js';
+import { CheatPanel } from '../components/CheatPanel.js';
+import { CountPanel } from '../components/CountPanel.js';
 import { MapView } from '../components/MapView.js';
 import { ProgressSteps } from '../components/ProgressSteps.js';
 import { PausedNote, SimJobView, SimStatusNotice } from '../components/SimJob.js';
+import { TotalsPanel } from '../components/TotalsPanel.js';
+import { electionSections } from '../lib/checks.js';
+import { manifestLabels, verifiedRecord } from '../lib/count.js';
 import {
   manifestCheckText,
   STATE_LABELS,
@@ -34,29 +42,29 @@ import {
 import {
   electionHeading,
   followerTally,
-  NEXT_PHASE_STEPS,
-  NEXT_PHASE_TEXT,
   registeredVotersLine,
   setupSteps,
   verifiedState,
 } from '../lib/elections.js';
-import { noDataColouring, turnoutColouring, turnoutCounts, type MapColouring } from '../lib/map.js';
+import { noDataColouring, turnoutColouring, turnoutCounts, withFlags } from '../lib/map.js';
 import { describeError } from '../lib/messages.js';
 import { fixedDelay } from '../lib/polling.js';
 import { electionStatusPath, MANAGE_SECTIONS, PAGE_PATHS, voteWizardPath } from '../lib/routes.js';
 import {
   actionsEnabled,
   closeConfirmText,
+  jobRunning,
   parseScale,
   SIM_ACTIONS,
   type SimAction,
 } from '../lib/sim.js';
 import { Link, useLocation } from '../router.js';
+import { useCountData } from '../use-count-data.js';
+import { useElectionChecks, type ElectionChecks } from '../use-election-checks.js';
 import { usePolling } from '../use-polling.js';
 import { useSimStatus } from '../use-sim-status.js';
 
 const DETAIL_POLL_MS = 5000;
-const MAP_POLL_MS = 10_000;
 
 export function ElectionWizardPage() {
   const { search } = useLocation();
@@ -122,7 +130,10 @@ function ElectionWizard({ electionId }: { electionId: string }) {
     () => (detail === null ? null : verifyFederalDetail(cfg, detail)),
     [cfg, detail],
   );
-  const facts = verification === null ? null : verifiedManifestFacts(verification);
+  const facts = useMemo(
+    () => (verification === null ? null : verifiedManifestFacts(verification)),
+    [verification],
+  );
   const simEntry = sim.status?.elections.find((e) => e.electionId === electionId) ?? null;
   const heading = electionHeading(facts, simEntry);
   const followers =
@@ -130,8 +141,32 @@ function ElectionWizard({ electionId }: { electionId: string }) {
   const steps = setupSteps(cfg, { detail, verification, followers });
   const state = verifiedState(verification);
   const job = sim.status?.job ?? null;
+  // Count and Simulate cheating show their own jobs in their sections.
   const jobHere =
-    job !== null && (job.electionId === electionId || job.state === 'running') ? job : null;
+    job !== null &&
+    (job.electionId === electionId || job.state === 'running') &&
+    !(job.electionId === electionId && (job.kind === 'count' || job.kind === 'cheat'))
+      ? job
+      : null;
+  const teams = facts?.teams ?? simEntry?.teams ?? [];
+  const checks = useElectionChecks(electionId, { state, year: heading.year });
+  const countData = useCountData(electionId, {
+    state,
+    verification,
+    teams: facts?.teams ?? [],
+  });
+  const sections = electionSections({
+    state,
+    simAvailable: sim.status !== null,
+    cheatAvailable: sim.status?.cheat.available ?? false,
+    jobRunning: jobRunning(sim.status),
+    cheatsDone: simEntry?.cheats.length ?? 0,
+    countStarted: verifiedRecord(verification, 5) !== null,
+  });
+  const labels =
+    verification?.manifest?.ok === true
+      ? manifestLabels(verification.manifest.manifest)
+      : new Map<string, string>();
 
   return (
     <>
@@ -187,25 +222,52 @@ function ElectionWizard({ electionId }: { electionId: string }) {
       />
 
       {state !== null && state !== 'DRAFT' && state !== 'KEY_CEREMONY' && (
-        <TurnoutMap electionId={electionId} live={state === 'OPEN'} />
+        <TurnoutMap checks={checks} />
       )}
 
-      <section className="panel" aria-labelledby="next-title">
-        <h2 id="next-title">After voting closes</h2>
-        <ul className="plain-list next-phase">
-          {NEXT_PHASE_STEPS.map((s) => (
-            <li key={s.id}>
-              <button type="button" disabled aria-describedby="next-phase-note">
-                {s.label}
-              </button>
-            </li>
-          ))}
-        </ul>
-        <p className="hint" id="next-phase-note">
-          {NEXT_PHASE_TEXT}: simulated cheating by a county, a state or a trustee, the count with
-          the trustees' decryption shares, and the totals.
-        </p>
-      </section>
+      {sections.checks.show && (
+        <CheatingChecks
+          flags={checks.flags}
+          alerts={checks.alerts}
+          unreachable={checks.unreachable}
+          paused={checks.paused}
+          year={heading.year}
+        />
+      )}
+
+      {sections.cheat.show && sim.client.available && (
+        <CheatPanel
+          sim={sim}
+          electionId={electionId}
+          teams={teams}
+          section={sections.cheat}
+          cheats={simEntry?.cheats ?? []}
+        />
+      )}
+
+      {sections.count.show && (
+        <CountPanel
+          sim={sim}
+          electionId={electionId}
+          state={state}
+          verification={verification}
+          data={countData}
+          section={sections.count}
+          labels={labels}
+          simCounted={simEntry?.count != null}
+        />
+      )}
+
+      {sections.totals.show && (
+        <TotalsPanel
+          rows={countData.rows}
+          teams={facts?.teams ?? []}
+          flags={checks.flags}
+          tiers={countData.tiers}
+          simSummary={simEntry?.count ?? null}
+          certified={state === 'CERTIFIED'}
+        />
+      )}
 
       <section className="panel" aria-labelledby="behind-title">
         <h2 id="behind-title">Behind the scenes</h2>
@@ -389,41 +451,27 @@ function SimSection({
   );
 }
 
-/** This election's turnout per county, from every tier's GET /counts?election= (counts only). */
-function TurnoutMap({ electionId, live }: { electionId: string; live: boolean }) {
-  const { api, cfg } = useApp();
-  const [colouring, setColouring] = useState<MapColouring>(() => noDataColouring('Turnout'));
-  const [unreachable, setUnreachable] = useState(0);
-  usePolling(
-    async (isCurrent) => {
-      const tierIds = listTiers(cfg).map((t) => t.id);
-      const results = await Promise.allSettled(tierIds.map((id) => api.tierCounts(id, electionId)));
-      const answers = new Map<string, TierCounts>();
-      results.forEach((r, i) => {
-        if (r.status === 'fulfilled') answers.set(tierIds[i] as string, r.value);
-      });
-      if (isCurrent()) {
-        setUnreachable(tierIds.length - answers.size);
-        setColouring(
-          answers.size === 0
-            ? noDataColouring('Turnout')
-            : turnoutColouring(turnoutCounts(cfg, answers)),
-        );
-      }
-      return { ok: answers.size > 0, running: false };
-    },
-    fixedDelay(live ? MAP_POLL_MS : MAP_POLL_MS * 3),
-    `${electionId}/${String(live)}`,
-  );
+/**
+ * This election's turnout per county, from every tier's GET /counts?election= (counts only), with
+ * the cheating flags' red outlines (use-election-checks polls both).
+ */
+function TurnoutMap({ checks }: { checks: ElectionChecks }) {
+  const { cfg } = useApp();
+  const colouring =
+    checks.counts.size === 0
+      ? noDataColouring('Turnout')
+      : withFlags(turnoutColouring(turnoutCounts(cfg, checks.counts)), checks.flags ?? [], cfg);
   return (
     <section aria-labelledby="map-title" className="panel">
       <h2 id="map-title">Turnout</h2>
       <p className="hint">
         Each county is coloured by its turnout in this election: ballots cast (as the county counts
         them) divided by voters registered for the election's year (as the state's registry counts
-        them). How many chose each team stays sealed until the votes are counted.
-        {unreachable > 0 && ` ${unreachable} servers did not answer.`}
+        them). How many chose each team stays sealed until the votes are counted. A red dashed
+        outline marks a county flagged for cheating (see Cheating checks).
+        {checks.unreachable > 0 && ` ${checks.unreachable} servers did not answer.`}
       </p>
+      <PausedNote paused={checks.paused} />
       <MapView colouring={colouring} caption="Turnout per county" />
     </section>
   );

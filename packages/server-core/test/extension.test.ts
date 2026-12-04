@@ -208,7 +208,7 @@ describe(
         await handle.close();
       }
       assert.deepEqual(events, [
-        'hook:pine:8', // the common migrations 0001-0008
+        'hook:pine:9', // the common migrations 0001-0009
         'factory:a',
         'factory:b',
         'register:a',

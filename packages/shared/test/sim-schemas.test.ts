@@ -85,6 +85,9 @@ describe('constants', () => {
       '/sim/check-in',
       '/sim/recovery-check-in',
       '/sim/next-year',
+      '/sim/status/v6',
+      '/sim/count',
+      '/sim/cheat',
     ]);
     assert.equal(SIM_GRANTS_TOTAL, 500);
     assert.equal(SIM_PUBLIC_KEPT_ELECTIONS, 5);

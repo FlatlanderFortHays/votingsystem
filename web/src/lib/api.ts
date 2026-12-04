@@ -1,10 +1,14 @@
 // Typed client for the county routes of spec §9.1 and §9.2 and the Phase 3 election routes (federal
-// lifecycle and every tier's election status). Every response is validated with the shared zod
-// schema; every non-2xx becomes an ApiError. Nothing here logs request or response data.
+// lifecycle and every tier's election status). Phase 5b: the count (federal's count view, start
+// the count, the trustees' decryption shares, certify), every tier's results, its reconcile summary
+// and its alerts. Every response is validated with the shared zod schema; every non-2xx becomes an
+// ApiError. Nothing here logs request or response data.
 import {
+  AlertListSchema,
   ApplicationCreatedSchema,
   ApplicationRegistrationViewSchema,
   ApplicationStatusViewSchema,
+  CountViewSchema,
   DemoYearStatusSchema,
   ElectionDetailSchema,
   ElectionListSchema,
@@ -14,17 +18,21 @@ import {
   PasskeyListSchema,
   PasskeyRegisterOptionsResponseSchema,
   PasskeyRegisterVerifyResponseSchema,
+  ReconcileSummarySchema,
   RegistrarActionResponseSchema,
   RegistrarQueueSchema,
   SessionViewSchema,
   TierCountsSchema,
   TierElectionStatusSchema,
+  TierResultsSchema,
   VoterRegistrationsViewSchema,
   VoterRegistrationViewSchema,
+  type AlertList,
   type ApplicationCreated,
   type ApplicationRegistrationView,
   type ApplicationStatusView,
   type AuthenticationResponseJson,
+  type CountView,
   type CreateElectionRequestInput,
   type DemoYearStatus,
   type ElectionDetail,
@@ -38,6 +46,7 @@ import {
   type PasskeyList,
   type PasskeyRegisterOptionsResponse,
   type PasskeyRegisterVerifyResponse,
+  type ReconcileSummary,
   type RegistrarActionResponse,
   type RegistrarQueue,
   type RegistrarRejectReason,
@@ -45,7 +54,9 @@ import {
   type SessionView,
   type TierCounts,
   type TierElectionStatus,
+  type TierResults,
   type TrusteePublicKeyWire,
+  type TrusteeSharesFile,
   type VoterRegistrationsView,
   type VoterRegistrationView,
 } from '@vs/shared';
@@ -473,6 +484,89 @@ export function createApiClient(options: ApiClientOptions) {
     tierCounts(tierId: string, electionId?: string): Promise<TierCounts> {
       const query = electionId === undefined ? '' : `?election=${id(electionId)}`;
       return county(tierId, `/counts${query}`, { method: 'GET' }, TierCountsSchema);
+    },
+
+    // ---- the count (Phase 5b) ----
+    /** GET federal /elections/:id/count: the signed count basis, the shares, the refused uploads. */
+    countView(electionId: string): Promise<CountView> {
+      return county(
+        FEDERAL,
+        `/elections/${id(electionId)}/count`,
+        { method: 'GET' },
+        CountViewSchema,
+      );
+    },
+    /** POST /elections/:id/start-count { confirm: true } (admin; CLOSED -> TALLYING). */
+    startCount(token: string, electionId: string): Promise<CountView> {
+      return county(
+        FEDERAL,
+        `/elections/${id(electionId)}/start-count`,
+        { method: 'POST', body: { confirm: true }, token },
+        CountViewSchema,
+      );
+    },
+    /**
+     * POST /elections/:id/shares: one trustee's .shares.json (admin). Only the known fields are
+     * copied, so nothing else from the file is ever sent.
+     */
+    uploadShares(token: string, electionId: string, file: TrusteeSharesFile): Promise<CountView> {
+      const body: Record<string, unknown> = {
+        format: file.format,
+        electionId: file.electionId,
+        trusteeId: file.trusteeId,
+        basisHash: file.basisHash,
+        shares: file.shares.map((s) => ({
+          trusteeId: s.trusteeId,
+          countyId: s.countyId,
+          contestId: s.contestId,
+          optionId: s.optionId,
+          share: s.share,
+          proof: { ...s.proof },
+        })),
+        createdAt: file.createdAt,
+      };
+      return county(
+        FEDERAL,
+        `/elections/${id(electionId)}/shares`,
+        { method: 'POST', body, token },
+        CountViewSchema,
+      );
+    },
+    /** POST /elections/:id/certify { confirm: true } (admin; TALLYING -> CERTIFIED). */
+    certify(token: string, electionId: string): Promise<ElectionDetail> {
+      return county(
+        FEDERAL,
+        `/elections/${id(electionId)}/certify`,
+        { method: 'POST', body: { confirm: true }, token },
+        ElectionDetailSchema,
+      );
+    },
+    /** GET /results?election=: this tier's signed per-county results (verify them in the browser). */
+    tierResults(tierId: string, electionId: string): Promise<TierResults> {
+      return county(
+        tierId,
+        `/results?election=${id(electionId)}`,
+        { method: 'GET' },
+        TierResultsSchema,
+      );
+    },
+    /** GET /reconcile/summary?election=: this tier's snapshot and roster size per county. */
+    reconcileSummary(tierId: string, electionId: string): Promise<ReconcileSummary> {
+      return county(
+        tierId,
+        `/reconcile/summary?election=${id(electionId)}`,
+        { method: 'GET' },
+        ReconcileSummarySchema,
+      );
+    },
+    /** GET /alerts?election=&county=&limit=500: this tier's reconciler alerts for one county. */
+    tierAlerts(tierId: string, electionId: string, countyId: string): Promise<AlertList> {
+      return county(
+        tierId,
+        `/alerts?election=${id(electionId)}&county=${id(countyId)}&limit=500`,
+        { method: 'GET' },
+        AlertListSchema,
+      );
     },
   };
 }

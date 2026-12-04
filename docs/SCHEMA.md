@@ -21,8 +21,8 @@ shares, database passwords) are never in this repository.
 - **Least privilege.** The app role gets only the privileges listed under each table. Where it may
   `UPDATE`, it is usually limited to named columns (the "App role may change" column). It cannot
   create, alter or drop anything, or switch off a trigger.
-- **Append-only history.** Triggers refuse every `UPDATE`, `DELETE` and `TRUNCATE` on 14 tables (SQLSTATE `VS001`):
-  `board_entries`, `ballots`, `election_records`, `election_manifests`, `spoiled_ballots`, `demo_year_records`, `application_events`, `registry_events`, `fingerprint_flags`, `election_trustee_keys`, `election_admin_actions`, `election_ballot_options`, `election_ballot_labels`, `demo_year_actions`.
+- **Append-only history.** Triggers refuse every `UPDATE`, `DELETE` and `TRUNCATE` on 17 tables (SQLSTATE `VS001`):
+  `board_entries`, `ballots`, `election_records`, `election_manifests`, `spoiled_ballots`, `demo_year_records`, `count_basis`, `decryption_shares`, `results`, `application_events`, `registry_events`, `fingerprint_flags`, `election_trustee_keys`, `election_admin_actions`, `election_ballot_options`, `election_ballot_labels`, `demo_year_actions`.
 - **The database checks the chains itself.** A board entry must extend the hash chain (`VS002`),
   and an election step must follow the one before it (`VS003`).
 - **No usable secrets at rest.** Enrollment codes, session tokens and application status tokens
@@ -62,6 +62,9 @@ can be recomputed, and the three tiers compare their copies (THREAT_MODEL S03).
 | [`roster_keys`](#roster_keys) | yes | yes | yes | The roster (DESIGN §10.1): the public key of each voting passkey under its anonymous alias, per election and county, at all three tiers that hold the county. |
 | [`spoiled_ballots`](#spoiled_ballots) | yes | yes | yes | Tracking codes of ballots the voter audited (spoiled) instead of casting (DESIGN §8.5), with their board entry. |
 | [`demo_year_records`](#demo_year_records) | yes | yes | yes | Federal's signed records that move the demo to a later year (Start next year, Phase 5a), at every tier, each with this tier's `demo_year` board entry. |
+| [`count_basis`](#count_basis) | yes | yes | yes | Federal's signed count basis for an election (Phase 5b, DESIGN §12): for each county what federal saw at the county, its state and itself, the two-of-three outcome and the agreed sealed totals. |
+| [`decryption_shares`](#decryption_shares) | yes | yes | yes | The trustees' decryption shares (one per trustee, county, contest and option) this tier verified, each with its Chaum–Pedersen proof (DESIGN §8.6). |
+| [`results`](#results) | yes | yes | yes | This tier's result per county (Phase 5b): counted (the decrypted counts of the agreed totals, when this tier's own totals equal them), disputed (they differ; no numbers) or withheld. |
 | [`applications`](#applications) | yes |  |  | Voter registration applications. |
 | [`application_events`](#application_events) | yes |  |  | The county's audit trail: every application status change and every registrar action on a voter's credentials (enrollment code issued, passkey recovery), with the registrar's id. |
 | [`sync_cursors`](#sync_cursors) | yes | yes |  | How far this tier has read a peer's event feed: a county reads its state's `registry_events`, a state reads federal's `fingerprint_flags`. |
@@ -348,7 +351,7 @@ What protects it:
 - Holds no personal data: aliases and ids, never names.
 - The database refuses an entry that does not extend the chain (`VS002`), even if the application's lock were bypassed.
 - Anyone can recompute every hash and signature (`verifyChain`), so an edit made by someone with full database access is still detected (THREAT_MODEL S03).
-- Twelve entry types (a CHECK); `demo_year` (Phase 5a) carries federal's signed "Start next year" record word for word.
+- Thirteen entry types (a CHECK); `demo_year` (Phase 5a) carries federal's signed "Start next year" record word for word, and `count_basis` (Phase 5b) federal's signed count basis.
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -365,7 +368,7 @@ Constraints:
 - `board_entries_pkey`: `PRIMARY KEY (seq)`
 - `board_entries_entry_hash_key`: `UNIQUE (entry_hash)`
 - `board_entries_entry_hash_check`: `CHECK (octet_length(entry_hash) = 32)`
-- `board_entries_entry_type_check`: `CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text, 'demo_year'::text]))`
+- `board_entries_entry_type_check`: `CHECK (entry_type = ANY (ARRAY['manifest'::text, 'state_change'::text, 'roster_entry'::text, 'credential_enroll'::text, 'credential_revoke'::text, 'ballot_cast'::text, 'ballot_spoiled'::text, 'alert'::text, 'decryption_share'::text, 'result'::text, 'alias_links_deleted'::text, 'demo_year'::text, 'count_basis'::text]))`
 - `board_entries_prev_hash_check`: `CHECK (octet_length(prev_hash) = 32)`
 - `board_entries_seq_check`: `CHECK (seq >= 1)`
 - `board_entries_sig_check`: `CHECK (octet_length(sig) = 64)`
@@ -1038,6 +1041,136 @@ Privileges:
 
 - `GRANT SELECT, INSERT ON demo_year_records TO vote_app`
 
+### `count_basis`
+
+Federal's signed count basis for an election (Phase 5b, DESIGN §12): for each county what federal saw at the county, its state and itself, the two-of-three outcome and the agreed sealed totals. Federal stores the one it signed; every state and county stores it only after re-checking it against its own snapshot and federal's, with its re-check in `checks`.
+
+**Where:** every tier. **Append-only:** yes, enforced by triggers (`VS001`).
+
+What protects it:
+
+- Stored by a state or county only after the signature is verified against the pinned federal key.
+- A different signed basis for the same election later is logged as equivocation, never stored.
+- Append-only (`VS001`).
+- Holds sealed totals and digests, no personal data.
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `election_id` | `text` | yes |  |  |
+| `basis` | `jsonb` | yes |  |  |
+| `basis_hash` | `bytea` | yes |  |  |
+| `signature` | `bytea` | yes |  |  |
+| `checks` | `jsonb` | yes |  |  |
+| `board_seq` | `bigint` | yes |  |  |
+| `stored_at` | `timestamp with time zone` | yes |  |  |
+
+Constraints:
+
+- `count_basis_pkey`: `PRIMARY KEY (election_id)`
+- `count_basis_basis_hash_key`: `UNIQUE (basis_hash)`
+- `count_basis_board_seq_key`: `UNIQUE (board_seq)`
+- `count_basis_board_seq_fkey`: `FOREIGN KEY (board_seq) REFERENCES board_entries(seq)`
+- `count_basis_election_id_fkey`: `FOREIGN KEY (election_id) REFERENCES election_state(election_id)`
+- `count_basis_basis_hash_check`: `CHECK (octet_length(basis_hash) = 32)`
+- `count_basis_check`: `CHECK ((basis ->> 'format'::text) = 'vs-count-basis/v1'::text AND (basis ->> 'electionId'::text) = election_id)`
+- `count_basis_checks_check`: `CHECK (jsonb_typeof(checks) = 'array'::text)`
+- `count_basis_signature_check`: `CHECK (octet_length(signature) = 64)`
+
+Triggers:
+
+- `CREATE TRIGGER count_basis_append_only BEFORE DELETE OR UPDATE ON count_basis FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER count_basis_no_truncate BEFORE TRUNCATE ON count_basis FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT ON count_basis TO vote_app`
+
+### `decryption_shares`
+
+The trustees' decryption shares (one per trustee, county, contest and option) this tier verified, each with its Chaum–Pedersen proof (DESIGN §8.6).
+
+**Where:** every tier. **Append-only:** yes, enforced by triggers (`VS001`).
+
+What protects it:
+
+- Every proof is verified by this tier before it is stored (federal at upload, every state and county again when it pulls them).
+- A trustee's set is stored all or nothing.
+- Public data: a share alone reveals nothing.
+- Append-only (`VS001`).
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `election_id` | `text` | yes |  |  |
+| `trustee_id` | `text` | yes |  |  |
+| `county_id` | `text` | yes |  |  |
+| `contest_id` | `text` | yes |  |  |
+| `option_id` | `text` | yes |  |  |
+| `share` | `bytea` | yes |  |  |
+| `proof` | `jsonb` | yes |  |  |
+| `board_seq` | `bigint` | yes |  |  |
+| `stored_at` | `timestamp with time zone` | yes |  |  |
+
+Constraints:
+
+- `decryption_shares_pkey`: `PRIMARY KEY (election_id, trustee_id, county_id, contest_id, option_id)`
+- `decryption_shares_board_seq_fkey`: `FOREIGN KEY (board_seq) REFERENCES board_entries(seq)`
+- `decryption_shares_election_id_fkey`: `FOREIGN KEY (election_id) REFERENCES count_basis(election_id)`
+- `decryption_shares_contest_id_check`: `CHECK (contest_id ~ '^[a-z0-9][a-z0-9-]{0,47}$'::text)`
+- `decryption_shares_county_id_check`: `CHECK (county_id ~ '^[a-z][a-z0-9-]{0,31}$'::text)`
+- `decryption_shares_option_id_check`: `CHECK (option_id ~ '^[a-z0-9][a-z0-9-]{0,47}$'::text)`
+- `decryption_shares_proof_check`: `CHECK (jsonb_typeof(proof) = 'object'::text)`
+- `decryption_shares_share_check`: `CHECK (octet_length(share) = 32)`
+- `decryption_shares_trustee_id_check`: `CHECK (trustee_id ~ '^[a-z][a-z0-9-]{0,31}$'::text)`
+
+Triggers:
+
+- `CREATE TRIGGER decryption_shares_append_only BEFORE DELETE OR UPDATE ON decryption_shares FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER decryption_shares_no_truncate BEFORE TRUNCATE ON decryption_shares FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT ON decryption_shares TO vote_app`
+
+### `results`
+
+This tier's result per county (Phase 5b): counted (the decrypted counts of the agreed totals, when this tier's own totals equal them), disputed (they differ; no numbers) or withheld.
+
+**Where:** every tier. **Append-only:** yes, enforced by triggers (`VS001`).
+
+What protects it:
+
+- Each row is a signed `result` board entry anyone can verify against the tier's key.
+- Only per-county totals are ever decrypted, never a ballot.
+- Append-only (`VS001`).
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `election_id` | `text` | yes |  |  |
+| `county_id` | `text` | yes |  |  |
+| `status` | `text` | yes |  |  |
+| `body` | `jsonb` | yes |  |  |
+| `board_seq` | `bigint` | yes |  |  |
+| `stored_at` | `timestamp with time zone` | yes |  |  |
+
+Constraints:
+
+- `results_pkey`: `PRIMARY KEY (election_id, county_id)`
+- `results_board_seq_key`: `UNIQUE (board_seq)`
+- `results_board_seq_fkey`: `FOREIGN KEY (board_seq) REFERENCES board_entries(seq)`
+- `results_election_id_fkey`: `FOREIGN KEY (election_id) REFERENCES count_basis(election_id)`
+- `results_check`: `CHECK ((body ->> 'electionId'::text) = election_id AND (body ->> 'countyId'::text) = county_id AND (body ->> 'status'::text) = status AND (body ->> 'format'::text) = 'vs-result/v1'::text)`
+- `results_county_id_check`: `CHECK (county_id ~ '^[a-z][a-z0-9-]{0,31}$'::text)`
+- `results_status_check`: `CHECK (status = ANY (ARRAY['counted'::text, 'disputed'::text, 'withheld'::text]))`
+
+Triggers:
+
+- `CREATE TRIGGER results_append_only BEFORE DELETE OR UPDATE ON results FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER results_no_truncate BEFORE TRUNCATE ON results FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT ON results TO vote_app`
+
 ### `applications`
 
 Voter registration applications. This is where personal data lives: name, date of birth, address, licence number and last four SSN digits (all fictional in this project). Registration is per year (`registration_year`, Phase 5a): a voter applies again every year, and a renewal links the new year's row to the same account (principal) and passkeys, so one account holds at most one application per year.
@@ -1531,6 +1664,7 @@ Federal's audit trail: every election admin action with the admin's id.
 What protects it:
 
 - Every admin power leaves an attributable row, like registrar actions do.
+- Phase 5b adds the count's actions: start_count, shares, certify, and shares_refused for a refused (false) decryption share upload, so even a refused attempt leaves an attributable row (THREAT_MODEL S16).
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -1546,7 +1680,7 @@ Constraints:
 - `election_admin_actions_pkey`: `PRIMARY KEY (id)`
 - `election_admin_actions_election_id_fkey`: `FOREIGN KEY (election_id) REFERENCES election_state(election_id)`
 - `election_admin_actions_principal_id_fkey`: `FOREIGN KEY (principal_id) REFERENCES principals(id)`
-- `election_admin_actions_action_check`: `CHECK (action = ANY (ARRAY['create'::text, 'start_ceremony'::text, 'trustee_key'::text, 'finalize'::text, 'open'::text, 'close'::text]))`
+- `election_admin_actions_action_check`: `CHECK (action = ANY (ARRAY['create'::text, 'start_ceremony'::text, 'trustee_key'::text, 'finalize'::text, 'open'::text, 'close'::text, 'start_count'::text, 'shares'::text, 'shares_refused'::text, 'certify'::text]))`
 
 Indexes:
 

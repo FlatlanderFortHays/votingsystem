@@ -9,6 +9,7 @@ import {
   selectActiveRefs,
   sha256,
   sortBallotRefs,
+  totalsJsonHash,
   totalsToJson,
   utf8Encode,
   type BallotRef,
@@ -120,6 +121,23 @@ describe('totals hash', () => {
     for (let seed = 1; seed <= 5; seed++) {
       assert.equal(bytesToHex(computeTotalsHash(E, C, shuffled(ROWS, seed))), TOTALS);
     }
+  });
+
+  test('totalsJsonHash of totalsToJson equals computeTotalsHash (Phase 5b)', () => {
+    assert.equal(bytesToHex(totalsJsonHash(totalsToJson(E, C, ROWS))), TOTALS);
+    assert.equal(
+      bytesToHex(totalsJsonHash(totalsToJson(E, C, []))),
+      bytesToHex(computeTotalsHash(E, C, [])),
+    );
+    // A JSON round trip (as the count basis carries it) hashes the same.
+    const json = JSON.parse(JSON.stringify(totalsToJson(E, C, ROWS))) as ReturnType<
+      typeof totalsToJson
+    >;
+    assert.equal(bytesToHex(totalsJsonHash(json)), TOTALS);
+    // Any change to the JSON changes the hash.
+    const other = structuredClone(json);
+    (other.contests[0]?.options[0] as { ballotCount: number }).ballotCount = 3;
+    assert.notEqual(bytesToHex(totalsJsonHash(other)), TOTALS);
   });
 
   test('duplicate row and bad lengths throw', () => {

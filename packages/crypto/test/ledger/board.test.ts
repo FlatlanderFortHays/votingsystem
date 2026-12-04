@@ -15,6 +15,7 @@ import {
   sha256,
   signEntryHash,
   utf8Encode,
+  verifyBoardEntry,
   verifyChainSegment,
   verifyEntrySignature,
   type BoardEntryType,
@@ -81,13 +82,71 @@ describe('entry hash vectors', () => {
 
   test('entry types match the shared schema', () => {
     assert.deepEqual([...BOARD_ENTRY_TYPES], BoardEntryTypeSchema.options);
-    assert.equal(BOARD_ENTRY_TYPES.length, 12);
+    assert.equal(BOARD_ENTRY_TYPES.length, 13);
     assert.equal(BOARD_ENTRY_TYPES[10], 'alias_links_deleted');
     assert.equal(BOARD_ENTRY_TYPES[11], 'demo_year'); // Phase 5a
+    assert.equal(BOARD_ENTRY_TYPES[12], 'count_basis'); // Phase 5b
     assert.equal(isBoardEntryType('demo_year'), true);
+    assert.equal(isBoardEntryType('count_basis'), true);
     assert.equal(isBoardEntryType('ballot_cast'), true);
     assert.equal(isBoardEntryType('alias_links_deleted'), true);
     assert.equal(isBoardEntryType('ballot'), false);
+  });
+});
+
+describe('verifyBoardEntry (one served entry, b64u fields)', () => {
+  const key = ed25519Keygen();
+  const publicKey = bytesToB64u(key.publicKey);
+  const entry = (entryType: string, body: unknown, seq = 7) => {
+    const prevHash = sha256(utf8Encode('previous entry'));
+    const entryHash = computeEntryHash({
+      prevHash,
+      seq,
+      entryType: entryType as BoardEntryType,
+      body,
+    });
+    return {
+      seq,
+      prevHash: bytesToB64u(prevHash),
+      entryType,
+      body,
+      entryHash: bytesToB64u(entryHash),
+      sig: bytesToB64u(signEntryHash(entryHash, key.secretKey)),
+    };
+  };
+  const body = { electionId: 'demo-2026', countyId: 'pine', status: 'counted' };
+
+  test('ok', () => {
+    assert.equal(verifyBoardEntry(entry('result', body), publicKey), true);
+  });
+
+  test('tampered body, seq, prevHash or type -> false', () => {
+    const e = entry('result', body);
+    assert.equal(
+      verifyBoardEntry({ ...e, body: { ...body, status: 'disputed' } }, publicKey),
+      false,
+    );
+    assert.equal(verifyBoardEntry({ ...e, seq: 8 }, publicKey), false);
+    assert.equal(verifyBoardEntry({ ...e, prevHash: bytesToB64u(GENESIS_HASH) }, publicKey), false);
+    assert.equal(verifyBoardEntry({ ...e, entryType: 'decryption_share' }, publicKey), false);
+  });
+
+  test('another key, a bad signature or a bad encoding -> false', () => {
+    const e = entry('result', body);
+    assert.equal(verifyBoardEntry(e, bytesToB64u(ed25519Keygen().publicKey)), false);
+    assert.equal(verifyBoardEntry({ ...e, sig: 'A'.repeat(86) }, publicKey), false);
+    assert.equal(verifyBoardEntry({ ...e, sig: 'not base64url!' }, publicKey), false);
+    assert.equal(verifyBoardEntry(e, 'short'), false);
+  });
+
+  test('unknown entry type or a non-canonical body -> false, never throws', () => {
+    const e = entry('result', body);
+    assert.equal(verifyBoardEntry({ ...e, entryType: 'ballot' }, publicKey), false);
+    assert.equal(verifyBoardEntry({ ...e, body: { x: 1.5 } }, publicKey), false);
+    assert.equal(
+      verifyBoardEntry(null as unknown as Parameters<typeof verifyBoardEntry>[0], publicKey),
+      false,
+    );
   });
 });
 

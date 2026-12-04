@@ -5,7 +5,8 @@
 // job shows as the old 'randomize' kind with the old result; a register result loses its per-year
 // fields; a next_year job shows as `job: null`; the job view loses `electionId`; the limits keep
 // exactly the v4 keys; `election` and `voting` describe the newest simulator election. The key
-// order of both documents is the 0e245c0 one.
+// order of both documents is the 0e245c0 one. Phase 5b: the v5 inputs are built through
+// toStatusV5 from the v6 status (v5 is itself frozen; status-v5.test.ts covers that projection).
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -15,12 +16,19 @@ import {
   SimStatusSchema,
   SimStatusV3Schema,
   SimStatusV5Schema,
+  SimStatusV6Schema,
   type SimJobKindV5,
   type SimJobResultV5,
   type SimJobViewV5,
   type SimStatusV5,
 } from '@vs/shared';
-import { toJobViewV4, toStatusV3, toStatusV4, type SimIndexEntry } from '../src/index.js';
+import {
+  toJobViewV4,
+  toStatusV3,
+  toStatusV4,
+  toStatusV5,
+  type SimIndexEntry,
+} from '../src/index.js';
 import { publicRequest, simRequest, startTestSim, type TestSim } from './helpers.js';
 
 const AT = '2026-12-02T10:00:00.000Z';
@@ -136,10 +144,10 @@ describe('toStatusV4 (the frozen v4 document from v5)', () => {
     await pub?.close();
   });
 
-  const bases = (): SimStatusV5[] => [
-    SimStatusV5Schema.parse(local.sim.statusV5()),
-    SimStatusV5Schema.parse(pub.sim.statusV5()),
-  ];
+  const bases = (): SimStatusV5[] =>
+    [local, pub].map((t) =>
+      SimStatusV5Schema.parse(toStatusV5(SimStatusV6Schema.parse(t.sim.statusV6()))),
+    );
 
   it('every v5 job kind and state projects onto valid v4 and v3 documents', () => {
     for (const base of bases()) {

@@ -11,6 +11,9 @@
 // /sim/elections counts with Randomize; Start next year is 2 per hour per client and 4 per hour in
 // total (counted only when the job starts); the DMV check-in (30 per 10 minutes) and the recovery
 // check-in (10 per 10 minutes) count every attempt; the multiplier scales the per-client ones only.
+// Phase 5b: GET /sim/status/v6 shares the status limit too; v5 is frozen (its limits keep only the
+// v5 keys), and v6 adds Count and Simulate cheating (4 per hour per client, 12 per hour in total
+// each; their counting is tested in count.test.ts and cheat.test.ts) with the cheat bounds.
 // No tier is reachable: jobs fail fast, which is all the limits need.
 import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
@@ -24,6 +27,7 @@ import {
   SimStatusSchema,
   SimStatusV3Schema,
   SimStatusV5Schema,
+  SimStatusV6Schema,
 } from '@vs/shared';
 import { SIM_BODY_LIMIT } from '../src/index.js';
 import {
@@ -313,13 +317,36 @@ describe('public simulator gate', () => {
       recoveryPerClient: _r,
       nextYearPerClient: _n,
       nextYearGlobal: _g,
+      countPerClient: _cp4,
+      countGlobal: _cg4,
+      cheatPerClient: _hp4,
+      cheatGlobal: _hg4,
       ...v4Rates
     } = SIM_PUBLIC_LIMITS;
     assert.deepEqual(status.limits, { ...v4Rates, grantsTotal: 500, keptElections: 5 });
     const v5 = SimStatusV5Schema.parse(
       (await publicRequest(t, { path: '/sim/status/v5', client: 77 })).json(),
     );
-    assert.deepEqual(v5.limits, { ...SIM_PUBLIC_LIMITS, grantsTotal: 500, keptElections: 5 });
+    // The frozen v5 document: Phase 5b's four rates are only in v6.
+    const {
+      countPerClient: _cp,
+      countGlobal: _cg,
+      cheatPerClient: _hp,
+      cheatGlobal: _hg,
+      ...v5Rates
+    } = SIM_PUBLIC_LIMITS;
+    assert.deepEqual(v5.limits, { ...v5Rates, grantsTotal: 500, keptElections: 5 });
+    const v6 = SimStatusV6Schema.parse(
+      (await publicRequest(t, { path: '/sim/status/v6', client: 77 })).json(),
+    );
+    assert.deepEqual(v6.limits, {
+      ...SIM_PUBLIC_LIMITS,
+      grantsTotal: 500,
+      keptElections: 5,
+      cheatsPerElection: 10,
+      cheatMaxBallots: 50,
+    });
+    assert.deepEqual(v6.cheat, { available: false });
     assert.equal(status.access.available, false);
     assert.equal(status.codesWaiting, 0);
     assert.equal(status.autoApprove.state, 'off');
@@ -436,9 +463,26 @@ describe('public simulator limits', () => {
           SIM_PUBLIC_LIMITS.nextYearGlobal,
         ],
       );
+      const v6 = SimStatusV6Schema.parse(
+        (await publicRequest(t, { path: '/sim/status/v6', client: 5 })).json(),
+      );
+      assert.deepEqual(
+        [
+          v6.limits?.countPerClient,
+          v6.limits?.countGlobal,
+          v6.limits?.cheatPerClient,
+          v6.limits?.cheatGlobal,
+        ],
+        [
+          { max: 12, windowS: 3600 },
+          SIM_PUBLIC_LIMITS.countGlobal,
+          { max: 12, windowS: 3600 },
+          SIM_PUBLIC_LIMITS.cheatGlobal,
+        ],
+      );
       // Enforced too: one NAT address of a class gets three times the status polls.
-      // (two already used: the v4 and v5 reads above)
-      for (let i = 2; i < 3 * SIM_PUBLIC_LIMITS.statusPerClient.max; i++) {
+      // (three already used: the v4, v5 and v6 reads above)
+      for (let i = 3; i < 3 * SIM_PUBLIC_LIMITS.statusPerClient.max; i++) {
         const res = await publicRequest(t, { path: '/sim/status', client: 5 });
         if (res.statusCode !== 200) assert.fail(`request ${i}: ${res.statusCode}`);
       }
@@ -671,16 +715,17 @@ describe('public simulator limits', () => {
     });
   }
 
-  it('GET /sim/status/v5 shares the status limit with v3 and v4', async () => {
+  it('GET /sim/status/v5 and /v6 share the status limit with v3 and v4', async () => {
     const t = await startTestSim({ mode: 'public', now: () => NOW });
+    const paths = ['/sim/status', '/sim/status/v4', '/sim/status/v5', '/sim/status/v6'];
     try {
       const n = SIM_PUBLIC_LIMITS.statusPerClient.max;
       for (let i = 0; i < n; i++) {
-        const path = ['/sim/status', '/sim/status/v4', '/sim/status/v5'][i % 3] as string;
+        const path = paths[i % 4] as string;
         const res = await publicRequest(t, { path, client: 9 });
         if (res.statusCode !== 200) assert.fail(`request ${i}: ${res.statusCode}`);
       }
-      for (const path of ['/sim/status', '/sim/status/v4', '/sim/status/v5']) {
+      for (const path of paths) {
         expectError(await publicRequest(t, { path, client: 9 }), 429, 'rate_limited', path);
       }
     } finally {

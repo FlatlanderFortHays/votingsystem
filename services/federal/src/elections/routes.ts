@@ -1,5 +1,6 @@
 // Federal's election routes (DESIGN 14; spec 9.2): public reads anyone (followers, the website,
-// trustees) verifies against the pinned federal key, and admin-only lifecycle actions. Admin routes
+// trustees) verifies against the pinned federal key, and admin-only lifecycle actions; Phase 5b adds
+// the count's routes (count.ts). Admin routes
 // check the session first, then the params, then the body; POST /elections checks its per-client
 // create rate limit (and, for visitors of the public site, one bucket all of them share) before all
 // of that (hosting spec 3.5).
@@ -14,9 +15,11 @@ import {
   RATE_LIMITS,
   VISITOR_TOTAL_LIMITS,
   withTransaction,
+  type PeerClient,
   type SessionInfo,
   type TierContext,
 } from '@vs/server-core';
+import type { CountExtension } from '@vs/server-core/count';
 import {
   CloseElectionRequestSchema,
   CreateElectionRequestSchema,
@@ -35,6 +38,7 @@ import {
   startKeyCeremony,
   uploadTrusteeKey,
 } from './actions.js';
+import { registerCountRoutes } from './count.js';
 import { listElectionSummaries, readElectionDetail } from './views.js';
 import type { ElectionAdminAuth } from '../extension.js';
 
@@ -45,6 +49,7 @@ export function registerElectionRoutes(
   app: FastifyInstance,
   ctx: TierContext,
   auth: ElectionAdminAuth,
+  count: { count: CountExtension; peers: PeerClient },
 ): void {
   const admin = (request: FastifyRequest): Promise<SessionInfo> =>
     auth.requireSession(request, ['admin']);
@@ -121,4 +126,7 @@ export function registerElectionRoutes(
     parseOrBadRequest(CloseElectionRequestSchema, request.body);
     return detailOf(await closeElection(ctx, session, electionId));
   });
+
+  // Phase 5b: the count (start-count, shares, certify, the public count view).
+  registerCountRoutes(app, ctx, { admin, count: count.count, peers: count.peers, detailOf });
 }

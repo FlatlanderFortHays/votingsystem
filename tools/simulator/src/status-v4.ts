@@ -7,6 +7,8 @@
 // `election` and `voting` fields describe the newest simulator election. The 202 answers of
 // POST /sim/randomize, /sim/register, /sim/vote and /sim/close are toJobViewV4 of the started job.
 // Key order follows the v4 document. The frozen v3 document is toStatusV3(toStatusV4(v5)).
+// Phase 5b: v5 is itself a frozen projection of v6 (status-v5.ts toStatusV5), so the chain is
+// v6 -> v5 -> v4 -> v3; a count or cheat job is already `job: null` in v5.
 import {
   SIM_STATUS_FORMAT,
   type SimJobResult,

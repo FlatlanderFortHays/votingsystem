@@ -10,6 +10,7 @@ export const SIG_TAGS = {
   request: 'vs/sig/request/v1',
   electionState: 'vs/sig/election-state/v1',
   demoYear: 'vs/sig/demo-year/v1', // Phase 5a: federal's "Start next year" record
+  countBasis: 'vs/sig/count-basis/v1', // Phase 5b: federal's count basis
 } as const;
 export type SigTag = (typeof SIG_TAGS)[keyof typeof SIG_TAGS];
 

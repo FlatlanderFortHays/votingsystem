@@ -39,7 +39,8 @@ home page shows them as two cards with a short "How it works":
     with the receipt or the tracking code, no sign-in needed, or change your vote: only your
     newest ballot counts.
 - **Simulated elections**, where every election is run by the simulator:
-  - the list of elections (name, year, teams, status, turnout) with the current **demo year** and
+  - the list of elections (name, year, teams, status, turnout and, once certified, the winner
+    federal reports, checked in your browser) with the current **demo year** and
     **Start next year**, which moves the whole shared demo forward one year: open elections
     close, and everyone registers again for the new year;
   - **New election**: a pre-filled form you can edit (the election's name, the team names, an
@@ -48,15 +49,27 @@ home page shows them as two cards with a short "How it works":
   - each election's page: its setup steps checked off as your browser verifies them (the four
     trustees' keys and proofs, the signed manifest, every state and county following, voting
     open), Simulate registration, Simulate voting, **Vote yourself**, this election's turnout map
-    and Close voting (after a confirmation). The count, totals and simulated cheating come in the
-    next phase;
+    and Close voting (after a confirmation). Then:
+    - **Cheating checks**: two flags per county, computed in your browser from public data, with a
+      red dashed outline on the map: "more votes than registered" and "the databases don't match"
+      (naming the odd one out of the county's, the state's and federal's databases, with the
+      reconcilers' findings in plain words);
+    - **Simulate cheating** (while voting is open or closed, before the count): a county stuffs
+      ballots, a county tosses ballots, or a state edits stored ballots, written straight into that
+      database as a dishonest insider would. Only a demo reset undoes it;
+    - **Count**: federal starts the count, the four trustees decrypt (optionally with one of them
+      lying, which federal refuses), every database publishes its signed results, and federal
+      certifies; each step is checked off in your browser;
+    - **Totals**: the national popular vote and the winner, each state's winner, every county's
+      county, state and federal results side by side, the map coloured by the winning team, and
+      how the count compares with what the simulated voters chose;
   - **Behind the scenes**: the election status at every tier, the election admin console, the
     county registrar console, and Staff roles (become a registrar or the election admin).
 
 It is a **simulation, not a real election**. The test controls are open to everyone and shared by
 everyone: what you start, every other visitor sees. Anyone can create an election, simulate
-registration or voting, close voting or start next year, and anyone can become a county registrar
-or the election admin, so anyone can read the applications. When an election closes, every voter
+registration or voting, simulate cheating, close voting, count or start next year, and anyone can
+become a county registrar or the election admin, so anyone can read the applications. When an election closes, every voter
 at each county is signed out, as part of forgetting which alias is whose; sign in again with your
 passkey. **Never enter real personal data.** Use the generated sample identities on the register
 form. Rate limits and caps, not a password, keep it usable; Staff roles lists them under "Limits
@@ -65,7 +78,7 @@ on this shared demo".
 Use this address only: other copies of the site (such as Pages per-deployment links) make no API
 calls and show a link back here.
 
-## Status (2026-12-03)
+## Status (2026-12-04)
 
 Phase 1 is built:
 - the workspace and config;
@@ -143,8 +156,26 @@ Phase 5a is built (2026-12-03):
 - a simulated DMV check-in step and "Lost your passkey?" through the simulated registrar;
 - the simulator status `vs-sim-status/v5` at `/sim/status/v5` (v3 and v4 stay for older sites).
 
-Next comes Phase 5b: the count and totals, simulated cheating and the cheating flags; then the
-scorecard and the "How it's secured" page.
+Phase 5b is built (2026-12-04):
+- **the count, two of three**: "Start the count" makes federal look again at every county's three
+  databases (county, state, federal). Where all three match, the county is counted; where exactly
+  two match, it is counted from those two and the third is named as the odd one; where no two
+  match, it is withheld and the page says why. Federal signs this "count basis" with the agreed
+  encrypted totals, and every state and county re-checks it for its own counties and refuses one
+  that misstates what it holds. So a single cheating database is caught and ignored, and never
+  changes the result;
+- the trustees' decryption shares (`npm run trustee:decrypt`), uploaded by the election admin;
+  federal and then every state and county check every share's proof, and a false share is refused
+  and recorded;
+- signed per-county results at all three tiers, certification once every database that agreed
+  published exactly federal's numbers, and the totals computed in the browser;
+- **Simulate cheating** (stuff, toss, edit) and a lying trustee, and the two cheating flags on the
+  map;
+- the simulator status `vs-sim-status/v6` at `/sim/status/v6` (v5, v4 and v3 stay for older
+  sites).
+
+Next comes the scorecard against mail-in voting (with every attack scenario in one run) and the
+"How it's secured" page.
 
 ## Running the demo
 
@@ -156,7 +187,18 @@ npm run demo           # local PostgreSQL + all 19 tiers + the simulator + the w
 ```
 
 Open http://localhost:5173. Vote is the voting wizard; Simulated elections has the test controls
-(create an election there first). The first run
+(create an election there first). A full election story, all on the election's page:
+1. **New election**, then **Simulate registration** and **Simulate voting**; **Vote yourself** if
+   you like (Vote, with a sample identity);
+2. **Simulate cheating**, for example a county stuffing 20 ballots for one team; within about a
+   minute **Cheating checks** flags that county on the map, names it as the odd database and says
+   what the state and federal found;
+3. **Close voting**, then **Count** (pick a lying trustee to see federal refuse a false share);
+   the steps are checked off as the databases publish and federal certifies;
+4. **Totals**: the winner, the state winners, the three databases' results side by side (the
+   cheating county's own result says "disputed") and the map coloured by winner.
+
+The first run
 takes about 20 seconds to set up its database, and later runs reuse it. Ctrl+C stops everything
 cleanly. `npm run demo -- --reset --yes` deletes the demo's local data (`demo-data/`, `sim-data/`,
 `trustees/sim-*`) for a fresh start, which also returns the demo to the calendar year. All of it
@@ -188,13 +230,20 @@ npm run admin:bootstrap -- --tier dallas       # prints a one-time code for a co
 npm run admin:bootstrap -- --tier federal      # prints a one-time code for the first election admin
 npm run trustee:keygen -- --election demo-2026 --all       # trustee key files in trustees/ (gitignored)
 npm run trustee:check -- --share trustees/demo-2026/auditor.share.json --federal http://127.0.0.1:8600
+npm run trustee:decrypt -- --share trustees/demo-2026/auditor.share.json --federal http://127.0.0.1:8600
+                       # after Start the count: writes auditor.shares.json for the election admin to upload
 npm run map:generate   # regenerates the website's county map from the Census shapes
 npm run schema:generate  # regenerates db/schema/*.sql and docs/SCHEMA.md from the migrations
 npm run build          # builds the website into web/dist
 ```
 
 `trustee:check` exits 0 when the manifest is good and every tier holds it, 2 when the manifest is
-refused, and 1 on a usage error or if a tier hasn't synced yet. The state and county tiers follow federal every
+refused, and 1 on a usage error or if a tier hasn't synced yet. `trustee:decrypt` runs the same
+manifest check, then verifies federal's signed count basis and asks every state and county whether
+they accepted it; it exits 0 once the shares file is written (it never overwrites one), 2 when it
+refuses (a substituted key, a bad or equivocating basis, a basis a tier disputes), and 1 on a usage
+or network error or while a tier hasn't re-checked the basis yet. Before writing it warns about
+every county counted from two of three databases and every county with 2 or fewer ballots. The state and county tiers follow federal every
 `ELECTION_SYNC_INTERVAL_MS` (default 5000), and `ELECTION_SYNC_ENABLED=false` turns that off.
 `DEMO_YEAR_ENABLED` (default `false`) lets the tiers follow federal's signed "Start next year"
 records; `npm run demo` and `npm run host` turn it on, and a real deployment never would.

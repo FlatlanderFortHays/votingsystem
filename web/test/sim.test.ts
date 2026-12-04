@@ -8,6 +8,10 @@
 // Start next year, the DMV check-in and the recovery check-in; Simulate voting and Close voting
 // name their election; the new job kinds and results in words; this site never calls
 // /sim/randomize, /sim/status or /sim/status/v4.
+// Phase 5b: the status comes from GET /sim/status/v6 (a v5 document or a 404 from an older
+// simulator gives the version-mismatch notice; this site never reads /sim/status/v5 any more);
+// Count (POST /sim/count) and Simulate cheating (POST /sim/cheat), their labels and results in
+// words (counts and ids only), and the new limits.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { describe, it } from 'node:test';
@@ -19,14 +23,16 @@ import {
   SIM_PUBLIC_KEPT_ELECTIONS,
   SIM_PUBLIC_LIMITS,
   SIM_RECOVERY_FORMAT,
+  SIM_CHEAT,
   SIM_STATUS_FORMAT,
   SIM_STATUS_V5_FORMAT,
+  SIM_STATUS_V6_FORMAT,
   type SimAccessGrant,
   type SimAutoApprove,
   type SimJobView,
-  type SimJobViewV5,
+  type SimJobViewV6,
   type SimMyCodeResponse,
-  type SimStatusV5,
+  type SimStatusV6,
 } from '@vs/shared';
 import { ApiError, type FetchLike } from '../src/lib/api.js';
 import { describeError } from '../src/lib/messages.js';
@@ -56,6 +62,7 @@ import {
 } from '../src/lib/sim.js';
 
 import type { ApiTarget } from '../src/lib/tiers.js';
+import { cfg } from './helpers.js';
 
 const AT = '2026-12-01T12:00:00.000Z';
 const ORIGIN = 'https://api.example.test';
@@ -101,8 +108,8 @@ const job4 = (over: Partial<SimJobView> = {}): SimJobView => ({
   ...over,
 });
 
-/** A v5 job view: the status's job, and what /sim/elections and /sim/next-year answer. */
-const job = (over: Partial<SimJobViewV5> = {}): SimJobViewV5 => ({
+/** A v6 job view: the status's job, and (v5 kinds) what /sim/elections and /sim/next-year answer. */
+const job = (over: Partial<SimJobViewV6> = {}): SimJobViewV6 => ({
   jobId: randomUUID(),
   kind: 'register',
   state: 'running',
@@ -117,8 +124,8 @@ const job = (over: Partial<SimJobViewV5> = {}): SimJobViewV5 => ({
   ...over,
 });
 
-const status = (over: Partial<SimStatusV5> = {}): SimStatusV5 => ({
-  format: SIM_STATUS_V5_FORMAT,
+const status = (over: Partial<SimStatusV6> = {}): SimStatusV6 => ({
+  format: SIM_STATUS_V6_FORMAT,
   mode: 'local',
   ready: true,
   setup: { admin: true, registrars: [{ countyId: 'pine', ready: true }] },
@@ -130,6 +137,7 @@ const status = (over: Partial<SimStatusV5> = {}): SimStatusV5 => ({
   checkInsWaiting: 0,
   autoApprove: autoApprove(),
   access: { available: true, registrarGrants: 0, adminGrants: 0, remaining: 500 },
+  cheat: { available: true },
   limits: null,
   ...over,
 });
@@ -171,13 +179,24 @@ describe('createSimClient', () => {
     );
     await assert.rejects(sim.becomeRegistrar('pine'), SimUnavailableError);
     await assert.rejects(sim.becomeAdmin(), SimUnavailableError);
+    await assert.rejects(sim.count('sim-1'), SimUnavailableError);
+    await assert.rejects(
+      sim.cheat({
+        electionId: 'sim-1',
+        method: 'toss',
+        countyId: 'pine',
+        optionId: null,
+        count: 1,
+      }),
+      SimUnavailableError,
+    );
     assert.equal(calls.length, 0);
   });
 
   it('in production with an API origin calls <origin>/sim/... cross-origin', async () => {
     const s = status({ mode: 'public', limits: publicLimits() });
     const { fetch, calls } = mockFetch((url) =>
-      url.endsWith('/status/v5') ? json(200, s) : json(202, job({ kind: 'create' })),
+      url.endsWith('/status/v6') ? json(200, s) : json(202, job({ kind: 'create' })),
     );
     const sim = createSimClient({ target: HOSTED, fetch });
     assert.equal(sim.available, true);
@@ -185,7 +204,7 @@ describe('createSimClient', () => {
     await sim.createElection(FORM);
     assert.deepEqual(
       calls.map((c) => c.url),
-      [`${ORIGIN}/sim/status/v5`, `${ORIGIN}/sim/elections`],
+      [`${ORIGIN}/sim/status/v6`, `${ORIGIN}/sim/elections`],
     );
     for (const c of calls) {
       const headers = c.init.headers as Record<string, string>;
@@ -194,13 +213,13 @@ describe('createSimClient', () => {
     }
   });
 
-  it('reads and parses GET /sim/status/v5 (same-origin path, no credentials header)', async () => {
+  it('reads and parses GET /sim/status/v6 (same-origin path, no credentials header)', async () => {
     const s = status({ job: job() });
     const { fetch, calls } = mockFetch(() => json(200, s));
     const sim = createSimClient({ target: DEV, fetch });
     assert.equal(sim.available, true);
     assert.deepEqual(await sim.status(), s);
-    assert.equal(calls[0]?.url, '/sim/status/v5');
+    assert.equal(calls[0]?.url, '/sim/status/v6');
     assert.equal(calls[0]?.init.method, 'GET');
     const headers = calls[0]?.init.headers as Record<string, string>;
     assert.equal(headers.authorization, undefined);
@@ -297,6 +316,8 @@ describe('createSimClient', () => {
       vote: 'Simulate voting',
       close: 'Close voting',
       next_year: 'Start next year',
+      count: 'Count',
+      cheat: 'Simulate cheating',
     });
   });
 
@@ -320,7 +341,7 @@ describe('createSimClient', () => {
     assert.match(t.paragraphs[1] ?? '', /affects everyone using the demo/);
   });
 
-  it('accepts a v5 status with elections, voting progress and vote/close jobs', async () => {
+  it('accepts a v6 status with elections, voting progress and vote/close jobs', async () => {
     const voteJob = job({
       kind: 'vote',
       state: 'succeeded',
@@ -351,6 +372,8 @@ describe('createSimClient', () => {
             { optionId: 'team-b', label: 'Red' },
           ],
           voting: { counties: [{ countyId: 'pine', target: 2, voted: 2 }] },
+          cheats: [],
+          count: null,
         },
       ],
     });
@@ -381,7 +404,7 @@ describe('createSimClient', () => {
 
   it('never sends a request to /sim/approve-pending (the job is gone)', async () => {
     const { fetch, calls } = mockFetch((url) =>
-      url.endsWith('/status/v5')
+      url.endsWith('/status/v6')
         ? json(200, status())
         : url.endsWith('/elections') || url.endsWith('/next-year')
           ? json(202, job())
@@ -399,6 +422,8 @@ describe('createSimClient', () => {
       assert.ok(!c.url.endsWith('/sim/randomize'), c.url);
       assert.ok(!c.url.endsWith('/sim/status'), c.url);
       assert.ok(!c.url.endsWith('/sim/status/v4'), c.url);
+      // Phase 5b: v5 is frozen for the 5a site.
+      assert.ok(!c.url.endsWith('/sim/status/v5'), c.url);
     }
   });
 
@@ -423,6 +448,8 @@ describe('createSimClient', () => {
       { ...v2, format: 'vs-sim-status/v2' },
       v2,
       { ...status(), format: SIM_STATUS_FORMAT }, // the frozen v4 format
+      { ...status(), format: SIM_STATUS_V5_FORMAT }, // the frozen v5 format
+      { ...status(), cheat: undefined }, // a v6 status always says whether cheating is on
       { ...status(), autoApprove: autoApprove({ enabled: false, state: 'on' }) },
       { ...status(), checkInsWaiting: -1 },
     ]) {
@@ -609,6 +636,145 @@ describe('Phase 5a calls', () => {
   });
 });
 
+describe('Phase 5b calls', () => {
+  it('POSTs Count with the election and the lying trustee (or null)', async () => {
+    const answer = job({ kind: 'count', step: 'Starting the count', electionId: 'sim-1' });
+    const { fetch, calls } = mockFetch(() => json(202, answer));
+    const sim = createSimClient({ target: HOSTED, fetch });
+    assert.deepEqual(await sim.count('sim-1', 'auditor'), answer);
+    await sim.count('sim-2');
+    assert.deepEqual(
+      calls.map((c) => [c.url, c.init.method, JSON.parse(c.init.body as string)]),
+      [
+        [`${ORIGIN}/sim/count`, 'POST', { electionId: 'sim-1', lyingTrustee: 'auditor' }],
+        [`${ORIGIN}/sim/count`, 'POST', { electionId: 'sim-2', lyingTrustee: null }],
+      ],
+    );
+  });
+
+  it('POSTs Simulate cheating with exactly the request fields', async () => {
+    const answer = job({ kind: 'cheat', step: 'Checking the election', electionId: 'sim-1' });
+    const { fetch, calls } = mockFetch(() => json(202, answer));
+    const sim = createSimClient({ target: DEV, fetch });
+    const request = {
+      electionId: 'sim-1',
+      method: 'stuff' as const,
+      countyId: 'pine',
+      optionId: 'team-a',
+      count: 12,
+    };
+    assert.deepEqual(
+      await sim.cheat({ ...request, extra: 'never sent' } as typeof request),
+      answer,
+    );
+    assert.equal(calls[0]?.url, '/sim/cheat');
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), request);
+    // A v5 job view (no count or cheat kind) is refused.
+    const { fetch: f5 } = mockFetch(() => json(202, { ...answer, kind: 'randomize' }));
+    await assert.rejects(createSimClient({ target: DEV, fetch: f5 }).cheat(request), ApiError);
+  });
+
+  it('describes the count and cheat results with counts and ids only', () => {
+    const count = job({
+      kind: 'count',
+      state: 'succeeded',
+      finishedAt: AT,
+      electionId: 'sim-1',
+      result: {
+        kind: 'count',
+        electionId: 'sim-1',
+        basisHash: 'A'.repeat(43),
+        counties: [
+          { countyId: 'pine', outcome: 'agreed', oddTier: null, reason: null },
+          { countyId: 'cedar', outcome: 'two_of_three', oddTier: 'cedar', reason: null },
+          { countyId: 'harbor', outcome: 'withheld', oddTier: null, reason: 'no_majority' },
+        ],
+        refusals: [
+          {
+            trusteeId: 'auditor',
+            countyId: 'pine',
+            contestId: 'president',
+            optionId: 'team-a',
+            at: AT,
+          },
+        ],
+        results: { published: 6, total: 6 },
+        certified: true,
+        comparison: { counted: 10, simulated: 8, untallied: 1, people: 1 },
+      },
+    });
+    assert.equal(
+      jobResultText(count),
+      'Counted sim-1: count basis 1 agreed, 1 two of three, 1 withheld; 1 false decryption ' +
+        'share upload refused by federal; results verified at 6 of 6 servers; certified (record 6).',
+    );
+    const cheat = job({
+      kind: 'cheat',
+      state: 'succeeded',
+      finishedAt: AT,
+      electionId: 'sim-1',
+      result: {
+        kind: 'cheat',
+        electionId: 'sim-1',
+        method: 'edit',
+        tierId: 'aurora',
+        countyId: 'pine',
+        optionId: 'team-b',
+        requested: 3,
+        affected: 2,
+      },
+    });
+    assert.equal(
+      jobResultText(cheat),
+      "Simulated cheating (edit) in aurora's database, pine's ballots: 2 of 3 ballots rewritten (no more ballots were there to change).",
+    );
+    // With the config, tiers are named.
+    assert.equal(
+      jobResultText(cheat, cfg),
+      "Simulated cheating (edit) in the State of Aurora's database, Pine County's ballots: 2 of 3 ballots rewritten (no more ballots were there to change).",
+    );
+  });
+
+  it('describes the new error codes, with the server message where it names a tier', () => {
+    assert.equal(
+      describeError(new ApiError(409, 'results_missing', 'pine has not published yet')),
+      'Not every database has published its results yet. Try again in a few seconds. (pine has ' +
+        'not published yet)',
+    );
+    assert.match(
+      describeError(new ApiError(400, 'invalid_share', 'the share of auditor for county pine')),
+      /no valid proof.*\(the share of auditor for county pine\)$/,
+    );
+    assert.equal(
+      describeError(new ApiError(409, 'cheat_limit', 'server text')),
+      'This election already has 10 simulated cheats, the limit.',
+    );
+    for (const code of [
+      'shares_exist',
+      'basis_mismatch',
+      'no_shares_needed',
+      'snapshot_changed',
+      'count_too_large',
+      'election_not_closed',
+      'cheat_unavailable',
+      'unknown_option',
+      'cheat_too_late',
+      'not_closed',
+      'lie_accepted',
+    ]) {
+      assert.ok(
+        !describeError(new ApiError(409, code, 'server text')).includes('server text'),
+        code,
+      );
+    }
+    // The default message of a body without one is never appended.
+    assert.equal(
+      describeError(new ApiError(409, 'shares_missing', 'The server answered with HTTP 409.')),
+      'Not every trustee has uploaded decryption shares yet.',
+    );
+  });
+});
+
 describe('my-code and staff grants', () => {
   const myCodeAnswer = (over: Partial<SimMyCodeResponse> = {}): SimMyCodeResponse => ({
     format: SIM_MY_CODE_FORMAT,
@@ -764,16 +930,16 @@ describe('my-code and staff grants', () => {
 });
 
 describe('statusFailureNotice (review F1)', () => {
-  it('treats a v4 document and a 404 from the v5 route as another version (Phase 5a)', async () => {
+  it('treats a v5 document and a 404 from the v6 route as another version (Phase 5b)', async () => {
     const mismatch = {
       title: 'The simulator answered in a format this site does not understand',
       text:
         'This website and the demo server are different versions: the demo server needs ' +
         'updating to match. Retrying every 10 seconds.',
     };
-    // A v4 document (what GET /sim/status/v4 serves to older sites) fails the v5 schema.
-    const { year: _y, elections: _e, ...v4 } = { ...status(), format: SIM_STATUS_FORMAT };
-    const { fetch } = mockFetch(() => json(200, v4));
+    // A v5 document (what GET /sim/status/v5 serves to the 5a site) fails the v6 schema.
+    const { cheat: _c, ...v5 } = { ...status(), format: SIM_STATUS_V5_FORMAT };
+    const { fetch } = mockFetch(() => json(200, v5));
     const err = await createSimClient({ target: DEV, fetch })
       .status()
       .then(
@@ -781,7 +947,7 @@ describe('statusFailureNotice (review F1)', () => {
         (e: unknown) => e,
       );
     assert.deepEqual(statusFailureNotice(err), mismatch);
-    // A simulator from before Phase 5a has no /sim/status/v5 route at all.
+    // A simulator from before Phase 5b has no /sim/status/v6 route at all.
     const { fetch: f404 } = mockFetch(() => json(404, { error: 'not_found' }));
     const err404 = await createSimClient({ target: DEV, fetch: f404 })
       .status()
@@ -879,8 +1045,16 @@ describe('panel helpers', () => {
     );
     assert.equal(
       lines[1],
-      `Starting any job (new election, registration, voting, closing, next year): at most ` +
-        `${rateText(publicLimits().jobsPerClient)} from you. One job runs at a time for everyone.`,
+      `Starting any job (new election, registration, voting, closing, next year, count, ` +
+        `simulated cheating): at most ${rateText(publicLimits().jobsPerClient)} from you. One job ` +
+        'runs at a time for everyone.',
+    );
+    assert.ok(lines.includes('Count: at most 4 per hour from you, 12 per hour in total.'));
+    assert.ok(
+      lines.includes(
+        'Simulate cheating: at most 4 per hour from you, 12 per hour in total; 1 to 50 ballots ' +
+          'each time, and at most 10 simulated cheats per election.',
+      ),
     );
     assert.ok(lines.includes('Start next year: at most 2 per hour from you, 4 per hour in total.'));
     assert.ok(
@@ -904,6 +1078,8 @@ function publicLimits() {
     ...SIM_PUBLIC_LIMITS,
     grantsTotal: SIM_GRANTS_TOTAL,
     keptElections: SIM_PUBLIC_KEPT_ELECTIONS,
+    cheatsPerElection: SIM_CHEAT.perElection,
+    cheatMaxBallots: SIM_CHEAT.maxBallots,
   };
 }
 
