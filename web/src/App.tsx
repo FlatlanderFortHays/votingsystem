@@ -102,10 +102,7 @@ export function App() {
         {content}
       </main>
       <footer className="site-footer">
-        <p>
-          Simulation for a CSCI 625 class project. Not for real elections. ·{' '}
-          <a href="https://github.com/FlatlanderFortHays/votingsystem">Source code on GitHub</a>
-        </p>
+        <p>Simulation for a CSCI 625 class project. Not for real elections.</p>
       </footer>
     </>
   );
