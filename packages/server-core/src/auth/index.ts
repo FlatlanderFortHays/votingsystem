@@ -7,10 +7,18 @@ export {
   bootstrapRegistrar,
   type BootstrapResult,
 } from './bootstrap.js';
-export { ENROLLMENT_CODE_MAX_ATTEMPTS } from './enrollment-codes.js';
+export {
+  ENROLLMENT_CODE_MAX_ATTEMPTS,
+  findCodeIdByCanonical,
+  MAILED_CODE_TTL_MS,
+} from './enrollment-codes.js';
+export { insertPassphraseKey, loadPassphraseKey } from './passphrase-keys.js';
+export type { StoredPassphraseKey } from './passphrase-keys.js';
+export { issueProofChallenge, spendProofChallenge } from './proof-challenges.js';
+export type { IssuedProofChallenge } from './proof-challenges.js';
 export { MAX_ACTIVE_PASSKEYS } from './passkeys.js';
 export { SESSION_TOUCH_MS } from './sessions.js';
-export { HASH_TAGS } from './tokens.js';
+export { HASH_TAGS, hashEnrollmentCode, hashProofChallenge } from './tokens.js';
 export {
   clientDataIsTopLevel,
   registrationOptions,
@@ -31,7 +39,10 @@ export { passkeyExists } from './passkeys.js';
 export { sessionStillValid } from './sessions.js';
 export { newUserHandle } from './tokens.js';
 export type {
+  AuthHooks,
   AuthService,
+  EnrollmentCodeCancelled,
+  EnrollmentCodeHasher,
   EnrollmentPurpose,
   IssuedEnrollmentCode,
   PrincipalRole,

@@ -17,6 +17,7 @@ const ALL = [
   '0007_voting',
   '0008_demo_year',
   '0009_count',
+  '0010_passphrase',
 ];
 
 describe('listMigrations (files only)', () => {
@@ -42,6 +43,7 @@ describe('listMigrations (files only)', () => {
         ['0007_voting', 7],
         ['0008_demo_year', 8],
         ['0009_count', 9],
+        ['0010_passphrase', 10],
       ],
     );
     for (const f of files) assert.match(f.checksum, /^[0-9a-f]{64}$/);
@@ -114,6 +116,7 @@ describe('runMigrations', { skip: underHarness() ? false : 'run through npm test
       'applied 0007_voting',
       'applied 0008_demo_year',
       'applied 0009_count',
+      'applied 0010_passphrase',
       'database is up to date',
     ]);
   });

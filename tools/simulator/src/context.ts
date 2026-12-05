@@ -161,8 +161,10 @@ export interface SimContext {
   readonly registrars: Map<string, ActorSession>;
   /** Simulated voters per county, as last read from or written to sim-data. */
   readonly voters: Map<string, SimVoter[]>;
-  /** Codes for applicants the simulator did not create, by application id (memory only; released
-   *  only through POST /sim/my-code to the holder of the application's status token). */
+  /** Codes for applicants the simulator did not create, by application id, oldest first (memory
+   *  only; released only through POST /sim/my-code to the holder of the application's status token,
+   *  a 16-character one only to a page that opted in). A code for an application with a passphrase
+   *  key lives 14 days (a mailed letter), so at most SIM_MANUAL_CODES_MAX are held. */
   readonly manualCodes: Map<string, SimManualCode>;
   /**
    * Code requests (site restructure B5): applications whose own browser asked POST /sim/my-code

@@ -10,7 +10,8 @@
     ".": "./src/index.ts",
     "./ledger": "./src/ledger/index.ts",
     "./ballot": "./src/ballot/index.ts",
-    "./election": "./src/election/index.ts"
+    "./election": "./src/election/index.ts",
+    "./passphrase": "./src/passphrase/index.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json"

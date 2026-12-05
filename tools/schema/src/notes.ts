@@ -130,10 +130,22 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
   enrollment_codes: {
     holds:
       'One-time codes for creating a passkey: first enrollment, recovery, or the first registrar or ' +
-      'admin (a bootstrap code).',
+      'admin (a bootstrap code). A voter code for a registration with a passphrase ' +
+      '(`passphrase_key_id`) is a mailed letter: 16 characters, 14 days, and enrolling needs a ' +
+      'proof of that passphrase too; other codes have 12 characters and last 15 minutes.',
     protection: [
-      'Stored only as a tagged SHA-256 hash (`code_hash`): the database never holds a usable code.',
-      'They expire, are single use, and count failed attempts.',
+      'Stored only as a hash (`code_hash`): the database never holds a usable code. Version 2 ' +
+        '(`code_hash_version`, every code issued since the enrollment passphrase) is HMAC-SHA256 ' +
+        "under a key derived from the tier's signing key, which is not in the database, so a copy " +
+        'of the table alone cannot be used to check a guessed code. Version 1 (a tagged SHA-256, ' +
+        'older rows) keeps working until the code is used or expires.',
+      'They expire, are single use, and count failed attempts (`attempts`: ceremonies started and ' +
+        'failed passkey checks).',
+      'Wrong passphrase proofs count separately (`proof_failures`): the fifth cancels the code ' +
+        '(`superseded_at`), recorded on the application by the county.',
+      'Counters and stamps only move forward: a trigger refuses lowering `attempts` or ' +
+        '`proof_failures` or changing a set `used_at` or `superseded_at` (`VS007`), for the owner ' +
+        'role too. A passphrase key goes only with a voter code and a version 2 hash (CHECKs).',
     ],
   },
   sessions: {
@@ -145,6 +157,29 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
       "At a county, applying an election's CLOSED record ends every voter session and sets its " +
         'times (created, last seen, expiry, revoked) to the close time, so sign-in times cannot be ' +
         "matched against the roster's and the ballots' times to re-link voters to aliases.",
+    ],
+  },
+  passphrase_keys: {
+    holds:
+      'The public half of a passphrase key (Ed25519), with its salt and Argon2id parameters, one ' +
+      "per application: the voter's browser derives the key from the passphrase chosen when " +
+      "registering. Never the passphrase or the key's secret half.",
+    protection: [
+      'Append-only (`VS001`), for the owner role too.',
+      'A leak allows only an offline Argon2id search per guessed passphrase, and a live enrollment ' +
+        'code is needed too. The salt is released only to the holder of a valid code.',
+      'Unused at state and federal.',
+    ],
+  },
+  enrollment_proof_challenges: {
+    holds:
+      'One-time challenges for the passphrase proof: the browser signs one with the passphrase key ' +
+      'before a code may start a passkey enrollment. Stored as a tagged hash, 120 seconds, at most ' +
+      'one open per code.',
+    protection: [
+      'Single use and bound to one code, so a recorded proof cannot be replayed or used with ' +
+        'another code.',
+      'Expired rows are deleted: one of the few tables where the app role may `DELETE`.',
     ],
   },
   webauthn_challenges: {
@@ -184,12 +219,14 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
       'address, licence number and last four SSN digits (all fictional in this project). ' +
       'Registration is per year (`registration_year`, Phase 5a): a voter applies again every year, ' +
       "and a renewal links the new year's row to the same account (principal) and passkeys, so one " +
-      'account holds at most one application per year.',
+      'account holds at most one application per year. `passphrase_key_id`: the passphrase key ' +
+      "filed with the application (null for a legacy one); a voter code is bound to the account's " +
+      "newest application's key, a recovery code to the recovery application's.",
     protection: [
       'Personal data stays at the county and its state: it never reaches the board or federal.',
       "The applicant's status token is stored only as a hash (`status_token_hash`).",
-      "The app role can update only the decision fields, never the applicant's identity or the " +
-        "application's year.",
+      "The app role can update only the decision fields, never the applicant's identity, the " +
+        "application's year or its passphrase key.",
       'CHECKs tie every status to the reasons it allows, so a row cannot claim an impossible state.',
       'Rows of past years are kept, marked by year; nothing is purged.',
     ],
@@ -197,8 +234,14 @@ export const TABLE_NOTES: Readonly<Record<string, TableNote>> = {
   application_events: {
     holds:
       "The county's audit trail: every application status change and every registrar action on a " +
-      "voter's credentials (enrollment code issued, passkey recovery), with the registrar's id.",
-    protection: ['Every registrar power leaves an attributable row (THREAT_MODEL R-1).'],
+      "voter's credentials (enrollment code issued, passkey recovery), with the registrar's id, " +
+      'and every code the county cancelled after five wrong passphrases ' +
+      "(`enrollment_code_cancelled`, actor `county`, on the application that owns the code's " +
+      'passphrase key).',
+    protection: [
+      'Every registrar power leaves an attributable row (THREAT_MODEL R-1).',
+      'A cancellation row holds no secret: only the action, the reason and the time.',
+    ],
   },
   sync_cursors: {
     holds:
@@ -422,6 +465,10 @@ export const FUNCTION_NOTES: Readonly<Record<string, string>> = {
   vs_demo_year_forward_only:
     'Refuses a demo year record unless its year is after every stored one (SQLSTATE `VS006`), so ' +
     'the demo year only moves forward. It fires for the owner role too.',
+  vs_enrollment_code_forward_only:
+    "Keeps an enrollment code's counters and stamps moving forward: refuses lowering `attempts` " +
+    'or `proof_failures`, or changing a `used_at` or `superseded_at` once set (SQLSTATE `VS007`), ' +
+    'so a cancelled or used code cannot be revived. It fires for the owner role too.',
   vs_alias_links_delete_guard:
     'Refuses deleting an alias link unless the election is CLOSED or later and its CLOSED record ' +
     'is stored (SQLSTATE `VS004`). It fires for the owner role too.',

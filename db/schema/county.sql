@@ -90,6 +90,20 @@ BEGIN
 END;
 $function$;
 
+CREATE OR REPLACE FUNCTION vs_enrollment_code_forward_only()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+  IF NEW.attempts < OLD.attempts OR NEW.proof_failures < OLD.proof_failures
+     OR (OLD.used_at IS NOT NULL AND NEW.used_at IS DISTINCT FROM OLD.used_at)
+     OR (OLD.superseded_at IS NOT NULL AND NEW.superseded_at IS DISTINCT FROM OLD.superseded_at) THEN
+    RAISE EXCEPTION 'vs: enrollment codes only move forward' USING ERRCODE = 'VS007';
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+
 CREATE OR REPLACE FUNCTION vs_reject_modification()
  RETURNS trigger
  LANGUAGE plpgsql
@@ -360,17 +374,26 @@ CREATE TABLE enrollment_codes (
   expires_at timestamp with time zone NOT NULL,
   used_at timestamp with time zone,
   superseded_at timestamp with time zone,
+  code_hash_version smallint DEFAULT 1 NOT NULL,
+  passphrase_key_id uuid,
+  proof_failures integer DEFAULT 0 NOT NULL,
   CONSTRAINT enrollment_codes_pkey PRIMARY KEY (id),
   CONSTRAINT enrollment_codes_code_hash_key UNIQUE (code_hash),
+  CONSTRAINT enrollment_codes_passphrase_key_id_fkey FOREIGN KEY (passphrase_key_id) REFERENCES passphrase_keys(id),
   CONSTRAINT enrollment_codes_principal_id_fkey FOREIGN KEY (principal_id) REFERENCES principals(id),
   CONSTRAINT enrollment_codes_attempts_check CHECK (attempts >= 0),
   CONSTRAINT enrollment_codes_code_hash_check CHECK (octet_length(code_hash) = 32),
+  CONSTRAINT enrollment_codes_code_hash_version_check CHECK (code_hash_version = ANY (ARRAY[1, 2])),
   CONSTRAINT enrollment_codes_county_purposes CHECK (purpose = ANY (ARRAY['initial'::text, 'recovery'::text, 'registrar_bootstrap'::text])),
+  CONSTRAINT enrollment_codes_passphrase_keyed CHECK (passphrase_key_id IS NULL OR code_hash_version = 2),
+  CONSTRAINT enrollment_codes_passphrase_voter_only CHECK (passphrase_key_id IS NULL OR (purpose = ANY (ARRAY['initial'::text, 'recovery'::text]))),
+  CONSTRAINT enrollment_codes_proof_failures_check CHECK (proof_failures >= 0 AND proof_failures <= 5),
   CONSTRAINT enrollment_codes_purpose_check CHECK (purpose = ANY (ARRAY['initial'::text, 'recovery'::text, 'registrar_bootstrap'::text, 'admin_bootstrap'::text]))
 );
 CREATE INDEX enrollment_codes_by_principal ON enrollment_codes USING btree (principal_id);
+CREATE TRIGGER enrollment_codes_forward_only BEFORE UPDATE ON enrollment_codes FOR EACH ROW EXECUTE FUNCTION vs_enrollment_code_forward_only();
 GRANT SELECT, INSERT ON enrollment_codes TO vote_app;
-GRANT UPDATE (attempts, used_at, superseded_at) ON enrollment_codes TO vote_app;
+GRANT UPDATE (attempts, used_at, superseded_at, proof_failures) ON enrollment_codes TO vote_app;
 
 
 -- Table sessions
@@ -626,6 +649,50 @@ CREATE TRIGGER results_no_truncate BEFORE TRUNCATE ON results FOR EACH STATEMENT
 GRANT SELECT, INSERT ON results TO vote_app;
 
 
+-- Table passphrase_keys
+CREATE TABLE passphrase_keys (
+  id uuid NOT NULL,
+  public_key bytea NOT NULL,
+  salt bytea NOT NULL,
+  kdf text NOT NULL,
+  kdf_version integer NOT NULL,
+  memory_kib integer NOT NULL,
+  iterations integer NOT NULL,
+  parallelism integer NOT NULL,
+  created_at timestamp with time zone NOT NULL,
+  CONSTRAINT passphrase_keys_pkey PRIMARY KEY (id),
+  CONSTRAINT passphrase_keys_iterations_check CHECK (iterations >= 2 AND iterations <= 8),
+  CONSTRAINT passphrase_keys_kdf_check CHECK (kdf = 'argon2id'::text),
+  CONSTRAINT passphrase_keys_kdf_version_check CHECK (kdf_version = 19),
+  CONSTRAINT passphrase_keys_memory_kib_check CHECK (memory_kib >= 19456 AND memory_kib <= 65536),
+  CONSTRAINT passphrase_keys_parallelism_check CHECK (parallelism = 1),
+  CONSTRAINT passphrase_keys_public_key_check CHECK (octet_length(public_key) = 32),
+  CONSTRAINT passphrase_keys_salt_check CHECK (octet_length(salt) = 16)
+);
+CREATE TRIGGER passphrase_keys_append_only BEFORE DELETE OR UPDATE ON passphrase_keys FOR EACH ROW EXECUTE FUNCTION vs_reject_modification();
+CREATE TRIGGER passphrase_keys_no_truncate BEFORE TRUNCATE ON passphrase_keys FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification();
+GRANT SELECT, INSERT ON passphrase_keys TO vote_app;
+
+
+-- Table enrollment_proof_challenges
+CREATE TABLE enrollment_proof_challenges (
+  id uuid NOT NULL,
+  enrollment_code_id uuid NOT NULL,
+  challenge_hash bytea NOT NULL,
+  created_at timestamp with time zone NOT NULL,
+  expires_at timestamp with time zone NOT NULL,
+  used_at timestamp with time zone,
+  CONSTRAINT enrollment_proof_challenges_pkey PRIMARY KEY (id),
+  CONSTRAINT enrollment_proof_challenges_challenge_hash_key UNIQUE (challenge_hash),
+  CONSTRAINT enrollment_proof_challenges_enrollment_code_id_fkey FOREIGN KEY (enrollment_code_id) REFERENCES enrollment_codes(id),
+  CONSTRAINT enrollment_proof_challenges_challenge_hash_check CHECK (octet_length(challenge_hash) = 32),
+  CONSTRAINT enrollment_proof_challenges_check CHECK (expires_at > created_at AND expires_at <= (created_at + '00:10:00'::interval))
+);
+CREATE INDEX enrollment_proof_challenges_by_code ON enrollment_proof_challenges USING btree (enrollment_code_id);
+GRANT SELECT, INSERT, DELETE ON enrollment_proof_challenges TO vote_app;
+GRANT UPDATE (used_at) ON enrollment_proof_challenges TO vote_app;
+
+
 -- Table applications
 CREATE TABLE applications (
   id uuid NOT NULL,
@@ -648,10 +715,13 @@ CREATE TABLE applications (
   statewide_id text,
   principal_id uuid,
   registration_year integer NOT NULL,
+  passphrase_key_id uuid,
   CONSTRAINT applications_pkey PRIMARY KEY (id),
+  CONSTRAINT applications_passphrase_key_id_key UNIQUE (passphrase_key_id),
   CONSTRAINT applications_principal_year_key UNIQUE (principal_id, registration_year),
   CONSTRAINT applications_status_token_hash_key UNIQUE (status_token_hash),
   CONSTRAINT applications_decided_by_fkey FOREIGN KEY (decided_by) REFERENCES principals(id),
+  CONSTRAINT applications_passphrase_key_id_fkey FOREIGN KEY (passphrase_key_id) REFERENCES passphrase_keys(id),
   CONSTRAINT applications_principal_id_fkey FOREIGN KEY (principal_id) REFERENCES principals(id),
   CONSTRAINT applications_check CHECK ((status = ANY (ARRAY['submitted'::text, 'approved'::text, 'pending_federal'::text, 'registered'::text])) AND reason IS NULL OR status = 'rejected'::text AND reason IS NOT NULL AND (reason = ANY (ARRAY['identity_not_verified'::text, 'not_eligible'::text, 'duplicate_application'::text, 'other'::text, 'dmv_no_match'::text, 'already_registered'::text, 'registration_year_passed'::text])) OR status = 'pending_review'::text AND reason IS NOT NULL AND (reason = ANY (ARRAY['same_name_and_dob'::text, 'cross_state_match'::text]))),
   CONSTRAINT applications_check1 CHECK (statewide_id IS NOT NULL OR (status = ANY (ARRAY['submitted'::text, 'rejected'::text, 'approved'::text]))),
@@ -685,10 +755,10 @@ CREATE TABLE application_events (
   CONSTRAINT application_events_pkey PRIMARY KEY (id),
   CONSTRAINT application_events_application_id_fkey FOREIGN KEY (application_id) REFERENCES applications(id),
   CONSTRAINT application_events_registrar_id_fkey FOREIGN KEY (registrar_id) REFERENCES principals(id),
-  CONSTRAINT application_events_action_check CHECK (action = ANY (ARRAY['status_change'::text, 'enrollment_code_issued'::text, 'passkey_recovery'::text])),
-  CONSTRAINT application_events_actor_check CHECK (actor = ANY (ARRAY['applicant'::text, 'registrar'::text, 'state'::text])),
+  CONSTRAINT application_events_action_actor CHECK (action = 'status_change'::text OR (action = ANY (ARRAY['enrollment_code_issued'::text, 'passkey_recovery'::text])) AND actor = 'registrar'::text AND reason IS NULL OR action = 'enrollment_code_cancelled'::text AND actor = 'county'::text AND registrar_id IS NULL AND NOT reason IS DISTINCT FROM 'passphrase_failures'::text),
+  CONSTRAINT application_events_action_check CHECK (action = ANY (ARRAY['status_change'::text, 'enrollment_code_issued'::text, 'passkey_recovery'::text, 'enrollment_code_cancelled'::text])),
+  CONSTRAINT application_events_actor_check CHECK (actor = ANY (ARRAY['applicant'::text, 'registrar'::text, 'state'::text, 'county'::text])),
   CONSTRAINT application_events_check CHECK ((actor = 'registrar'::text) = (registrar_id IS NOT NULL)),
-  CONSTRAINT application_events_check1 CHECK (action = 'status_change'::text OR actor = 'registrar'::text AND reason IS NULL),
   CONSTRAINT application_events_status_check CHECK (status = ANY (ARRAY['submitted'::text, 'rejected'::text, 'approved'::text, 'pending_federal'::text, 'registered'::text, 'pending_review'::text]))
 );
 CREATE INDEX application_events_by_application ON application_events USING btree (application_id, id);

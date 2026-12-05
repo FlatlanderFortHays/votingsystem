@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { EnrollmentPurposeSchema } from './auth.js';
 import { EnrollmentCodeSchema, StatewideIdSchema } from './codes.js';
 import { IdentityInputSchema } from './identity.js';
+import { PassphraseKeySchema } from './passphrase.js';
 import {
   B64u32Schema,
   CountSchema,
@@ -54,6 +55,10 @@ export const ApplicationRequestSchema = z.strictObject({
   identity: IdentityInputSchema,
   // Phase 5a: the year the page registers for; absent: the county's current year (the old site).
   registrationYear: YearSchema.optional(),
+  // The enrollment passphrase: the public half of the key the browser derived from the voter's
+  // passphrase, with its salt and Argon2id parameters. Absent (the old site): a legacy registration
+  // whose codes enroll alone (12 characters, 15 minutes).
+  passphraseKey: PassphraseKeySchema.optional(),
 });
 export const ApplicationCreatedSchema = z.strictObject({
   applicationId: UuidSchema,
@@ -96,7 +101,15 @@ export const RegistrarQueueSchema = z.strictObject({
   recent: z.array(RegistrarApplicationSchema).max(50), // everything else, newest updatedAt first
 });
 export const RejectRequestSchema = z.strictObject({ reason: RegistrarRejectReasonSchema });
-export const RecoveryRequestSchema = z.strictObject({ identityReverified: z.literal(true) });
+// Approve and enrollment-code bodies (was EmptyRequestSchema; {} stays valid). acceptLongCodes: the
+// page can show a 16-character code; without it the county never answers with one (the old site).
+export const RegistrarCodeRequestSchema = z.strictObject({
+  acceptLongCodes: z.literal(true).optional(),
+});
+export const RecoveryRequestSchema = z.strictObject({
+  identityReverified: z.literal(true),
+  acceptLongCodes: z.literal(true).optional(), // new, optional (see RegistrarCodeRequestSchema)
+});
 export const EnrollmentCodeIssueSchema = z.strictObject({
   code: EnrollmentCodeSchema,
   expiresAt: IsoTimestampSchema,
@@ -289,6 +302,7 @@ export type RegistrarApplication = z.infer<typeof RegistrarApplicationSchema>;
 export type RegistrarQueue = z.infer<typeof RegistrarQueueSchema>;
 export type RejectRequest = z.infer<typeof RejectRequestSchema>;
 export type RecoveryRequest = z.infer<typeof RecoveryRequestSchema>;
+export type RegistrarCodeRequest = z.infer<typeof RegistrarCodeRequestSchema>;
 export type EnrollmentCodeIssue = z.infer<typeof EnrollmentCodeIssueSchema>;
 export type RegistrarActionResponse = z.infer<typeof RegistrarActionResponseSchema>;
 export type VoterRegistrationView = z.infer<typeof VoterRegistrationViewSchema>;

@@ -655,7 +655,58 @@ fieldset.sample legend {
   font-size: 1.4rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  max-width: 18rem;
+  /* XXXX-XXXX-XXXX-XXXX (a letter's code) fits, and never wider than a phone. */
+  max-width: min(23rem, 100%);
+}
+
+/* ---- the enrollment passphrase ---- */
+
+fieldset.passphrase-fields {
+  border: 1px solid var(--border);
+  border-left: 5px solid var(--accent);
+  border-radius: 8px;
+  padding: 0.5rem 1rem 0.75rem;
+  margin: 1rem 0;
+  /* A fieldset defaults to min-width: min-content: keep it inside a phone's width. */
+  min-width: 0;
+}
+
+fieldset.passphrase-fields legend {
+  font-weight: 600;
+  padding: 0 0.25rem;
+}
+
+.passphrase-fields input[type='password'],
+.passphrase-fields input[type='text'],
+.passphrase-entry input[type='password'],
+.passphrase-entry input[type='text'] {
+  width: 100%;
+  max-width: 28rem;
+  box-sizing: border-box;
+}
+
+.passphrase-strength {
+  margin: 0;
+}
+
+.passphrase-measure {
+  margin: 0.5rem 0;
+}
+
+.passphrase-progress p {
+  margin: 0.5rem 0 0.25rem;
+}
+
+.passphrase-progress progress {
+  display: block;
+  width: 100%;
+  max-width: 28rem;
+  height: 0.75rem;
+  accent-color: var(--accent);
+}
+
+.passphrase-entry .checkbox {
+  margin: 0.25rem 0 0.75rem;
 }
 
 /* ---- buttons ---- */

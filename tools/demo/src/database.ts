@@ -9,9 +9,9 @@ import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { buildBootstrapPlan, listDatabaseSpecs } from '@vs/db/plan';
-import { createPool } from '@vs/server-core';
+import { createPool, loadTierIdentity, type TierIdentity } from '@vs/server-core';
 import { bootstrapAdmin, bootstrapRegistrar } from '@vs/server-core/auth';
-import { envSuffix, type JurisdictionsConfig } from '@vs/shared';
+import { envSuffix, getTier, type JurisdictionsConfig } from '@vs/shared';
 import type { AccessGrant, AccessGrants, BootstrapCodes } from '@vs/simulator';
 import {
   applyBootstrapPlan,
@@ -144,33 +144,74 @@ export async function prepareDatabase(
 }
 
 /**
+ * Each tier's identity, loaded once from `keysDir` (checked against the config's public key) on
+ * first use: bootstrap codes are stored under the tier's keyed hash (DESIGN 6), exactly as
+ * `npm run admin:bootstrap` stores them. The secret stays inside the identity; nothing is logged.
+ */
+function tierIdentities(
+  cfg: JurisdictionsConfig,
+  keysDir: string,
+): (tierId: string) => Promise<TierIdentity> {
+  const cache = new Map<string, Promise<TierIdentity>>();
+  return (tierId) => {
+    let identity = cache.get(tierId);
+    if (identity === undefined) {
+      const tier = getTier(cfg, tierId);
+      identity = loadTierIdentity({
+        tierId,
+        kind: tier.kind,
+        keysDir,
+        envSecretKey: null,
+        expectedPublicKey: tier.publicKey,
+      });
+      // A failed load is not cached: the next call tries again.
+      identity.catch(() => cache.delete(tierId));
+      cache.set(tierId, identity);
+    }
+    return identity;
+  };
+}
+
+/**
  * The simulator's first-run codes (DESIGN 20): each call opens a one-connection pool on that
- * tier's app-role URL, issues one bootstrap code exactly like `npm run admin:bootstrap`, closes
- * the pool and returns only the code, in memory. Nothing here prints or stores a code.
+ * tier's app-role URL, issues one bootstrap code exactly like `npm run admin:bootstrap` (hashed
+ * with the tier's key from `keysDir`), closes the pool and returns only the code, in memory.
+ * Nothing here prints or stores a code.
  */
 export function demoBootstrapCodes(
   cfg: JurisdictionsConfig,
   databaseUrls: Readonly<Record<string, string>>,
+  options: { keysDir: string },
 ): BootstrapCodes {
   const appUrl = (tierId: string): string => {
     const url = databaseUrls[`DATABASE_URL_${envSuffix(tierId)}`];
     if (url === undefined) throw new Error(`no database for tier ${tierId}`);
     return url;
   };
+  const identity = tierIdentities(cfg, options.keysDir);
   return {
     async admin() {
-      const pool = createPool(appUrl(cfg.federal.id), 1);
+      const url = appUrl(cfg.federal.id); // first: a tier without a database is refused as such
+      const codeHasher = await identity(cfg.federal.id);
+      const pool = createPool(url, 1);
       try {
-        return (await bootstrapAdmin(pool, { codeTtlMs: BOOTSTRAP_CODE_TTL_MS })).code;
+        return (await bootstrapAdmin(pool, { codeTtlMs: BOOTSTRAP_CODE_TTL_MS, codeHasher })).code;
       } finally {
         await pool.end();
       }
     },
     async registrar(countyId: string) {
-      const pool = createPool(appUrl(countyId), 1);
+      const url = appUrl(countyId); // first: a tier without a database is refused as such
+      const codeHasher = await identity(countyId);
+      const pool = createPool(url, 1);
       try {
-        return (await bootstrapRegistrar(pool, { countyId, codeTtlMs: BOOTSTRAP_CODE_TTL_MS }))
-          .code;
+        return (
+          await bootstrapRegistrar(pool, {
+            countyId,
+            codeTtlMs: BOOTSTRAP_CODE_TTL_MS,
+            codeHasher,
+          })
+        ).code;
       } finally {
         await pool.end();
       }
@@ -188,12 +229,14 @@ export function demoBootstrapCodes(
 export function demoAccessGrants(
   cfg: JurisdictionsConfig,
   databaseUrls: Readonly<Record<string, string>>,
+  options: { keysDir: string },
 ): AccessGrants {
   const appUrl = (tierId: string): string => {
     const url = databaseUrls[`DATABASE_URL_${envSuffix(tierId)}`];
     if (url === undefined) throw new Error(`no database for tier ${tierId}`);
     return url;
   };
+  const identity = tierIdentities(cfg, options.keysDir);
   const grant = (r: { principalId: string; code: string; expiresAt: Date }): AccessGrant => ({
     principalId: r.principalId,
     code: r.code,
@@ -201,18 +244,26 @@ export function demoAccessGrants(
   });
   return {
     async admin() {
-      const pool = createPool(appUrl(cfg.federal.id), 1);
+      const url = appUrl(cfg.federal.id); // first: a tier without a database is refused as such
+      const codeHasher = await identity(cfg.federal.id);
+      const pool = createPool(url, 1);
       try {
-        return grant(await bootstrapAdmin(pool, { codeTtlMs: BOOTSTRAP_CODE_TTL_MS }));
+        return grant(await bootstrapAdmin(pool, { codeTtlMs: BOOTSTRAP_CODE_TTL_MS, codeHasher }));
       } finally {
         await pool.end();
       }
     },
     async registrar(countyId: string) {
-      const pool = createPool(appUrl(countyId), 1);
+      const url = appUrl(countyId); // first: a tier without a database is refused as such
+      const codeHasher = await identity(countyId);
+      const pool = createPool(url, 1);
       try {
         return grant(
-          await bootstrapRegistrar(pool, { countyId, codeTtlMs: BOOTSTRAP_CODE_TTL_MS }),
+          await bootstrapRegistrar(pool, {
+            countyId,
+            codeTtlMs: BOOTSTRAP_CODE_TTL_MS,
+            codeHasher,
+          }),
         );
       } finally {
         await pool.end();

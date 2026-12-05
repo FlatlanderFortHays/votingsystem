@@ -1,4 +1,5 @@
 // 0004_auth: what the app role may and may not do, and the CHECKs that keep rows consistent.
+// 0010_passphrase: passphrase keys, proof challenges, and the enrollment-code columns and trigger.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -63,6 +64,47 @@ describe('0004_auth schema', { skip: underHarness() ? false : 'run through npm t
       `INSERT INTO enrollment_codes (id, principal_id, code_hash, purpose, created_at, expires_at)
        VALUES ($1, $2, $3, 'initial', $4, $5)`,
       [id, principalId, randomBytes(32), T0, T1],
+    );
+    return id;
+  };
+  const passphraseKey = async (overrides: Record<string, unknown> = {}): Promise<string> => {
+    const id = randomUUID();
+    const row: Record<string, unknown> = {
+      public_key: randomBytes(32),
+      salt: randomBytes(16),
+      kdf: 'argon2id',
+      kdf_version: 19,
+      memory_kib: 32768,
+      iterations: 3,
+      parallelism: 1,
+      ...overrides,
+    };
+    await app.query(
+      `INSERT INTO passphrase_keys (id, public_key, salt, kdf, kdf_version, memory_kib, iterations,
+         parallelism, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        id,
+        row.public_key,
+        row.salt,
+        row.kdf,
+        row.kdf_version,
+        row.memory_kib,
+        row.iterations,
+        row.parallelism,
+        T0,
+      ],
+    );
+    return id;
+  };
+  const proofChallenge = async (
+    codeId: string,
+    o: { expiresAt?: string; hash?: Buffer } = {},
+  ): Promise<string> => {
+    const id = randomUUID();
+    await app.query(
+      `INSERT INTO enrollment_proof_challenges (id, enrollment_code_id, challenge_hash, created_at,
+         expires_at) VALUES ($1, $2, $3, $4, $5)`,
+      [id, codeId, o.hash ?? randomBytes(32), T0, o.expiresAt ?? '2026-12-01T00:02:00.000Z'],
     );
     return id;
   };
@@ -173,7 +215,13 @@ describe('0004_auth schema', { skip: underHarness() ? false : 'run through npm t
   });
 
   it('app role: DELETE/TRUNCATE only on webauthn_challenges', async () => {
-    for (const table of ['principals', 'passkeys', 'enrollment_codes', 'sessions']) {
+    for (const table of [
+      'principals',
+      'passkeys',
+      'enrollment_codes',
+      'sessions',
+      'passphrase_keys',
+    ]) {
       await expectCode(app.query(`DELETE FROM ${table}`), '42501');
       await expectCode(app.query(`TRUNCATE ${table}`), '42501');
     }
@@ -315,6 +363,147 @@ describe('0004_auth schema', { skip: underHarness() ? false : 'run through npm t
       );
     await insert();
     await expectCode(insert(), '23505');
+  });
+
+  it('0010: CHECKs tie a passphrase key to voter codes with a version 2 hash; failures stay 0-5', async () => {
+    const p = await principal();
+    const key = await passphraseKey();
+    const insert = (purpose: string, version: number | null, keyId: string | null) =>
+      app.query(
+        `INSERT INTO enrollment_codes (id, principal_id, code_hash, purpose, created_at, expires_at,
+           code_hash_version, passphrase_key_id)
+         VALUES ($1, $2, $3, $4, $5, $6, coalesce($7::smallint, 1::smallint), $8)`,
+        [randomUUID(), p, randomBytes(32), purpose, T0, T1, version, keyId],
+      );
+    await insert('initial', 2, key);
+    await insert('recovery', 2, key);
+    await insert('initial', 2, null);
+    await insert('initial', null, null); // a row that does not say is version 1
+    const { rows } = await app.query<{ v: number; n: number }>(
+      'SELECT code_hash_version AS v, count(*)::int AS n FROM enrollment_codes WHERE principal_id = $1 GROUP BY 1 ORDER BY 1',
+      [p],
+    );
+    assert.deepEqual(rows, [
+      { v: 1, n: 1 },
+      { v: 2, n: 3 },
+    ]);
+    await expectCode(insert('registrar_bootstrap', 2, key), '23514'); // staff code with a key
+    await expectCode(insert('admin_bootstrap', 2, key), '23514');
+    await expectCode(insert('initial', 1, key), '23514'); // a key needs the keyed hash
+    await expectCode(insert('initial', 3, null), '23514');
+    const c = await code(p);
+    await expectCode(
+      app.query('UPDATE enrollment_codes SET proof_failures = 6 WHERE id = $1', [c]),
+      '23514',
+    );
+    // Lowering it is the trigger's job (VS007, below), which fires before the CHECK.
+    await expectCode(
+      app.query('UPDATE enrollment_codes SET proof_failures = -1 WHERE id = $1', [c]),
+      'VS007',
+    );
+    // passphrase_keys CHECKs: sizes and the Argon2id bounds.
+    for (const [column, value] of [
+      ['public_key', randomBytes(31)],
+      ['salt', randomBytes(15)],
+      ['kdf', 'scrypt'],
+      ['kdf_version', 16],
+      ['memory_kib', 19455],
+      ['memory_kib', 65537],
+      ['iterations', 1],
+      ['iterations', 9],
+      ['parallelism', 2],
+    ] as const) {
+      await expectCode(passphraseKey({ [column]: value }), '23514');
+    }
+    // A proof challenge lives at most 10 minutes and must expire after it is created.
+    await expectCode(proofChallenge(c, { expiresAt: T0 }), '23514');
+    await expectCode(proofChallenge(c, { expiresAt: '2026-12-01T00:10:00.001Z' }), '23514');
+    await expectCode(proofChallenge(c, { hash: randomBytes(31) }), '23514');
+    await proofChallenge(c, { expiresAt: '2026-12-01T00:10:00.000Z' });
+  });
+
+  it('0010: enrollment codes only move forward (VS007), for the app and the owner', async () => {
+    const p = await principal();
+    const c = await code(p);
+    await app.query('UPDATE enrollment_codes SET attempts = 2, proof_failures = 3 WHERE id = $1', [
+      c,
+    ]);
+    for (const q of [app, owner]) {
+      await expectCode(
+        q.query('UPDATE enrollment_codes SET attempts = 1 WHERE id = $1', [c]),
+        'VS007',
+      );
+      await expectCode(
+        q.query('UPDATE enrollment_codes SET proof_failures = 2 WHERE id = $1', [c]),
+        'VS007',
+      );
+    }
+    await app.query('UPDATE enrollment_codes SET used_at = $2, superseded_at = $2 WHERE id = $1', [
+      c,
+      T1,
+    ]);
+    for (const q of [app, owner]) {
+      for (const sql of [
+        'UPDATE enrollment_codes SET used_at = NULL WHERE id = $1',
+        'UPDATE enrollment_codes SET superseded_at = NULL WHERE id = $1',
+        "UPDATE enrollment_codes SET used_at = '2026-12-02T00:00:00Z' WHERE id = $1",
+        "UPDATE enrollment_codes SET superseded_at = '2026-12-02T00:00:00Z' WHERE id = $1",
+      ]) {
+        await expectCode(q.query(sql, [c]), 'VS007');
+      }
+    }
+    // Unchanged stamps and rising counters are still fine (the auth layer only ever does that).
+    await app.query(
+      'UPDATE enrollment_codes SET attempts = attempts + 1, used_at = used_at WHERE id = $1',
+      [c],
+    );
+  });
+
+  it('0010: passphrase keys are append-only; the app cannot repoint or rehash a code', async () => {
+    const key = await passphraseKey();
+    for (const sql of [
+      'UPDATE passphrase_keys SET created_at = created_at',
+      'DELETE FROM passphrase_keys',
+      'TRUNCATE passphrase_keys',
+    ]) {
+      await expectCode(app.query(sql), '42501');
+      await expectCode(
+        owner.query(sql.replace('TRUNCATE passphrase_keys', 'TRUNCATE passphrase_keys CASCADE')),
+        'VS001',
+      );
+    }
+    const p = await principal();
+    const c = await code(p);
+    for (const sql of [
+      'UPDATE enrollment_codes SET code_hash_version = 2',
+      'UPDATE enrollment_codes SET passphrase_key_id = NULL',
+    ]) {
+      await expectCode(app.query(sql), '42501');
+    }
+    await expectCode(
+      app.query('UPDATE enrollment_codes SET passphrase_key_id = $2 WHERE id = $1', [c, key]),
+      '42501',
+    );
+  });
+
+  it("0010: proof challenges' grants: insert, mark used, delete; nothing else", async () => {
+    const p = await principal();
+    const c = await code(p);
+    const id = await proofChallenge(c);
+    await app.query('UPDATE enrollment_proof_challenges SET used_at = $2 WHERE id = $1', [id, T1]);
+    for (const sql of [
+      'UPDATE enrollment_proof_challenges SET challenge_hash = challenge_hash',
+      'UPDATE enrollment_proof_challenges SET expires_at = expires_at',
+      'UPDATE enrollment_proof_challenges SET enrollment_code_id = enrollment_code_id',
+      'TRUNCATE enrollment_proof_challenges',
+    ]) {
+      await expectCode(app.query(sql), '42501');
+    }
+    await app.query('DELETE FROM enrollment_proof_challenges WHERE id = $1', [id]);
+    // One challenge hash, ever (UNIQUE).
+    const hash = randomBytes(32);
+    await proofChallenge(c, { hash });
+    await expectCode(proofChallenge(c, { hash }), '23505');
   });
 
   it('owner role can still read everything (sanity)', async () => {

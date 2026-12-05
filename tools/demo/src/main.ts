@@ -285,9 +285,9 @@ async function main(): Promise<number> {
         dataDir: paths.simData,
         trusteesDir: paths.trustees,
         instanceId: db.info.instanceId,
-        bootstrap: demoBootstrapCodes(cfg, urls),
+        bootstrap: demoBootstrapCodes(cfg, urls, { keysDir: paths.keys }),
         // Visitors' "Become a registrar / election admin" grants (hosting spec 2.10, 4.4).
-        access: demoAccessGrants(cfg, urls),
+        access: demoAccessGrants(cfg, urls, { keysDir: paths.keys }),
         // Phase 5b: Simulate cheating's insider (the tier's owner role and signing key), in both
         // modes; its errors never pass through.
         cheat: demoCheats(cfg, urls, {

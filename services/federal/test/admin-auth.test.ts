@@ -200,7 +200,12 @@ describe(
     });
 
     it('a bootstrapped admin enrolls, logs in and holds an admin session at federal', async () => {
-      const boot = await bootstrapAdmin(federalPool, { codeTtlMs: 900_000, now });
+      // The code is hashed with the federal tier's own key, as admin:bootstrap does.
+      const boot = await bootstrapAdmin(federalPool, {
+        codeTtlMs: 900_000,
+        now,
+        codeHasher: federal.ctx.identity,
+      });
       adminPrincipalId = boot.principalId;
       const login = await enrollAndLogin(federal.app, boot.code, 'admin');
       adminToken = login.token;

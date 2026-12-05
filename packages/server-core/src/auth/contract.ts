@@ -6,8 +6,36 @@ import type { FastifyRequest } from 'fastify';
 import type { EnrollmentPurpose, PrincipalRole } from '@vs/shared';
 import type { PoolClient, Queryable } from '../db.js';
 import type { TierExtension } from '../extension.js';
+import type { TierIdentity } from '../identity.js';
 
 export type { EnrollmentPurpose, PrincipalRole };
+
+/** What writes a v2 (keyed) enrollment-code hash: the tier identity (DESIGN 6, 9). */
+export type EnrollmentCodeHasher = Pick<TierIdentity, 'enrollmentCodeHash'>;
+
+/** A code cancelled by the county itself after PASSPHRASE_MAX_FAILURES wrong passphrase proofs. */
+export interface EnrollmentCodeCancelled {
+  codeId: string;
+  principalId: string;
+  /** The passphrase key the code was bound to (the application that owns it records the event). */
+  passphraseKeyId: string;
+  reason: 'passphrase_failures';
+  at: Date;
+}
+
+/** Optional callbacks a tier gives createAuthService (county: the application event). */
+export interface AuthHooks {
+  /**
+   * Runs in the transaction that cancelled the code (committed with it), inside a savepoint: if it
+   * throws, only its own writes are rolled back, an error is logged, and the failure count and the
+   * cancellation still commit. It should not throw for a missing application. It may return a
+   * function to run after the commit (e.g. a log line that must not claim a rolled-back write).
+   */
+  onEnrollmentCodeCancelled?(
+    client: PoolClient,
+    event: EnrollmentCodeCancelled,
+  ): Promise<void | (() => void)>;
+}
 
 export interface SessionInfo {
   sessionId: string; // uuid
@@ -21,7 +49,9 @@ export interface SessionInfo {
 }
 
 export interface IssuedEnrollmentCode {
-  code: string; // display form XXXX-XXXX-XXXX; the only time it exists in clear
+  // Display form XXXX-XXXX-XXXX, or XXXX-XXXX-XXXX-XXXX for a code bound to a passphrase key; the
+  // only time it exists in clear.
+  code: string;
   expiresAt: Date;
   purpose: EnrollmentPurpose;
 }
@@ -52,14 +82,18 @@ export interface AuthService {
     input: { role: PrincipalRole },
   ): Promise<{ principalId: string }>;
   /**
-   * Supersedes the principal's unused codes and issues a new one (TTL env.enrollmentCodeTtlMs).
-   * purpose 'initial' | 'recovery' need a voter; 'registrar_bootstrap' needs a registrar;
-   * 'admin_bootstrap' needs an admin (ROLE_FOR_PURPOSE). Otherwise, or for an unknown / disabled
-   * principal, it throws Error (a programming error, not an HTTP error).
+   * Supersedes the principal's unused codes and issues a new one, stored under the tier's keyed
+   * hash (v2). purpose 'initial' | 'recovery' need a voter; 'registrar_bootstrap' needs a
+   * registrar; 'admin_bootstrap' needs an admin (ROLE_FOR_PURPOSE). Otherwise, or for an unknown /
+   * disabled principal, it throws Error (a programming error, not an HTTP error).
+   *
+   * `passphraseKeyId` (voter purposes only; Error for a staff purpose): the code is a mailed letter
+   * bound to that passphrase key: 16 characters, MAILED_CODE_TTL_MS (14 days), and enrolling needs
+   * a proof of the passphrase. Absent or null: 12 characters, env.enrollmentCodeTtlMs, code alone.
    */
   issueEnrollmentCode(
     client: PoolClient,
-    input: { principalId: string; purpose: EnrollmentPurpose },
+    input: { principalId: string; purpose: EnrollmentPurpose; passphraseKeyId?: string | null },
   ): Promise<IssuedEnrollmentCode>;
   /**
    * Revokes every active passkey (one credential_revoke board entry if any were active), revokes all

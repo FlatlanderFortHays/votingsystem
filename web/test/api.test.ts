@@ -690,3 +690,170 @@ describe('Phase 5b api calls', () => {
     );
   });
 });
+
+describe('the enrollment passphrase api calls', () => {
+  const KEY = {
+    publicKey: 'YQpfbGYWs9824yqBB0zd3EQSP4S23YFdpnhYDtiQ1iQ',
+    kdf: {
+      algorithm: 'argon2id' as const,
+      version: 19 as const,
+      memoryKiB: 32768,
+      iterations: 3,
+      parallelism: 1 as const,
+      salt: 'AAECAwQFBgcICQoLDA0ODw',
+    },
+  };
+  const PROOF = {
+    challengeId: '6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b',
+    challenge: 'ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8',
+    signature:
+      'hBGiQJZgHw-KoDFyB88tpMfetysqvJQcS_hfrczdUSsB2XvPkbl5SwTLrerv63xUGJ8zpH78Xx7VKHQC51puDw',
+  };
+
+  it('applies with the passphrase key (public half, salt and parameters only)', async () => {
+    const { fetch, calls } = mockFetch(() => json(201, created()));
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    await api.apply('pine', identity, 2027, { ...KEY, extra: 'dropped' } as typeof KEY);
+    await api.apply('pine', identity, undefined, KEY);
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), {
+      countyId: 'pine',
+      identity,
+      registrationYear: 2027,
+      passphraseKey: KEY,
+    });
+    assert.deepEqual(JSON.parse(calls[1]?.init.body as string), {
+      countyId: 'pine',
+      identity,
+      passphraseKey: KEY,
+    });
+  });
+
+  it('asks for the passphrase challenge with the code in the body and parses both answers', async () => {
+    const required = {
+      format: 'vs-passphrase-challenge/v1',
+      countyId: 'pine',
+      passphraseRequired: true,
+      challengeId: PROOF.challengeId,
+      challenge: PROOF.challenge,
+      expiresAt: '2026-12-04T12:02:00.000Z',
+      kdf: KEY.kdf,
+    };
+    const { fetch, calls } = mockFetch(() => json(200, required));
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    assert.deepEqual(await api.passphraseChallenge('pine', 'ABCD-EFGH-JKMN-PQRS'), required);
+    const call = calls[0] as Recorded;
+    assert.equal(call.url, '/api/county/pine/passkeys/register/passphrase-challenge');
+    assert.equal(call.init.method, 'POST');
+    assert.deepEqual(JSON.parse(call.init.body as string), {
+      enrollmentCode: 'ABCD-EFGH-JKMN-PQRS',
+    });
+    assert.ok(!call.url.includes('ABCD'));
+
+    const none = {
+      format: 'vs-passphrase-challenge/v1',
+      countyId: 'pine',
+      passphraseRequired: false,
+    };
+    const legacy = mockFetch(() => json(200, none));
+    assert.deepEqual(
+      await createApiClient({ cfg, target: DEV, fetch: legacy.fetch }).passphraseChallenge(
+        'pine',
+        'ABCD-EFGH-JKMN',
+      ),
+      none,
+    );
+    // Parameters outside the bounds (a forged answer) are refused by the schema.
+    for (const kdf of [
+      { ...KEY.kdf, memoryKiB: 1 << 20 },
+      { ...KEY.kdf, iterations: 1 },
+      { ...KEY.kdf, salt: 'AAEC' },
+    ]) {
+      const bad = mockFetch(() => json(200, { ...required, kdf }));
+      await rejectsWith(
+        createApiClient({ cfg, target: DEV, fetch: bad.fetch }).passphraseChallenge(
+          'pine',
+          'ABCD-EFGH-JKMN-PQRS',
+        ),
+        (e) => assert.equal(e.code, 'bad_response'),
+      );
+    }
+    // A server before the passphrase: 404 (the caller treats it as not required).
+    const old = mockFetch(() => json(404, { error: 'not_found', message: 'no' }));
+    await rejectsWith(
+      createApiClient({ cfg, target: DEV, fetch: old.fetch }).passphraseChallenge(
+        'pine',
+        'ABCD-EFGH-JKMN',
+      ),
+      (e) => assert.equal(e.status, 404),
+    );
+  });
+
+  it('sends the passphrase proof with the code only when there is one', async () => {
+    const { fetch, calls } = mockFetch(() => json(500, {}));
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    await assert.rejects(
+      api.passkeyRegisterOptions('pine', {
+        enrollmentCode: 'ABCD-EFGH-JKMN-PQRS',
+        passphraseProof: { ...PROOF, extra: 'dropped' } as typeof PROOF,
+      }),
+    );
+    await assert.rejects(api.passkeyRegisterOptions('pine', { enrollmentCode: 'ABCD-EFGH-JKMN' }));
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), {
+      enrollmentCode: 'ABCD-EFGH-JKMN-PQRS',
+      passphraseProof: PROOF,
+    });
+    assert.deepEqual(JSON.parse(calls[1]?.init.body as string), {
+      enrollmentCode: 'ABCD-EFGH-JKMN',
+    });
+  });
+
+  it('opts in to 16-character codes on approve, enrollment-code and recovery', async () => {
+    const { fetch, calls } = mockFetch(() => json(500, {}));
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    const id = randomUUID();
+    await assert.rejects(api.approve('pine', TOKEN, id));
+    await assert.rejects(api.issueEnrollmentCode('pine', TOKEN, id));
+    await assert.rejects(api.recovery('pine', TOKEN, id));
+    await assert.rejects(api.reject('pine', TOKEN, id, 'not_eligible'));
+    const bodies = calls.map((c) => JSON.parse(c.init.body as string) as unknown);
+    assert.deepEqual(bodies, [
+      { acceptLongCodes: true },
+      { acceptLongCodes: true },
+      { identityReverified: true, acceptLongCodes: true },
+      { reason: 'not_eligible' },
+    ]);
+  });
+
+  it('parses a 16-character code in a registrar answer', async () => {
+    const at = '2026-12-04T12:00:00.000Z';
+    const application = {
+      applicationId: randomUUID(),
+      countyId: 'pine',
+      status: 'registered',
+      reason: null,
+      identity,
+      statewideId: null,
+      submittedAt: at,
+      updatedAt: at,
+      decidedAt: at,
+      enrollment: {
+        principalCreated: true,
+        activePasskeys: 0,
+        activeCodeExpiresAt: '2026-12-18T12:00:00.000Z',
+      },
+    };
+    const answer = {
+      application,
+      enrollmentCode: {
+        code: 'ABCD-EFGH-JKMN-PQRS',
+        expiresAt: '2026-12-18T12:00:00.000Z',
+        purpose: 'initial',
+      },
+      stateContacted: true,
+    };
+    const { fetch } = mockFetch(() => json(200, answer));
+    const api = createApiClient({ cfg, target: DEV, fetch });
+    const result = await api.issueEnrollmentCode('pine', TOKEN, application.applicationId);
+    assert.equal(result.enrollmentCode?.code, 'ABCD-EFGH-JKMN-PQRS');
+  });
+});

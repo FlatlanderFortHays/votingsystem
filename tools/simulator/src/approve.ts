@@ -20,8 +20,18 @@
 // Every tier call is tried once with a short timeout; a county that fails is skipped and backs off.
 // Logs carry counties, counts, HTTP statuses and error codes only: never an application id, a code,
 // a token or an identity field.
+//
+// The enrollment passphrase (DESIGN 5, 6): approve and enrollment-code opt in to 16-character codes
+// (acceptLongCodes), as the new site's registrar page does, so an application filed with a
+// passphrase key gets its mailed-letter code (16 characters, 14 days) and one without gets the
+// legacy 12-character code. A held code may therefore live 14 days: still memory only, at most
+// SIM_MANUAL_CODES_MAX held. POST /sim/my-code releases a 16-character code only to a page that
+// says it can show one. An application gets at most SIM_CODES_PER_APPLICATION codes a day from
+// here (each new code allows 5 more passphrase guesses; review PP-3).
 import {
   listCounties,
+  LONG_ENROLLMENT_CODE_CHARS,
+  parseEnrollmentCode,
   RegistrarActionResponseSchema,
   RegistrarQueueSchema,
   SIM_AUTO_APPROVE,
@@ -37,6 +47,19 @@ import { isCheckedIn, pruneCheckIns } from './check-in.js';
 import { simErrorOf } from './jobs.js';
 import { simulatedLicences } from './register.js';
 import { SIM_ISSUED_CODES_FORMAT, SIM_ISSUED_CODES_MAX, SimDataError } from './store.js';
+
+/** The registrar bodies with the new site's opt-in to 16-character codes. */
+const CODE_BODY = { acceptLongCodes: true } as const;
+/** At most this many held codes (the oldest dropped first; as many as issued-codes.json keeps). */
+export const SIM_MANUAL_CODES_MAX = SIM_ISSUED_CODES_MAX;
+/**
+ * At most `max` 16-character codes per application per `windowMs` from the automatic simulated
+ * registrar (review PP-3): the first code and two replacements a day. In the demo the status
+ * token is the mailbox, and each new code allows 5 more passphrase guesses; without a limit, "Get
+ * a new code" in a loop would bound online guessing only by the rate limits. Memory only (a
+ * restart forgets it).
+ */
+export const SIM_CODES_PER_APPLICATION = { max: 3, windowMs: 86_400_000 } as const;
 import { NO_ANSWER, TierError, type TierCall } from './tiers.js';
 
 /** Per-application backoff after a refusal that is not about the county (10 s doubling, 10 min). */
@@ -66,6 +89,8 @@ export interface ApprovalMemory {
   readonly licences: Map<string, Set<string>>;
   /** issued-codes.json as last read or written (unexpired), null until the first pass reads it. */
   issued: Map<string, IssuedEntry> | null;
+  /** When each application got its codes within SIM_CODES_PER_APPLICATION.windowMs (ms). */
+  readonly codeTimes: Map<string, number[]>;
 }
 
 export function newApprovalMemory(): ApprovalMemory {
@@ -75,7 +100,29 @@ export function newApprovalMemory(): ApprovalMemory {
     unknownOurs: new Set(),
     licences: new Map(),
     issued: null,
+    codeTimes: new Map(),
   };
+}
+
+/** The application's codes within the window (older times dropped). */
+function recentCodeTimes(memory: ApprovalMemory, id: string, nowMs: number): number[] {
+  const times = (memory.codeTimes.get(id) ?? []).filter(
+    (t) => nowMs - t < SIM_CODES_PER_APPLICATION.windowMs,
+  );
+  if (times.length === 0) memory.codeTimes.delete(id);
+  else memory.codeTimes.set(id, times);
+  return times;
+}
+
+/** Records a code issued to the application now (bounded like the other per-application memory). */
+function noteCodeIssued(memory: ApprovalMemory, id: string, nowMs: number): void {
+  const times = recentCodeTimes(memory, id, nowMs);
+  memory.codeTimes.delete(id); // newest last, for the bound
+  memory.codeTimes.set(id, [...times, nowMs]);
+  for (const k of memory.codeTimes.keys()) {
+    if (memory.codeTimes.size <= APPROVAL_MEMORY_MAX) break;
+    memory.codeTimes.delete(k);
+  }
 }
 
 export interface ApprovalPassResult {
@@ -86,11 +133,16 @@ export interface ApprovalPassResult {
   waiting: boolean;
 }
 
-/** Drops expired manual codes (called whenever the status is read or a code is asked for). */
+/** Drops expired manual codes, and the oldest beyond SIM_MANUAL_CODES_MAX (called whenever the
+ *  status is read, a pass runs or a code is asked for). */
 export function pruneManualCodes(sim: SimContext): void {
   const now = sim.now().getTime();
   for (const [id, entry] of sim.manualCodes) {
     if (Date.parse(entry.expiresAt) <= now) sim.manualCodes.delete(id);
+  }
+  for (const id of sim.manualCodes.keys()) {
+    if (sim.manualCodes.size <= SIM_MANUAL_CODES_MAX) break;
+    sim.manualCodes.delete(id);
   }
 }
 
@@ -260,13 +312,20 @@ export async function runApprovalPass(
     applicationId: string,
     code: { code: string; expiresAt: string },
   ): void => {
+    sim.manualCodes.delete(applicationId); // newest last, for the cap
     sim.manualCodes.set(applicationId, {
       countyId,
       applicationId,
       code: code.code,
       expiresAt: code.expiresAt,
     });
+    pruneManualCodes(sim);
     issued.set(applicationId, { countyId, expiresMs: Date.parse(code.expiresAt) });
+    // Only a 16-character code counts: it is what passphrase guesses are spent on (a legacy
+    // 12-character code enrolls alone and expires in 15 minutes, so it may need renewing often).
+    if (parseEnrollmentCode(code.code)?.length === LONG_ENROLLMENT_CODE_CHARS) {
+      noteCodeIssued(memory, applicationId, sim.now().getTime());
+    }
     issuedThisPass.add(applicationId);
     codesIssued += 1; // every code the county issued to the simulated registrar this pass
     heldAny = true;
@@ -306,7 +365,7 @@ export async function runApprovalPass(
         const answer = await call({
           method: 'POST',
           path: `/registrar/applications/${id}/approve`,
-          body: {},
+          body: CODE_BODY,
           schema: RegistrarActionResponseSchema,
           once: true,
         });
@@ -383,6 +442,17 @@ export async function runApprovalPass(
       }
       // Not in the snapshot (pushed out of the 50 recent): the request came from the holder of its
       // status token; the county refuses (409) if it is not registered or already has a passkey.
+      // Enough codes for one day (review PP-3): no more, so a stolen status token cannot turn
+      // "Get a new code" into unbounded passphrase guessing. The voter re-registers in person.
+      if (
+        recentCodeTimes(memory, id, sim.now().getTime()).length >= SIM_CODES_PER_APPLICATION.max
+      ) {
+        sim.codeRequests.delete(id);
+        sim.log('warn', 'enrollment code not issued: daily limit for the application', {
+          county: countyId,
+        });
+        continue;
+      }
       if (budget.codes <= 0) {
         capHit = true;
         break;
@@ -392,7 +462,7 @@ export async function runApprovalPass(
         const answer = await call({
           method: 'POST',
           path: `/registrar/applications/${id}/enrollment-code`,
-          body: {},
+          body: CODE_BODY,
           schema: RegistrarActionResponseSchema,
           once: true,
         });

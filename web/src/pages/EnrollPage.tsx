@@ -2,7 +2,10 @@
 // - voter (/vote/enroll): an enrollment or recovery code from the voter's county registrar;
 // - staff (/manage/enroll): a code from Become a registrar / Become election admin (Dev options) or
 //   from `npm run admin:bootstrap`, for a county (any role) or the federal election office.
-// The code is never stored: it goes once to the tier, and the input is cleared on success.
+// The code is never stored: it goes once to the tier, and the input is cleared on success. The
+// enrollment passphrase (voters only): a 16-character code from a letter, or any code the county
+// says is bound to one, also needs the passphrase chosen when registering; it is checked in this
+// browser and never leaves it (PassphraseEntry). Staff codes never need one.
 import { useId, useState, type FormEvent } from 'react';
 import { findTier, type PasskeyRegisterVerifyResponse } from '@vs/shared';
 import { useApp } from '../app-context.js';
@@ -16,8 +19,16 @@ import {
   useTierDeployed,
 } from '../components.js';
 import { Link, useQueryParam } from '../router.js';
-import { formatEnrollmentCodeInput } from '../lib/codes.js';
-import { enrollWithCode } from '../lib/enroll.js';
+import { ENROLLMENT_CODE_PLACEHOLDER, formatEnrollmentCodeInput } from '../lib/codes.js';
+import { enrollWithCode, NO_PROVER } from '../lib/enroll.js';
+import { PASSPHRASE_ENROLL_HINT } from '../lib/passphrase.js';
+import { countyName } from '../lib/tiers.js';
+import {
+  isPassphraseEntryError,
+  PassphraseEnrollFields,
+  usePassphraseEnrollment,
+} from '../components/PassphraseEntry.js';
+import { ApiError } from '../lib/api.js';
 import { describeError } from '../lib/messages.js';
 import { PAGE_PATHS, registrarPath, signInPath } from '../lib/routes.js';
 import { createPasskey, passkeysSupported } from '../lib/webauthn.js';
@@ -32,8 +43,10 @@ const TITLES: Record<EnrollAudience, string> = {
 const LEADS: Record<EnrollAudience, string> = {
   voter:
     'Enter the one-time code a county registrar gave you: an enrollment code, or a recovery code ' +
-    'after a lost passkey. Your device then creates a passkey for this site, protected by your ' +
-    'PIN, fingerprint or face. Codes work once and expire 15 minutes after they are issued.',
+    'after a lost passkey. A code from a letter has 16 characters, needs the passphrase you chose ' +
+    'when you registered, and expires 14 days after it is issued; a code from the office has 12 ' +
+    'characters and expires after 15 minutes. Your device then creates a passkey for this site, ' +
+    'protected by your PIN, fingerprint or face.',
   staff:
     'Enter the one-time code from Become a registrar or Become election admin (Behind the ' +
     'scenes, Staff roles), or from npm run admin:bootstrap. Your device then creates a passkey for this ' +
@@ -58,13 +71,28 @@ export function EnrollPage({ audience }: { audience: EnrollAudience }) {
     result: PasskeyRegisterVerifyResponse;
   } | null>(null);
 
+  const passphrase = usePassphraseEnrollment();
+
   const enroll = async () => {
     setError(null);
     try {
-      const result = await enrollWithCode(api, tierId, code, createPasskey);
+      const result =
+        audience === 'voter'
+          ? await passphrase.enroll(api, tierId, code, createPasskey)
+          : await enrollWithCode(api, tierId, code, createPasskey, {
+              audience: 'staff',
+              passphrase: null,
+              prove: NO_PROVER,
+            });
       setCode(''); // single use: never kept
       setDone({ tierId, result });
     } catch (err) {
+      // The passphrase field shows its own error (none typed, or the county asked for one); a
+      // wrong passphrase is said at the field too.
+      if (isPassphraseEntryError(err)) return;
+      if (audience === 'voter' && err instanceof ApiError && err.code === 'passphrase_mismatch') {
+        return;
+      }
       setError(describeError(err));
     }
   };
@@ -163,7 +191,7 @@ export function EnrollPage({ audience }: { audience: EnrollAudience }) {
               autoComplete="one-time-code"
               autoCapitalize="characters"
               spellCheck={false}
-              placeholder="XXXX-XXXX-XXXX"
+              placeholder={audience === 'voter' ? ENROLLMENT_CODE_PLACEHOLDER : 'XXXX-XXXX-XXXX'}
               aria-describedby={`${id}-code-hint`}
               onChange={(e) => setCode(formatEnrollmentCodeInput(e.target.value))}
             />
@@ -171,12 +199,25 @@ export function EnrollPage({ audience }: { audience: EnrollAudience }) {
               Upper or lower case; spaces and hyphens are ignored.
             </p>
           </div>
+          {audience === 'voter' && (
+            <PassphraseEnrollFields
+              p={passphrase}
+              typed={code}
+              county={countyName(cfg, tierId)}
+              disabled={busy}
+              hint={PASSPHRASE_ENROLL_HINT}
+            />
+          )}
           <div aria-live="polite">
             <ErrorAlert message={error} />
           </div>
           <div className="actions">
             <button type="submit" disabled={busy} aria-busy={busy}>
-              {busy ? 'Waiting for your device…' : 'Create passkey'}
+              {busy
+                ? passphrase.checking !== null
+                  ? passphrase.checking.text
+                  : 'Waiting for your device…'
+                : 'Create passkey'}
             </button>
           </div>
         </form>

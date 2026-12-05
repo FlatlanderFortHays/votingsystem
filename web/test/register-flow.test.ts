@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   SIM_MY_CODE_FORMAT,
+  SimMyCodeRequestSchema,
   type ApplicationCreated,
   type ApplicationReason,
   type ApplicationStatus,
@@ -13,18 +14,20 @@ import {
   type SimMyCodeResponse,
 } from '@vs/shared';
 import { ApiError } from '../src/lib/api.js';
-import { EnrollmentCodeFormatError } from '../src/lib/enroll.js';
+import { EnrollmentCodeFormatError, PassphraseNeededError } from '../src/lib/enroll.js';
 import {
   ALREADY_REGISTERED_TEXT,
   CODE_GAVE_UP_TEXT,
   CODE_RETRY_DELAYS_MS,
   codeRetryDelayMs,
   currentStepText,
+  enrollProblemOf,
   flowReducer,
   initialFlowState,
   LOST_TEXT,
   MARK_TEXT,
   markerEffect,
+  myCodeRequest,
   nextCodeDelayMs,
   nextStatusDelayMs,
   noMatchText,
@@ -110,6 +113,7 @@ function codeState(over: Partial<Extract<FlowState, { step: 'code' }>> = {}) {
     problem: null,
     pausedUntilMs: null,
     gaveUp: false,
+    staleCode: null,
     ...over,
   };
 }
@@ -240,6 +244,7 @@ describe('flowReducer: checking', () => {
       problem: null,
       pausedUntilMs: null,
       gaveUp: false,
+      staleCode: null,
     });
     assert.deepEqual(
       flowReducer(s, { type: 'status', view: view('rejected', 'already_registered'), nowMs: T0 }),
@@ -587,9 +592,12 @@ describe('flowReducer: passkey and the end states', () => {
     );
   });
 
-  it('ask again -> a fresh code step; a status event is ignored', () => {
+  it('ask again -> a fresh code step that ignores the failed code; a status event is ignored', () => {
     const s = passkeyState({ problem: { kind: 'invalid_code' } });
-    assert.deepEqual(flowReducer(s, { type: 'ask_again', nowMs: T0 }), codeState());
+    assert.deepEqual(
+      flowReducer(s, { type: 'ask_again', nowMs: T0 }),
+      codeState({ staleCode: CODE }),
+    );
     assert.equal(flowReducer(s, { type: 'status', view: view('registered'), nowMs: T0 }), s);
     assert.equal(flowReducer(s, { type: 'code_answer', answer: answer(), nowMs: T0 }), s);
   });
@@ -631,12 +639,20 @@ describe('flowReducer: passkey and the end states', () => {
       { type: 'enroll_failed', error: new Error('x') },
       { type: 'restart' },
     ];
+    // The enrollment passphrase: the code step may also remember the code that just failed
+    // (staleCode, memory only) so the same code from the simulator counts as no code.
     for (const s of ALL_STATES) {
       for (const e of events) {
         const next = flowReducer(s, e);
-        const { code: _code, ...rest } = next as FlowState & { code?: unknown };
+        const {
+          code: _code,
+          staleCode: _stale,
+          ...rest
+        } = next as FlowState & { code?: unknown; staleCode?: unknown };
         assert.ok(!JSON.stringify(rest).includes(CODE), `${s.step}/${e.type}`);
-        if (next.step !== 'passkey') assert.ok(!JSON.stringify(next).includes(CODE));
+        if (next.step !== 'passkey' && next.step !== 'code') {
+          assert.ok(!JSON.stringify(next).includes(CODE));
+        }
       }
     }
   });
@@ -862,7 +878,28 @@ describe('outcome texts', () => {
       STATUS_CODE_NOTE,
       /anyone who has it can follow this application and collect its enrollment code, so keep it private until your passkey is created\.$/,
     );
-    assert.match(CODE_GAVE_UP_TEXT, /No new code is issued once this application has a passkey\.$/);
+    assert.match(CODE_GAVE_UP_TEXT, /No new code is issued once this application has a passkey,/);
+    // review PP-3: the simulated registrar's daily limit, and the way out.
+    assert.match(
+      CODE_GAVE_UP_TEXT,
+      /after 3 codes in one day \(each allows 5 passphrase tries\): then use "Lost your passkey\?" to register again with a new passphrase\.$/,
+    );
+  });
+
+  it('names the code that just failed in the my-code request (review PP-1)', () => {
+    const app = { countyId: 'pine', applicationId: APP_ID, statusToken: TOKEN };
+    assert.deepEqual(myCodeRequest(app, null), app);
+    assert.deepEqual(myCodeRequest(app, 'k7m2-qx9p-h3n8-0001'), {
+      ...app,
+      failedCode: 'K7M2-QX9P-H3N8-0001',
+    });
+    assert.deepEqual(myCodeRequest(app, 'K7M2-QX9P-H3N8'), {
+      ...app,
+      failedCode: 'K7M2-QX9P-H3N8',
+    });
+    assert.deepEqual(myCodeRequest(app, 'not a code'), app);
+    // The request schema the simulator parses accepts it.
+    assert.ok(SimMyCodeRequestSchema.safeParse(myCodeRequest(app, 'K7M2-QX9P-H3N8-0001')).success);
   });
 
   it('has the lost-application text', () => {
@@ -1022,5 +1059,72 @@ describe('the registration view (Phase 5a)', () => {
       progressSteps(v, NAMES).map((p) => p.mark),
       ['done', 'done', 'failed', 'pending', 'pending'],
     );
+  });
+});
+
+describe('the enrollment passphrase in the flow', () => {
+  const LONG = 'ABCD-EFGH-JKMN-PQRS';
+
+  it('a wrong passphrase is its own problem (the field says it; the code stays)', () => {
+    const s = passkeyState({ code: { code: LONG, expiresAt: LATER } });
+    const mismatch = new ApiError(400, 'passphrase_mismatch', 'That passphrase does not match');
+    assert.deepEqual(flowReducer(s, { type: 'enroll_failed', error: mismatch }), {
+      ...s,
+      problem: { kind: 'passphrase_mismatch' },
+    });
+    assert.deepEqual(enrollProblemOf(mismatch), { kind: 'passphrase_mismatch' });
+    assert.deepEqual(enrollProblemOf(new ApiError(400, 'invalid_code', 'x')), {
+      kind: 'invalid_code',
+    });
+    assert.deepEqual(enrollProblemOf(new ApiError(400, 'passphrase_challenge_invalid', 'x')), {
+      kind: 'other',
+      message: "The county's one-time challenge expired or was already used. Please try again.",
+    });
+    assert.deepEqual(enrollProblemOf(new PassphraseNeededError()), {
+      kind: 'other',
+      message: 'Type your passphrase.',
+    });
+  });
+
+  it('"Get a new code" after a cancelled code ignores that same code from the simulator', () => {
+    const failed = flowReducer(passkeyState({ code: { code: LONG, expiresAt: LATER } }), {
+      type: 'enroll_failed',
+      error: new ApiError(400, 'invalid_code', 'x'),
+    });
+    const asking = flowReducer(failed, { type: 'ask_again', nowMs: T0 });
+    assert.deepEqual(asking, codeState({ staleCode: LONG }));
+    // The simulated registrar has not replaced it yet: the same code is "no code yet".
+    const same = answer({ enrollmentCode: { code: LONG, expiresAt: LATER } });
+    const s1 = flowReducer(asking, { type: 'code_answer', answer: same, nowMs: T0 + 2000 });
+    assert.deepEqual(s1, codeState({ staleCode: LONG, attempts: 1 }));
+    // Asking again keeps remembering it.
+    const s2 = flowReducer(s1, { type: 'ask_again', nowMs: T0 + 3000 });
+    assert.deepEqual(s2, codeState({ staleCode: LONG }));
+    // A new code moves on to the passkey, and the stale one is forgotten.
+    const NEW = 'WXYZ-0123-4567-89AB';
+    const s3 = flowReducer(s2, {
+      type: 'code_answer',
+      answer: answer({ enrollmentCode: { code: NEW, expiresAt: LATER } }),
+      nowMs: T0 + 4000,
+    });
+    assert.deepEqual(s3, {
+      step: 'passkey',
+      app: APP,
+      view: view('registered'),
+      code: { code: NEW, expiresAt: LATER },
+      problem: null,
+    });
+    assert.ok(!JSON.stringify(s3).includes(LONG));
+  });
+
+  it('a 16-character code typed by hand goes to the passkey step', () => {
+    const s = codeState({ gaveUp: true });
+    assert.deepEqual(flowReducer(s, { type: 'code_typed', code: LONG }), {
+      step: 'passkey',
+      app: APP,
+      view: view('registered'),
+      code: { code: LONG, expiresAt: null },
+      problem: null,
+    });
   });
 });

@@ -1,7 +1,9 @@
 // Passkey enrollment, login and session wire shapes (DESIGN 6). Browser-safe (zod only).
 import { z } from 'zod';
+import { PassphraseKdfSchema } from './passphrase.js';
 import {
   B64u32Schema,
+  B64u64Schema,
   b64uString,
   BoardSeqSchema,
   IsoTimestampSchema,
@@ -73,8 +75,46 @@ export const AuthenticationResponseJsonSchema = z.object({
   clientExtensionResults: z.record(z.string(), z.unknown()),
 });
 
+// ---- the enrollment passphrase (DESIGN 6) ----
+// POST /passkeys/register/passphrase-challenge: a holder of a valid, usable code gets the salt and
+// parameters of the passphrase key stored with its registration, and a fresh single-use challenge
+// (stored hashed, 120 s, one open per code). A code without a key answers passphraseRequired false.
+export const PASSPHRASE_CHALLENGE_FORMAT = 'vs-passphrase-challenge/v1';
+export const PassphraseChallengeRequestSchema = z.strictObject({
+  enrollmentCode: z.string().min(1).max(32),
+});
+export const PassphraseChallengeNotRequiredSchema = z.strictObject({
+  format: z.literal(PASSPHRASE_CHALLENGE_FORMAT),
+  countyId: TierIdSchema, // the tier that answered ('federal' at federal)
+  passphraseRequired: z.literal(false),
+});
+export const PassphraseChallengeRequiredSchema = z.strictObject({
+  format: z.literal(PASSPHRASE_CHALLENGE_FORMAT),
+  countyId: TierIdSchema,
+  passphraseRequired: z.literal(true),
+  challengeId: UuidSchema,
+  challenge: B64u32Schema, // 32 random bytes
+  expiresAt: IsoTimestampSchema,
+  kdf: PassphraseKdfSchema, // with the salt
+});
+export const PassphraseChallengeResponseSchema = z.union([
+  PassphraseChallengeNotRequiredSchema,
+  PassphraseChallengeRequiredSchema,
+]);
+// The browser's proof: an Ed25519 signature (SIG_TAGS.enrollProof) by the passphrase key over the
+// payload of @vs/crypto/passphrase enrollProofPayload.
+export const PassphraseProofSchema = z.strictObject({
+  challengeId: UuidSchema,
+  challenge: B64u32Schema, // echoed; the county stores only its hash
+  signature: B64u64Schema,
+});
+
 export const PasskeyRegisterOptionsRequestSchema = z.union([
-  z.strictObject({ enrollmentCode: z.string().min(1).max(32) }),
+  z.strictObject({
+    enrollmentCode: z.string().min(1).max(32),
+    // New, optional: the old site never sends it (its registrations have no passphrase key).
+    passphraseProof: PassphraseProofSchema.optional(),
+  }),
   z.strictObject({}), // session flow: Authorization: Bearer <token>
 ]);
 export const PasskeyRegisterOptionsResponseSchema = z.strictObject({
@@ -136,6 +176,10 @@ export type WebAuthnCreationOptionsJson = z.infer<typeof WebAuthnCreationOptions
 export type WebAuthnRequestOptionsJson = z.infer<typeof WebAuthnRequestOptionsJsonSchema>;
 export type RegistrationResponseJson = z.infer<typeof RegistrationResponseJsonSchema>;
 export type AuthenticationResponseJson = z.infer<typeof AuthenticationResponseJsonSchema>;
+export type PassphraseChallengeRequest = z.infer<typeof PassphraseChallengeRequestSchema>;
+export type PassphraseChallengeResponse = z.infer<typeof PassphraseChallengeResponseSchema>;
+export type PassphraseChallengeRequired = z.infer<typeof PassphraseChallengeRequiredSchema>;
+export type PassphraseProof = z.infer<typeof PassphraseProofSchema>;
 export type PasskeyRegisterOptionsRequest = z.infer<typeof PasskeyRegisterOptionsRequestSchema>;
 export type PasskeyRegisterOptionsResponse = z.infer<typeof PasskeyRegisterOptionsResponseSchema>;
 export type PasskeyRegisterVerifyRequest = z.infer<typeof PasskeyRegisterVerifyRequestSchema>;

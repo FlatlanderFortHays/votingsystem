@@ -1,19 +1,25 @@
 // Passkey ceremonies as separate people (DESIGN 6, 20): each actor (the federal admin, a county
 // registrar, a simulated voter) has its own VirtualAuthenticator and talks to the tier exactly as
-// the website does: POST /passkeys/register/options + /verify with an enrollment code, then
-// POST /login/options + /verify. Sessions live in memory only. Nothing here logs or returns a code
-// or a token to anyone but its caller.
+// the website does: POST /passkeys/register/options + /verify with an enrollment code (a voter's
+// first asking POST /passkeys/register/passphrase-challenge and signing it with the passphrase
+// key), then POST /login/options + /verify. Sessions live in memory only. Nothing here logs or
+// returns a code, a token, a seed or a proof to anyone but its caller.
 import type {
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/server';
+import { b64uToBytes, bytesToB64u } from '@vs/crypto/ledger';
+import { signEnrollProof } from '@vs/crypto/passphrase';
 import {
   LoginOptionsResponseSchema,
   LoginVerifyResponseSchema,
+  parseEnrollmentCode,
   PasskeyRegisterOptionsResponseSchema,
   PasskeyRegisterVerifyResponseSchema,
+  PassphraseChallengeResponseSchema,
   type LoginVerifyResponse,
   type PasskeyRegisterVerifyResponse,
+  type PassphraseProof,
 } from '@vs/shared';
 import { VirtualAuthenticator, type PersistedCredential } from '@vs/virtual-authenticator';
 import { InterruptedError } from './errors.js';
@@ -35,24 +41,103 @@ export function newAuthenticator(
   });
 }
 
-/** Enrolls a new passkey in `va` with a one-time enrollment code (the /enroll page's ceremony). */
+/**
+ * How a voter's enrollment proves the passphrase (DESIGN 5, 6, 20): `seed` is the simulated voter's
+ * passphrase seed, or null for a voter whose registrations predate it (legacy: the county then
+ * needs no proof; if it does, the enrollment fails with passphrase_required).
+ */
+export interface EnrollPassphrase {
+  seed: Uint8Array | null;
+}
+
+/**
+ * The passphrase proof for one code (the passkey step's challenge, as the website does it), or null
+ * when the county says the code needs none. Simulation shortcut: a simulated voter has no
+ * passphrase; its random seed stands in for the Argon2id output, so no KDF runs, and the signature
+ * is the one the website makes. The challenge, the signature and the code are never logged.
+ */
+async function passphraseProof(
+  client: TierClient,
+  tierId: string,
+  enrollmentCode: string,
+  seed: Uint8Array | null,
+  signal: AbortSignal,
+): Promise<PassphraseProof | null> {
+  const challenge = await client.call(
+    tierId,
+    {
+      method: 'POST',
+      path: '/passkeys/register/passphrase-challenge',
+      body: { enrollmentCode },
+      schema: PassphraseChallengeResponseSchema,
+    },
+    signal,
+  );
+  // The proof is bound to the tier that issued the challenge: an answer for another is refused.
+  if (challenge.countyId !== tierId)
+    throw new TierError('tier_error', tierId, 200, 'invalid_answer');
+  if (!challenge.passphraseRequired) return null;
+  if (seed === null) throw new TierError('tier_error', tierId, 400, 'passphrase_required');
+  const canonicalCode = parseEnrollmentCode(enrollmentCode);
+  if (canonicalCode === null) throw new Error('the enrollment code is not well-formed');
+  const signature = signEnrollProof(seed, {
+    countyId: challenge.countyId,
+    challengeId: challenge.challengeId,
+    challenge: b64uToBytes(challenge.challenge),
+    expiresAtMs: Date.parse(challenge.expiresAt),
+    canonicalCode,
+  });
+  return {
+    challengeId: challenge.challengeId,
+    challenge: challenge.challenge,
+    signature: bytesToB64u(signature),
+  };
+}
+
+/**
+ * Enrolls a new passkey in `va` with a one-time enrollment code (the /enroll page's ceremony).
+ * `passphrase` null (staff: setup, become-registrar/admin): no challenge call, exactly as the staff
+ * page. Otherwise (a voter) the county is first asked whether the code needs the passphrase, and a
+ * proof is sent with the options when it does.
+ */
 export async function enrollWithCode(
   client: TierClient,
   tierId: string,
   va: VirtualAuthenticator,
   enrollmentCode: string,
   signal: AbortSignal,
+  passphrase: EnrollPassphrase | null = null,
 ): Promise<PasskeyRegisterVerifyResponse> {
-  const options = await client.call(
-    tierId,
-    {
-      method: 'POST',
-      path: '/passkeys/register/options',
-      body: { enrollmentCode },
-      schema: PasskeyRegisterOptionsResponseSchema,
-    },
-    signal,
-  );
+  const askOptions = async () => {
+    const proof =
+      passphrase === null
+        ? null
+        : await passphraseProof(client, tierId, enrollmentCode, passphrase.seed, signal);
+    try {
+      return await client.call(
+        tierId,
+        {
+          method: 'POST',
+          path: '/passkeys/register/options',
+          body: proof === null ? { enrollmentCode } : { enrollmentCode, passphraseProof: proof },
+          schema: PasskeyRegisterOptionsResponseSchema,
+        },
+        signal,
+      );
+    } catch (error) {
+      // A retried options request (its first answer lost) finds its challenge already spent.
+      if (proof !== null && error instanceof TierError) {
+        if (error.errorCode === 'passphrase_challenge_invalid') return null;
+      }
+      throw error;
+    }
+  };
+  // One fresh challenge after a spent one (not a wrong passphrase: that is never retried here).
+  let options = await askOptions();
+  options ??= await askOptions();
+  if (options === null) {
+    throw new TierError('tier_error', tierId, 400, 'passphrase_challenge_invalid');
+  }
   const response = va.createCredential(
     options.options as unknown as PublicKeyCredentialCreationOptionsJSON,
   );

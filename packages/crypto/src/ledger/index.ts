@@ -14,6 +14,14 @@ export {
 } from './bytes.js';
 export { bytesToB64u, b64uToBytes } from './base64url.js';
 export { sha256, sha512 } from './hash.js';
+export {
+  KEY_TAGS,
+  ENROLLMENT_CODE_V2_TAG,
+  hmacSha256,
+  deriveTierSubkey,
+  keyedEnrollmentCodeHash,
+} from './keyed.js';
+export type { KeyTag } from './keyed.js';
 export { canonicalize, canonicalizeToBytes } from './jcs.js';
 export {
   SIG_TAGS,

@@ -1,15 +1,28 @@
 // The authn HTTP routes at a county or federal tier (spec 9.1, 10.3): passkey enrollment (enrollment code or
 // session), discoverable login, session view, logout and the passkey list.
 //
+// The enrollment passphrase (DESIGN 6): a code bound to a passphrase key enrolls only with a proof
+// that the holder knows the passphrase chosen at registration. POST
+// /passkeys/register/passphrase-challenge releases the key's salt and parameters with a one-time
+// challenge, only to a holder of a valid usable code; POST /passkeys/register/options then spends
+// that challenge and verifies the browser's Ed25519 signature against the stored public key, under
+// the code row lock, before any WebAuthn challenge exists for the code. Wrong proofs count in
+// enrollment_codes.proof_failures (5: the code is cancelled). Whether a proof is needed is decided
+// only by what is stored for the code, never by what the client sends.
+//
 // simplewebauthn verification does no I/O, but it always runs outside a transaction so a slow
 // verify never holds a row lock or a pooled client.
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { bytesToB64u } from '@vs/crypto/ledger';
+import { b64uToBytes, bytesToB64u } from '@vs/crypto/ledger';
+import { verifyEnrollProof } from '@vs/crypto/passphrase';
 import {
   EmptyRequestSchema,
   LoginOptionsRequestSchema,
   LoginVerifyRequestSchema,
   parseEnrollmentCode,
+  PASSPHRASE_CHALLENGE_FORMAT,
+  PASSPHRASE_MISMATCH_MESSAGE,
+  PassphraseChallengeRequestSchema,
   PasskeyRegisterOptionsRequestSchema,
   PasskeyRegisterVerifyRequestSchema,
   VIA_FOR_PURPOSE,
@@ -20,10 +33,12 @@ import {
   type PasskeyList,
   type PasskeyRegisterOptionsResponse,
   type PasskeyRegisterVerifyResponse,
+  type PassphraseChallengeResponse,
+  type PassphraseProof,
   type PrincipalRole,
   type SessionView,
 } from '@vs/shared';
-import { isUniqueViolation, withTransaction } from '../db.js';
+import { isUniqueViolation, withTransaction, type PoolClient } from '../db.js';
 import type { TierContext, TierExtension } from '../extension.js';
 import { HttpError, parseOrBadRequest } from '../http.js';
 import { clientRateLimiter, enforceClientRateLimit, RATE_LIMITS } from '../rate-limit.js';
@@ -33,14 +48,17 @@ import {
   deleteStaleChallenges,
   insertChallenge,
 } from './challenges.js';
-import type { SessionInfo } from './contract.js';
+import type { AuthHooks, EnrollmentCodeCancelled, SessionInfo } from './contract.js';
 import {
   codeIsOpen,
   codeIsUsable,
   findCodeById,
+  findCodeIdByCanonical,
   incrementCodeAttempts,
   markCodeUsed,
+  recordProofFailure,
   ROLE_FOR_PURPOSE,
+  type EnrollmentCodeRow,
 } from './enrollment-codes.js';
 import {
   findPasskeyForLogin,
@@ -51,9 +69,10 @@ import {
   passkeyExists,
   recordPasskeyUse,
 } from './passkeys.js';
+import { loadPassphraseKey } from './passphrase-keys.js';
 import { loadPrincipal, type PrincipalRow } from './principals.js';
+import { issueProofChallenge, spendProofChallenge } from './proof-challenges.js';
 import { createSession, revokeSession, sessionStillValid, sessionView } from './sessions.js';
-import { hashEnrollmentCode } from './tokens.js';
 import {
   authenticationOptions,
   registrationOptions,
@@ -75,12 +94,58 @@ const challengeInvalid = (): HttpError =>
 const loginFailed = (): HttpError => new HttpError(401, 'login_failed', 'login failed');
 const tooManyPasskeys = (): HttpError =>
   new HttpError(409, 'too_many_passkeys', `at most ${MAX_ACTIVE_PASSKEYS} passkeys per person`);
+const passphraseRequired = (): HttpError =>
+  new HttpError(
+    400,
+    'passphrase_required',
+    'this code needs the passphrase chosen at registration',
+  );
+const passphraseChallengeInvalid = (): HttpError =>
+  new HttpError(
+    400,
+    'passphrase_challenge_invalid',
+    'the passphrase challenge is unknown, used or expired',
+  );
+// The one answer to every wrong proof, the fifth (which cancels the code) included: it never says
+// what failed.
+const passphraseMismatch = (): HttpError =>
+  new HttpError(400, 'passphrase_mismatch', PASSPHRASE_MISMATCH_MESSAGE);
+
+/** What the code-flow options transaction decided; the route throws only after it committed. */
+type CodeOptionsOutcome =
+  | { kind: 'invalid_code' }
+  | { kind: 'passphrase_required' }
+  | { kind: 'passphrase_challenge_invalid' }
+  | {
+      kind: 'passphrase_mismatch';
+      failures: number;
+      cancelled: boolean;
+      role: PrincipalRole;
+      hook: HookResult;
+    }
+  | {
+      kind: 'started';
+      principal: PrincipalRow;
+      code: EnrollmentCodeRow;
+      active: Awaited<ReturnType<typeof listActivePasskeys>>;
+      challenge: { id: string; challenge: Uint8Array };
+    };
+
+/** What the code-cancelled hook left to do after the commit, and whether it failed. */
+interface HookResult {
+  afterCommit: (() => void) | null;
+  failed: boolean;
+}
 
 function displayName(ctx: TierContext, role: PrincipalRole): string {
   return `${ctx.tier.name} ${role}`;
 }
 
-export function createAuthRoutes(ctx: TierContext, requireSession: RequireSession): TierExtension {
+export function createAuthRoutes(
+  ctx: TierContext,
+  requireSession: RequireSession,
+  hooks: AuthHooks = {},
+): TierExtension {
   const limiterClock = { now: (): number => ctx.now().getTime() };
   // Visitors and local callers (hosting spec 3.1) have separate budgets.
   const codeLimiter = clientRateLimiter(RATE_LIMITS.enrollmentCode, ctx.env, limiterClock);
@@ -105,40 +170,159 @@ export function createAuthRoutes(ctx: TierContext, requireSession: RequireSessio
     return options as unknown as PasskeyRegisterOptionsResponse['options'];
   }
 
+  /**
+   * Inside a transaction: the code a canonical code names, locked, with its principal locked first
+   * (the lock order everywhere: principal, then its code, then the code's proof challenge, then
+   * WebAuthn challenges / board). Null for anything that makes the code invalid: unknown, principal
+   * missing / disabled / of another tier, used, superseded (cancelled included), expired, out of
+   * attempts, or a purpose that does not fit the principal's role.
+   */
+  async function lockUsableCode(
+    client: PoolClient,
+    canonical: string,
+    now: Date,
+  ): Promise<{ principal: PrincipalRow; code: EnrollmentCodeRow } | null> {
+    const found = await findCodeIdByCanonical(client, ctx.identity, canonical);
+    if (found === null) return null;
+    const principal = await loadPrincipal(client, found.principalId, true);
+    if (!principal || principal.status !== 'active' || principal.countyId !== ctx.tier.id) {
+      return null;
+    }
+    const code = await findCodeById(client, found.id, true);
+    if (!code || !codeIsUsable(code, now) || ROLE_FOR_PURPOSE[code.purpose] !== principal.role) {
+      return null;
+    }
+    return { principal, code };
+  }
+
+  /**
+   * The code-cancelled hook (the county's application event) inside a SAVEPOINT: whatever it
+   * throws (a lock or statement timeout, a constraint, a transient database error) is rolled back
+   * to the savepoint and logged by the caller without secrets, so the failure count and the
+   * cancellation still commit and the answer is still passphrase_mismatch. Without the savepoint an
+   * error would roll back the fifth count, so the cap of 5 would never bite while it persisted.
+   */
+  async function runCancelledHook(
+    client: PoolClient,
+    event: EnrollmentCodeCancelled,
+  ): Promise<HookResult> {
+    const hook = hooks.onEnrollmentCodeCancelled;
+    if (hook === undefined) return { afterCommit: null, failed: false };
+    await client.query('SAVEPOINT vs_code_cancelled_hook');
+    try {
+      const after = await hook(client, event);
+      await client.query('RELEASE SAVEPOINT vs_code_cancelled_hook');
+      return { afterCommit: typeof after === 'function' ? after : null, failed: false };
+    } catch {
+      // The error itself is not logged: it may quote a row. Only that it failed (after commit).
+      await client.query('ROLLBACK TO SAVEPOINT vs_code_cancelled_hook');
+      await client.query('RELEASE SAVEPOINT vs_code_cancelled_hook');
+      return { afterCommit: null, failed: true };
+    }
+  }
+
+  // ---- the passphrase challenge (a code bound to a passphrase key) ----
+  async function passphraseChallenge(
+    request: FastifyRequest,
+  ): Promise<PassphraseChallengeResponse> {
+    // One budget with the options route (the same limiter instance).
+    enforceClientRateLimit(codeLimiter, request, ctx.env.webMode);
+    const body = parseOrBadRequest(PassphraseChallengeRequestSchema, request.body);
+    const canonical = parseEnrollmentCode(body.enrollmentCode);
+    if (canonical === null) throw invalidCode();
+    const now = ctx.now();
+    const answer = await withTransaction(
+      ctx.pool,
+      async (client): Promise<PassphraseChallengeResponse | null> => {
+        const locked = await lockUsableCode(client, canonical, now);
+        if (locked === null) return null;
+        const keyId = locked.code.passphraseKeyId;
+        if (keyId === null) {
+          // Nothing written: a code without a key enrolls with the code alone.
+          return {
+            format: PASSPHRASE_CHALLENGE_FORMAT,
+            countyId: ctx.tier.id,
+            passphraseRequired: false,
+          };
+        }
+        const key = await loadPassphraseKey(client, keyId);
+        if (key === null) throw new Error('enrollment code names a missing passphrase key');
+        const issued = await issueProofChallenge(client, { codeId: locked.code.id, now });
+        // The salt leaves the county only here, only to a holder of a valid, usable code.
+        return {
+          format: PASSPHRASE_CHALLENGE_FORMAT,
+          countyId: ctx.tier.id,
+          passphraseRequired: true,
+          challengeId: issued.id,
+          challenge: bytesToB64u(issued.challenge),
+          expiresAt: issued.expiresAt.toISOString(),
+          kdf: key.kdf,
+        };
+      },
+    );
+    if (answer === null) throw invalidCode();
+    return answer;
+  }
+
   // ---- register options: enrollment-code flow ----
   async function codeOptions(
     request: FastifyRequest,
     enrollmentCode: string,
+    proof: PassphraseProof | undefined,
   ): Promise<PasskeyRegisterOptionsResponse> {
     enforceClientRateLimit(codeLimiter, request, ctx.env.webMode);
     const canonical = parseEnrollmentCode(enrollmentCode);
     if (canonical === null) throw invalidCode();
     const now = ctx.now();
-    const codeHash = Buffer.from(hashEnrollmentCode(canonical));
-    const started = await withTransaction(ctx.pool, async (client) => {
-      // Lock order everywhere: principal, then its codes, then passkeys / board.
-      const found = await client.query<{ principal_id: string }>(
-        'SELECT principal_id FROM enrollment_codes WHERE code_hash = $1',
-        [codeHash],
-      );
-      const principalId = found.rows[0]?.principal_id;
-      if (principalId === undefined) return null;
-      const principal = await loadPrincipal(client, principalId, true);
-      if (!principal || principal.status !== 'active' || principal.countyId !== ctx.tier.id) {
-        return null;
-      }
-      const locked = await client.query<{ id: string }>(
-        'SELECT id FROM enrollment_codes WHERE code_hash = $1 FOR UPDATE',
-        [codeHash],
-      );
-      const codeId = locked.rows[0]?.id;
-      if (codeId === undefined) return null;
-      const code = await findCodeById(client, codeId);
-      if (!code || !codeIsUsable(code, now) || ROLE_FOR_PURPOSE[code.purpose] !== principal.role) {
-        return null;
-      }
+    // One transaction. The callback returns its outcome instead of throwing, so a spent proof
+    // challenge and a counted wrong passphrase commit (a throw would roll them back).
+    const outcome = await withTransaction(ctx.pool, async (client): Promise<CodeOptionsOutcome> => {
+      const locked = await lockUsableCode(client, canonical, now);
+      if (locked === null) return { kind: 'invalid_code' };
+      const { principal, code } = locked;
+      // Decided by what is stored for the code; a code without a key ignores any proof sent.
+      const keyId = code.passphraseKeyId;
+      if (keyId !== null && proof === undefined) return { kind: 'passphrase_required' };
       const active = await listActivePasskeys(client, principal.id);
-      if (active.length >= MAX_ACTIVE_PASSKEYS) throw tooManyPasskeys();
+      if (active.length >= MAX_ACTIVE_PASSKEYS) throw tooManyPasskeys(); // nothing written yet
+      if (keyId !== null && proof !== undefined) {
+        const challengeBytes = b64uToBytes(proof.challenge, 32);
+        const spent = await spendProofChallenge(client, {
+          id: proof.challengeId,
+          codeId: code.id,
+          challenge: challengeBytes,
+          now,
+        });
+        // A presented challenge of this code is spent either way; not a wrong passphrase.
+        if (spent === null) return { kind: 'passphrase_challenge_invalid' };
+        const key = await loadPassphraseKey(client, keyId);
+        if (key === null) throw new Error('enrollment code names a missing passphrase key');
+        const verified = verifyEnrollProof(
+          key.publicKey,
+          {
+            countyId: ctx.tier.id,
+            challengeId: proof.challengeId,
+            challenge: challengeBytes,
+            expiresAtMs: spent.expiresAt.getTime(),
+            canonicalCode: canonical,
+          },
+          b64uToBytes(proof.signature, 64),
+        );
+        if (!verified) {
+          const failure = await recordProofFailure(client, code.id, now);
+          let hook: HookResult = { afterCommit: null, failed: false };
+          if (failure.cancelled) {
+            hook = await runCancelledHook(client, {
+              codeId: code.id,
+              principalId: principal.id,
+              passphraseKeyId: keyId,
+              reason: 'passphrase_failures',
+              at: now,
+            });
+          }
+          return { kind: 'passphrase_mismatch', ...failure, role: principal.role, hook };
+        }
+      }
       await incrementCodeAttempts(client, code.id);
       await deleteStaleChallenges(client, now);
       await deleteOpenRegisterChallenges(client, { enrollmentCodeId: code.id });
@@ -149,17 +333,41 @@ export function createAuthRoutes(ctx: TierContext, requireSession: RequireSessio
         now,
         ttlMs: challengeTtlMs,
       });
-      return { principal, code, active, challenge };
+      return { kind: 'started', principal, code, active, challenge };
     });
-    if (started === null) throw invalidCode();
+    switch (outcome.kind) {
+      case 'invalid_code':
+        throw invalidCode();
+      case 'passphrase_required':
+        throw passphraseRequired();
+      case 'passphrase_challenge_invalid':
+        throw passphraseChallengeInvalid();
+      case 'passphrase_mismatch':
+        // Counts only: never the code, challenge, signature, salt or key.
+        ctx.log('info', 'passphrase proof refused', { failures: outcome.failures });
+        if (outcome.cancelled) {
+          ctx.log('warn', 'enrollment code cancelled after wrong passphrases', {
+            role: outcome.role,
+          });
+          if (outcome.hook.failed) {
+            ctx.log('error', 'enrollment code cancelled, but its record hook failed', {
+              role: outcome.role,
+            });
+          }
+          outcome.hook.afterCommit?.();
+        }
+        throw passphraseMismatch();
+      case 'started':
+        break;
+    }
     return {
-      challengeId: started.challenge.id,
-      role: started.principal.role,
-      via: VIA_FOR_PURPOSE[started.code.purpose],
+      challengeId: outcome.challenge.id,
+      role: outcome.principal.role,
+      via: VIA_FOR_PURPOSE[outcome.code.purpose],
       options: await creationOptions(
-        started.principal,
-        started.challenge.challenge,
-        started.active,
+        outcome.principal,
+        outcome.challenge.challenge,
+        outcome.active,
       ),
     };
   }
@@ -352,10 +560,15 @@ export function createAuthRoutes(ctx: TierContext, requireSession: RequireSessio
   return {
     name: 'authn',
     register(app: FastifyInstance): void {
+      app.post('/passkeys/register/passphrase-challenge', async (request) =>
+        passphraseChallenge(request),
+      );
       app.post('/passkeys/register/options', async (request) => {
         const body = parseOrBadRequest(PasskeyRegisterOptionsRequestSchema, request.body);
-        const code = (body as { enrollmentCode?: string }).enrollmentCode;
-        return code !== undefined ? codeOptions(request, code) : sessionOptions(request);
+        if ('enrollmentCode' in body) {
+          return codeOptions(request, body.enrollmentCode, body.passphraseProof);
+        }
+        return sessionOptions(request);
       });
       app.post('/passkeys/register/verify', async (request) => registerVerify(request));
       app.post('/login/options', async (request) => loginOptions(request));

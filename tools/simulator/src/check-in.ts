@@ -17,6 +17,13 @@
 // leaves the application `submitted`, so the simulator rejects it as the registrar (best effort)
 // and the automatic simulated registrar never approves it either way.
 //
+// The enrollment passphrase (DESIGN 5, 6): the new site's recovery application carries a NEW
+// passphrase key, and its recovery code (16 characters) needs that new passphrase. The page says it
+// can show such a code with `acceptLongCodes`, which is forwarded to recover-account only when sent
+// (the deployed older site never sends it; its recovery applications carry no key, so their codes
+// stay 12 characters). A county refusing with long_code_not_accepted (a key but no opt-in) is passed
+// on as 409 with a reload hint, and the vehicle is rejected as for no_registration.
+//
 // Logs carry the county and the outcome or error code only: never an application id, a token, a
 // code or an identity field.
 import {
@@ -28,6 +35,7 @@ import {
   SimRecoveryCheckInRequestSchema,
   RegistrarActionResponseSchema,
   type RecoverAccountResponse,
+  type RegistrarRejectReason,
   type SimCheckInResponse,
   type SimRecoveryResponse,
 } from '@vs/shared';
@@ -47,6 +55,14 @@ const RECOVERY_REFUSALS: Readonly<Record<string, string>> = {
   held_for_review: 'the registration is held for a human registrar to review',
   registration_year_passed: 'this application is for a year that has passed; start again',
   invalid_status: 'this application was already decided; start again',
+  long_code_not_accepted: 'This page is out of date: reload it and start the recovery again.',
+};
+
+/** Refusals after which the vehicle is rejected, with the reason the registrar gives. */
+const REJECT_AS: Readonly<Record<string, RegistrarRejectReason>> = {
+  no_registration: 'identity_not_verified',
+  held_for_review: 'duplicate_application',
+  long_code_not_accepted: 'other',
 };
 
 /** Drops expired entries (older than SIM_CHECK_IN.ttlMs) and the oldest beyond SIM_CHECK_IN.max. */
@@ -156,7 +172,10 @@ export async function recoveryCheckIn(
       {
         method: 'POST',
         path: `/registrar/applications/${applicationId}/recover-account`,
-        body: { identityReverified: true },
+        body: {
+          identityReverified: true,
+          ...(request.acceptLongCodes === true ? { acceptLongCodes: true } : {}),
+        },
         schema: RecoverAccountResponseSchema,
         once: true,
         maxTries: 1,
@@ -173,8 +192,9 @@ export async function recoveryCheckIn(
           code: error.errorCode,
           client: clientTag,
         });
-        if (error.errorCode === 'no_registration' || error.errorCode === 'held_for_review') {
-          await rejectVehicle(sim, countyId, applicationId, error.errorCode, signal);
+        const rejectAs = REJECT_AS[error.errorCode];
+        if (rejectAs !== undefined) {
+          await rejectVehicle(sim, countyId, applicationId, rejectAs, signal);
         }
         throw new SimHttpError(409, error.errorCode, text);
       }
@@ -245,7 +265,7 @@ async function rejectVehicle(
   sim: SimContext,
   countyId: string,
   applicationId: string,
-  why: 'no_registration' | 'held_for_review',
+  reason: RegistrarRejectReason,
   signal: AbortSignal,
 ): Promise<void> {
   const session = sim.registrars.get(countyId);
@@ -255,9 +275,7 @@ async function rejectVehicle(
       {
         method: 'POST',
         path: `/registrar/applications/${applicationId}/reject`,
-        body: {
-          reason: why === 'no_registration' ? 'identity_not_verified' : 'duplicate_application',
-        },
+        body: { reason },
         schema: RegistrarActionResponseSchema,
         once: true,
         maxTries: 1,

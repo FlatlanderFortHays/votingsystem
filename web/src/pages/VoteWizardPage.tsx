@@ -11,10 +11,19 @@
 //   this browser, the DMV check-in, the county / state DMV / federal checks, the passkey, the
 //   verified open elections, and the ballot's own checklist.
 // Server text, election names and team names are rendered as text only.
+// The enrollment passphrase (DESIGN 5, 15): "Your details" (register, and "Lost your passkey?")
+// asks for a passphrase, turns it into a key in a Web Worker and hands the wizard only the key's
+// public half for the application; the passphrase is cleared at once and never stored or sent.
 import { useEffect, useMemo, useReducer, useRef, useState, type RefObject } from 'react';
-import { ElectionIdSchema, type PasskeyView, type VoterRegistrationsView } from '@vs/shared';
+import {
+  ElectionIdSchema,
+  type IdentityInput,
+  type PasskeyView,
+  type VoterRegistrationsView,
+} from '@vs/shared';
 import { useApp } from '../app-context.js';
 import { ApplicationForm } from '../components/ApplicationForm.js';
+import { PassphraseFields } from '../components/PassphraseFields.js';
 import { ProgressSteps } from '../components/ProgressSteps.js';
 import {
   CheckingStep,
@@ -36,6 +45,14 @@ import {
 } from '../components.js';
 import { demoYearText, type DemoYearView } from '../lib/demo-year.js';
 import { describeError, isSessionEnded, reasonText, STATUS_LABELS } from '../lib/messages.js';
+import {
+  PASSPHRASE_CHECK_IN_NOTE,
+  PASSPHRASE_KEY_FAILED,
+  PASSPHRASE_RECOVERY_CODE_HINT,
+  passphraseFieldErrors,
+  type PassphraseFieldErrors,
+} from '../lib/passphrase.js';
+import { makePassphraseKeyOffThread } from '../lib/passphrase-runner.js';
 import { fixedDelay } from '../lib/polling.js';
 import {
   ALREADY_REGISTERED_TEXT,
@@ -455,6 +472,43 @@ function DetailsStep({
 }: BodyProps & { state: StateOf<'details'> }) {
   const recover = state.mode === 'recover';
   const year = state.year ?? 'this year';
+  // The passphrase: React state only while typed; cleared once its key is made.
+  const [pass, setPass] = useState({ passphrase: '', confirm: '' });
+  const [passErrors, setPassErrors] = useState<PassphraseFieldErrors>({
+    passphrase: null,
+    confirm: null,
+  });
+  const [progress, setProgress] = useState<number | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const passRef = useRef<HTMLInputElement>(null);
+
+  const checkPassphrase = (
+    names: { givenName: string; familyName: string },
+    focus: boolean,
+  ): boolean => {
+    const errs = passphraseFieldErrors(pass.passphrase, pass.confirm, names);
+    setPassErrors(errs);
+    setFailure(null);
+    if (focus && errs.passphrase !== null) passRef.current?.focus();
+    return errs.passphrase === null && errs.confirm === null;
+  };
+
+  const makeKey = async (identity: IdentityInput): Promise<boolean> => {
+    setFailure(null);
+    setProgress(0);
+    try {
+      const passphraseKey = await makePassphraseKeyOffThread(pass.passphrase, setProgress);
+      setPass({ passphrase: '', confirm: '' });
+      dispatch({ type: 'details_done', identity, passphraseKey });
+      return true;
+    } catch {
+      setFailure(PASSPHRASE_KEY_FAILED); // everything typed is kept
+      return false;
+    } finally {
+      setProgress(null);
+    }
+  };
+
   return (
     <>
       {recover ? (
@@ -488,7 +542,28 @@ function DetailsStep({
         title={recover ? 'Your details (passkey recovery)' : 'Your details'}
         submitLabel="Continue to the DMV check-in"
         samples={offersSampleIdentities(state.mode)}
-        onDetails={(identity) => dispatch({ type: 'details_done', identity })}
+        busyLabel="Preparing your passphrase key…"
+        extraFields={
+          <PassphraseFields
+            mode={state.mode}
+            passphrase={pass.passphrase}
+            confirm={pass.confirm}
+            onChange={(next) => {
+              setPassErrors((e) => ({
+                passphrase: next.passphrase === pass.passphrase ? e.passphrase : null,
+                confirm: next.confirm === pass.confirm ? e.confirm : null,
+              }));
+              setPass(next);
+            }}
+            errors={passErrors}
+            progress={progress}
+            failure={failure}
+            disabled={progress !== null}
+            passphraseRef={passRef}
+          />
+        }
+        beforeSubmit={checkPassphrase}
+        onDetails={makeKey}
       />
       <div className="actions">
         <button
@@ -528,7 +603,12 @@ function CheckInStep({
       }
       let created;
       try {
-        created = await api.apply(state.county, state.identity, registrationYear);
+        created = await api.apply(
+          state.county,
+          state.identity,
+          registrationYear,
+          state.passphraseKey ?? undefined,
+        );
       } catch (error) {
         dispatch({ type: 'apply_failed', error });
         return;
@@ -602,6 +682,7 @@ function CheckInStep({
           duplicate checks run.
         </p>
       )}
+      {state.passphraseKey !== null && <p className="hint">{PASSPHRASE_CHECK_IN_NOTE}</p>}
       <div aria-live="polite">
         {state.problem !== null && (
           <Alert tone={state.retryDelayMs !== null ? 'info' : 'error'}>
@@ -762,6 +843,7 @@ function RecoveryStep({
         onFailed={(error) => dispatch({ type: 'recovery_enroll_failed', error })}
         onAskAgain={null}
         onSignIn={() => dispatch({ type: 'go_sign_in' })}
+        passphraseHint={PASSPHRASE_RECOVERY_CODE_HINT}
       />
       <p>
         Code not working?{' '}

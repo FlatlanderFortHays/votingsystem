@@ -14,6 +14,23 @@
 // passkey?": a fresh application whose details match a registration of this county for the
 // current year re-proves the voter's identity; the registration's account then gets a recovery
 // code (its passkeys revoked) and the fresh application is rejected as a duplicate.
+//
+// The enrollment passphrase (DESIGN 6): a voter code is bound to a passphrase key when the
+// registration has one, and is then a mailed letter (16 characters, 14 days) that enrolls only with
+// a proof of that passphrase. Which key:
+//   - approve (a new account) and /enrollment-code: the account's newest registered application's
+//     key (no account yet: the application's own), so a registered renewal without a passkey needs
+//     the renewal's, and a renewal held for review never decides it (passphraseKeyForAccount);
+//   - /recovery (the older registrar route): the same key. The registrar never handles a voter's
+//     passphrase; a voter who forgot it uses recover-account. A passphrase chosen in an earlier
+//     recover-account is NOT remembered: a later code from these routes needs the registration's;
+//   - recover-account ("Lost your passkey?"): the fresh (proving) application's key, the new
+//     passphrase chosen for the recovery. A fresh application without one (the old site) gets a
+//     12-character code that enrolls alone: it is handed over in person.
+// The deployed old site cannot show a 16-character code, so the county answers one only to a
+// request with `acceptLongCodes: true`. Without it: approve issues no code (and creates no
+// principal; a later code request does), and the other routes answer 409 long_code_not_accepted
+// before writing anything.
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   clientRateLimiter,
@@ -32,10 +49,10 @@ import {
 import { readCurrentYear } from '@vs/server-core/lifecycle';
 import {
   DmvVerifyResponseSchema,
-  EmptyRequestSchema,
   identitiesMatch,
   RECOVER_ACCOUNT_FORMAT,
   RecoveryRequestSchema,
+  RegistrarCodeRequestSchema,
   RegistryResponseSchema,
   RejectRequestSchema,
   type EnrollmentCodeIssue,
@@ -51,6 +68,7 @@ import {
   insertApplicationEvent,
   listQueue,
   loadApplication,
+  passphraseKeyForAccount,
   setPrincipal,
   toRegistrarView,
   type ApplicationRow,
@@ -84,30 +102,56 @@ async function viewOf(
   return view;
 }
 
+const longCodeNotAccepted = (): HttpError =>
+  new HttpError(
+    409,
+    'long_code_not_accepted',
+    'this registration has a passphrase, so its code has 16 characters; reload the page and try again',
+  );
+
+/**
+ * The passphrase key a voter code issued for `row` is bound to: its account's newest registered
+ * application's key (passphraseKeyForAccount), or with no account yet the application's own.
+ */
+async function codeKeyFor(q: Queryable, row: ApplicationRow): Promise<string | null> {
+  return row.principalId === null
+    ? row.passphraseKeyId
+    : passphraseKeyForAccount(q, row.principalId);
+}
+
 async function lockForAction(client: PoolClient, id: string): Promise<ApplicationRow> {
   const row = await loadApplication(client, id, { forUpdate: true });
   if (row === null) throw new HttpError(404, 'not_found');
   return row;
 }
 
-/** Ensures the registered application has a voter principal and issues it a code. */
+/**
+ * Ensures the registered application has a voter principal and issues it a code, bound to
+ * `passphraseKeyId` (null: a 12-character code that enrolls alone).
+ */
 async function ensurePrincipalAndCode(
   deps: CountyRegistrationDeps,
   client: PoolClient,
   row: ApplicationRow,
+  passphraseKeyId: string | null,
 ): Promise<IssuedEnrollmentCode> {
   let principalId = row.principalId;
   if (principalId === null) {
     principalId = (await deps.auth.createPrincipal(client, { role: 'voter' })).principalId;
     await setPrincipal(client, row.id, principalId, deps.ctx.now());
   }
-  return deps.auth.issueEnrollmentCode(client, { principalId, purpose: 'initial' });
+  return deps.auth.issueEnrollmentCode(client, {
+    principalId,
+    purpose: 'initial',
+    passphraseKeyId,
+  });
 }
 
 async function approve(
   deps: CountyRegistrationDeps,
   session: SessionInfo,
   id: string,
+  acceptLongCodes: boolean,
 ): Promise<RegistrarActionResponse> {
   const { ctx, peers, stateId } = deps;
   // 1. Load (no lock: the decision below is a conditional update).
@@ -228,7 +272,9 @@ async function approve(
   }
 
   // 6. Apply the state's answer; a registered voter gets a principal and an enrollment code (a
-  // renewal was linked to its account by applyStateOutcome, so it gets none).
+  // renewal was linked to its account by applyStateOutcome, so it gets none). A code bound to the
+  // application's passphrase key has 16 characters: without the page's opt-in, no principal and no
+  // code are created here (enrollmentCode null; a later code request issues it).
   const outcome = registry.body;
   return withTransaction(ctx.pool, async (client) => {
     await applyStateOutcome(client, id, outcome, {
@@ -238,8 +284,12 @@ async function approve(
     });
     const current = await lockForAction(client, id);
     let code: IssuedEnrollmentCode | null = null;
-    if (current.status === 'registered' && current.principalId === null) {
-      code = await ensurePrincipalAndCode(deps, client, current);
+    if (
+      current.status === 'registered' &&
+      current.principalId === null &&
+      (current.passphraseKeyId === null || acceptLongCodes)
+    ) {
+      code = await ensurePrincipalAndCode(deps, client, current, current.passphraseKeyId);
     }
     return {
       application: await viewOf(deps, client, id),
@@ -259,6 +309,7 @@ async function recoverAccount(
   deps: CountyRegistrationDeps,
   session: SessionInfo,
   id: string,
+  acceptLongCodes: boolean,
 ): Promise<RecoverAccountResponse> {
   const { ctx, auth } = deps;
   const result = await withTransaction(ctx.pool, async (client) => {
@@ -280,13 +331,17 @@ async function recoverAccount(
         `this county has not reached ${app.registrationYear} yet; try again in a few seconds`,
       );
     }
+    // The recovery code is bound to the fresh application's passphrase key (the new passphrase):
+    // a page that cannot show its 16 characters gets nothing written.
+    const recoveryKeyId = app.passphraseKeyId;
+    if (recoveryKeyId !== null && !acceptLongCodes) throw longCodeNotAccepted();
     // 2. The registration it matches: same licence, this county and year, every detail equal.
     const { rows } = await client.query<{ id: string }>(
       `SELECT id FROM applications
         WHERE county_id = $1 AND licence_number = $2 AND registration_year = $3 AND id <> $4
           AND status IN ('registered', 'pending_review')
         ORDER BY submitted_at, id
-        FOR UPDATE`,
+        FOR NO KEY UPDATE`, // not FOR UPDATE: see loadApplication (a code cancellation's FK check)
       [ctx.tier.id, app.identity.licenceNumber, app.registrationYear, id],
     );
     let target: ApplicationRow | null = null;
@@ -320,14 +375,22 @@ async function recoverAccount(
     let code: IssuedEnrollmentCode | null = null;
     if (target.status === 'registered' && principalId !== null && passkeys > 0) {
       await auth.revokeAllPasskeys(client, { principalId, reason: 'recovery' });
-      code = await auth.issueEnrollmentCode(client, { principalId, purpose: 'recovery' });
+      code = await auth.issueEnrollmentCode(client, {
+        principalId,
+        purpose: 'recovery',
+        passphraseKeyId: recoveryKeyId,
+      });
       outcome = 'recovered';
     } else if (target.status === 'registered') {
       if (principalId === null) {
         principalId = (await auth.createPrincipal(client, { role: 'voter' })).principalId;
         await setPrincipal(client, target.id, principalId, at);
       }
-      code = await auth.issueEnrollmentCode(client, { principalId, purpose: 'initial' });
+      code = await auth.issueEnrollmentCode(client, {
+        principalId,
+        purpose: 'initial',
+        passphraseKeyId: recoveryKeyId,
+      });
       outcome = 'code_issued';
     } else if (principalId !== null && passkeys > 0) {
       // Held for review: revoke (e.g. a stolen device), but no code while held.
@@ -425,8 +488,8 @@ export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegist
   app.post('/registrar/applications/:id/approve', async (request) => {
     const session = await registrar(request);
     const id = applicationIdParam(request.params);
-    parseOrBadRequest(EmptyRequestSchema, request.body);
-    return approve(deps, session, id);
+    const body = parseOrBadRequest(RegistrarCodeRequestSchema, request.body);
+    return approve(deps, session, id, body.acceptLongCodes === true);
   });
 
   app.post(
@@ -470,7 +533,7 @@ export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegist
     async (request): Promise<RegistrarActionResponse> => {
       const session = await codeWriter(request);
       const id = applicationIdParam(request.params);
-      parseOrBadRequest(EmptyRequestSchema, request.body);
+      const body = parseOrBadRequest(RegistrarCodeRequestSchema, request.body);
       const result = await withTransaction(ctx.pool, async (client) => {
         const row = await lockForAction(client, id);
         if (row.status !== 'registered') throw new HttpError(409, 'not_registered');
@@ -480,7 +543,10 @@ export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegist
           );
           if ((summary?.activePasskeys ?? 0) > 0) throw new HttpError(409, 'already_enrolled');
         }
-        const code = await ensurePrincipalAndCode(deps, client, row);
+        // A mailed letter bound to the registration's passphrase (never the registrar's to know).
+        const keyId = await codeKeyFor(client, row);
+        if (keyId !== null && body.acceptLongCodes !== true) throw longCodeNotAccepted();
+        const code = await ensurePrincipalAndCode(deps, client, row, keyId);
         // Who issued it (THREAT_MODEL R-1): the audit trail, not the log, is the record.
         await insertApplicationEvent(client, {
           applicationId: id,
@@ -510,8 +576,8 @@ export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegist
     async (request): Promise<RecoverAccountResponse> => {
       const session = await codeWriter(request);
       const id = applicationIdParam(request.params);
-      parseOrBadRequest(RecoveryRequestSchema, request.body);
-      return recoverAccount(deps, session, id);
+      const body = parseOrBadRequest(RecoveryRequestSchema, request.body);
+      return recoverAccount(deps, session, id, body.acceptLongCodes === true);
     },
   );
 
@@ -520,7 +586,7 @@ export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegist
     async (request): Promise<RegistrarActionResponse> => {
       const session = await codeWriter(request);
       const id = applicationIdParam(request.params);
-      parseOrBadRequest(RecoveryRequestSchema, request.body);
+      const body = parseOrBadRequest(RecoveryRequestSchema, request.body);
       const result = await withTransaction(ctx.pool, async (client) => {
         const row = await lockForAction(client, id);
         // A voter held for review (pending_review) keeps the passkeys enrolled while registered,
@@ -533,10 +599,20 @@ export function registerRegistrarRoutes(app: FastifyInstance, deps: CountyRegist
         if (principalId === null) throw new HttpError(409, 'not_enrolled');
         const summary = (await auth.describePrincipals(client, [principalId])).get(principalId);
         if ((summary?.activePasskeys ?? 0) === 0) throw new HttpError(409, 'not_enrolled');
+        // A registered voter's code needs the registration's passphrase (the account's newest
+        // registered application's key); checked before anything is revoked. A held voter gets
+        // no code.
+        const keyId =
+          row.status === 'registered' ? await passphraseKeyForAccount(client, principalId) : null;
+        if (keyId !== null && body.acceptLongCodes !== true) throw longCodeNotAccepted();
         await auth.revokeAllPasskeys(client, { principalId, reason: 'recovery' });
         const code =
           row.status === 'registered'
-            ? await auth.issueEnrollmentCode(client, { principalId, purpose: 'recovery' })
+            ? await auth.issueEnrollmentCode(client, {
+                principalId,
+                purpose: 'recovery',
+                passphraseKeyId: keyId,
+              })
             : null;
         await insertApplicationEvent(client, {
           applicationId: id,

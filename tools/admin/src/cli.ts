@@ -6,12 +6,22 @@
 // The database URL is found exactly like the launcher finds it (DATABASE_URL_<TIER>, real
 // environment over the env file). Nothing secret is printed except the code itself; the database
 // URL never is.
+//
+// The code is stored under the tier's keyed hash (DESIGN 6), so the command also loads the tier's
+// signing key the way the launcher does (TIER_SIGNING_KEY_<TIER>, else keys/<tier>.key in
+// VS_KEYS_DIR or the default keys dir) and checks it against the config's publicKey: a code hashed
+// with another key would never work. No key material is printed.
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs, parseEnv } from 'node:util';
 import { envSuffix, findTier } from '@vs/shared';
-import { DEFAULT_CONFIG_PATH, loadJurisdictionsConfig, REPO_ROOT } from '@vs/shared/node';
-import { createPool } from '@vs/server-core';
+import {
+  DEFAULT_CONFIG_PATH,
+  DEFAULT_KEYS_DIR,
+  loadJurisdictionsConfig,
+  REPO_ROOT,
+} from '@vs/shared/node';
+import { createPool, loadTierIdentity, type TierIdentity } from '@vs/server-core';
 import { bootstrapAdmin, bootstrapRegistrar } from '@vs/server-core/auth';
 
 const PREFIX = 'admin:bootstrap:';
@@ -116,6 +126,7 @@ export async function runBootstrap(
   const tierId = values.tier;
   let tierName: string;
   let tierKind: 'county' | 'federal';
+  let tierPublicKey: string | null;
   try {
     const cfg = loadJurisdictionsConfig(resolve(values.config ?? DEFAULT_CONFIG_PATH));
     const tier = findTier(cfg, tierId);
@@ -129,6 +140,7 @@ export async function runBootstrap(
     }
     tierName = tier.name;
     tierKind = tier.kind;
+    tierPublicKey = tier.publicKey;
   } catch (error) {
     err(`${PREFIX} ${(error as Error).message}`);
     return 1;
@@ -154,16 +166,37 @@ export async function runBootstrap(
   }
   const ttlMs = codeTtlMs(merged.ENROLLMENT_CODE_TTL_MS, err);
 
+  // The tier's identity hashes the code (it never leaves this process; nothing of it is printed).
+  let identity: TierIdentity;
+  try {
+    const envSecretKey = merged[`TIER_SIGNING_KEY_${envSuffix(tierId)}`];
+    identity = await loadTierIdentity({
+      tierId,
+      kind: tierKind,
+      keysDir: resolve(merged.VS_KEYS_DIR || DEFAULT_KEYS_DIR),
+      envSecretKey: envSecretKey === undefined || envSecretKey === '' ? null : envSecretKey,
+      expectedPublicKey: tierPublicKey,
+      warn: (m) => err(`${PREFIX} warning: ${m}`),
+    });
+  } catch (error) {
+    err(`${PREFIX} cannot load the signing key of ${tierId}: ${(error as Error).message}`);
+    return 1;
+  }
+
   const pool = createPool(databaseUrl, 1);
   try {
     if (tierKind === 'federal') {
-      const result = await bootstrapAdmin(pool, { codeTtlMs: ttlMs });
+      const result = await bootstrapAdmin(pool, { codeTtlMs: ttlMs, codeHasher: identity });
       out(`Election admin enrollment code for ${tierName}: ${result.code}`);
       out(`It expires at ${clockTime(result.expiresAt)} (in ${inMinutes(ttlMs)}) and works once.`);
       out(`Open the website's /enroll page, choose "Federal election office" and enter the code.`);
       return 0;
     }
-    const result = await bootstrapRegistrar(pool, { countyId: tierId, codeTtlMs: ttlMs });
+    const result = await bootstrapRegistrar(pool, {
+      countyId: tierId,
+      codeTtlMs: ttlMs,
+      codeHasher: identity,
+    });
     out(`Registrar enrollment code for ${tierName}: ${result.code}`);
     out(`It expires at ${clockTime(result.expiresAt)} (in ${inMinutes(ttlMs)}) and works once.`);
     out(`Open the website's /enroll page, choose ${tierName} and enter the code.`);

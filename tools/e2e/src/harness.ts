@@ -361,10 +361,12 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
         // A one-connection superuser pool, so the running tier keeps the app role's connections.
         const pool = createPool(superuserUrlFor(demoDb(countyId).database), 1);
         try {
+          // The code is hashed with the county's own key (DESIGN 6), as admin:bootstrap does.
           const out = await bootstrapRegistrar(pool, {
             countyId,
             codeTtlMs: 900_000,
             now: clock.now,
+            codeHasher: await cluster.identity(countyId),
           });
           return { principalId: out.principalId, code: out.code, expiresAt: out.expiresAt };
         } finally {
@@ -374,7 +376,11 @@ export async function startCluster(options: StartClusterOptions = {}): Promise<E
       async bootstrapAdmin() {
         const pool = createPool(superuserUrlFor(demoDb(cfg.federal.id).database), 1);
         try {
-          const out = await bootstrapAdmin(pool, { codeTtlMs: 900_000, now: clock.now });
+          const out = await bootstrapAdmin(pool, {
+            codeTtlMs: 900_000,
+            now: clock.now,
+            codeHasher: await cluster.identity(cfg.federal.id),
+          });
           return { principalId: out.principalId, code: out.code, expiresAt: out.expiresAt };
         } finally {
           await pool.end();

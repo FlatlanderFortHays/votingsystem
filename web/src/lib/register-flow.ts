@@ -6,16 +6,23 @@
 // explicit events (the page performs the requests and the storage side effects), the polling
 // schedule, the progress steps and every outcome text, so web/test covers all of it under Node.
 //
-// The enrollment code lives only in the 'passkey' state (memory) and is never written anywhere.
+// The enrollment code lives only in the 'passkey' state (memory) and is never written anywhere;
+// the 'code' step may also remember the code that just failed (staleCode, memory only) so a
+// simulator answer with that same code counts as "no code yet"; the next my-code request names it
+// (failedCode), so the simulator drops it and its registrar issues a new one. The passphrase is
+// never in any state here.
 // The "already registered" outcome carries exactly one fact: the flow shows no other application's
 // id, status, code or county.
-import type {
-  AccountKind,
-  ApplicationCreated,
-  ApplicationReason,
-  ApplicationRegistrationView,
-  ApplicationStatusView,
-  SimMyCodeResponse,
+import {
+  formatEnrollmentCode,
+  parseEnrollmentCode,
+  type AccountKind,
+  type ApplicationCreated,
+  type ApplicationReason,
+  type ApplicationRegistrationView,
+  type ApplicationStatusView,
+  type SimMyCodeRequest,
+  type SimMyCodeResponse,
 } from '@vs/shared';
 import { ApiError } from './api.js';
 import { EnrollmentCodeFormatError } from './enroll.js';
@@ -54,7 +61,37 @@ export interface HeldCode {
   code: string;
   expiresAt: string | null; // null: typed by hand
 }
-export type FlowProblem = { kind: 'invalid_code' } | { kind: 'other'; message: string };
+export type FlowProblem =
+  | { kind: 'invalid_code' }
+  // The enrollment passphrase: the county's one generic answer to a wrong passphrase proof.
+  | { kind: 'passphrase_mismatch' }
+  | { kind: 'other'; message: string };
+
+/**
+ * The POST /sim/my-code request: the application's handle and, when the code that just failed is
+ * known (staleCode), that code, so the simulator drops it if it still holds it and asks its
+ * registrar for a new one (review PP-1). A code that does not parse is left out.
+ */
+export function myCodeRequest(app: FlowApp, staleCode: string | null): SimMyCodeRequest {
+  const request: SimMyCodeRequest = {
+    countyId: app.countyId,
+    applicationId: app.applicationId,
+    statusToken: app.statusToken,
+  };
+  const canonical = staleCode === null ? null : parseEnrollmentCode(staleCode);
+  if (canonical !== null) request.failedCode = formatEnrollmentCode(canonical);
+  return request;
+}
+
+/** What a failed code enrollment shows (the wizard's recovery step uses it too). */
+export function enrollProblemOf(err: unknown): FlowProblem {
+  if (err instanceof ApiError && err.code === 'invalid_code') return { kind: 'invalid_code' };
+  if (err instanceof ApiError && err.code === 'passphrase_mismatch') {
+    return { kind: 'passphrase_mismatch' };
+  }
+  if (err instanceof EnrollmentCodeFormatError) return { kind: 'other', message: err.message };
+  return { kind: 'other', message: describeError(err) };
+}
 
 export type FlowState =
   | { step: 'form'; notice: 'lost' | null }
@@ -80,6 +117,8 @@ export type FlowState =
       problem: string | null;
       pausedUntilMs: number | null;
       gaveUp: boolean;
+      /** The code that just failed or expired (memory only): the same code again is no code. */
+      staleCode: string | null;
     }
   | {
       step: 'passkey';
@@ -136,7 +175,7 @@ function checking(
   return { step: 'checking', app, view, polls, statusSinceMs, problem: null, pausedUntilMs: null };
 }
 
-function freshCode(app: FlowApp, view: FlowView): Code {
+function freshCode(app: FlowApp, view: FlowView, staleCode: string | null = null): Code {
   return {
     step: 'code',
     app,
@@ -145,6 +184,7 @@ function freshCode(app: FlowApp, view: FlowView): Code {
     problem: null,
     pausedUntilMs: null,
     gaveUp: false,
+    staleCode,
   };
 }
 
@@ -270,7 +310,7 @@ export function flowReducer(state: FlowState, event: FlowEvent): FlowState {
         const answer = event.answer;
         if (!sameApp(state.app, answer)) return state;
         if (answer.status !== 'registered') return checking(state.app, state.view, 0, event.nowMs);
-        if (answer.enrollmentCode !== null) {
+        if (answer.enrollmentCode !== null && answer.enrollmentCode.code !== state.staleCode) {
           return {
             step: 'passkey',
             app: state.app,
@@ -328,24 +368,17 @@ export function flowReducer(state: FlowState, event: FlowEvent): FlowState {
           problem: null,
         };
       }
-      if (event.type === 'ask_again') return freshCode(state.app, state.view);
+      if (event.type === 'ask_again') return freshCode(state.app, state.view, state.staleCode);
       return state;
 
     case 'passkey':
       if (event.type === 'enrolled') {
         return { step: 'enrolled', app: state.app, boardSeq: event.boardSeq };
       }
-      if (event.type === 'enroll_failed') {
-        const err = event.error;
-        const problem: FlowProblem =
-          err instanceof ApiError && err.code === 'invalid_code'
-            ? { kind: 'invalid_code' }
-            : err instanceof EnrollmentCodeFormatError
-              ? { kind: 'other', message: err.message }
-              : { kind: 'other', message: describeError(err) };
-        return { ...state, problem };
-      }
-      if (event.type === 'ask_again') return freshCode(state.app, state.view);
+      if (event.type === 'enroll_failed')
+        return { ...state, problem: enrollProblemOf(event.error) };
+      // "Get a new code" after this code failed or expired: the same code is not asked for again.
+      if (event.type === 'ask_again') return freshCode(state.app, state.view, state.code.code);
       return state;
 
     default:
@@ -543,7 +576,8 @@ export const STATUS_CODE_NOTE =
 export const CODE_GAVE_UP_TEXT =
   'The simulated registrar issues your code within a few seconds of asking, but none has ' +
   'arrived. Ask again, or enter a code a registrar gave you. No new code is issued once this ' +
-  'application has a passkey.';
+  'application has a passkey, or after 3 codes in one day (each allows 5 passphrase tries): ' +
+  'then use "Lost your passkey?" to register again with a new passphrase.';
 
 /**
  * What the page does with this tab's resume marker (vs.registerFlow) on entering `next.step` from

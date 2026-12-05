@@ -21,8 +21,8 @@ shares, database passwords) are never in this repository.
 - **Least privilege.** The app role gets only the privileges listed under each table. Where it may
   `UPDATE`, it is usually limited to named columns (the "App role may change" column). It cannot
   create, alter or drop anything, or switch off a trigger.
-- **Append-only history.** Triggers refuse every `UPDATE`, `DELETE` and `TRUNCATE` on 17 tables (SQLSTATE `VS001`):
-  `board_entries`, `ballots`, `election_records`, `election_manifests`, `spoiled_ballots`, `demo_year_records`, `count_basis`, `decryption_shares`, `results`, `application_events`, `registry_events`, `fingerprint_flags`, `election_trustee_keys`, `election_admin_actions`, `election_ballot_options`, `election_ballot_labels`, `demo_year_actions`.
+- **Append-only history.** Triggers refuse every `UPDATE`, `DELETE` and `TRUNCATE` on 18 tables (SQLSTATE `VS001`):
+  `board_entries`, `ballots`, `election_records`, `election_manifests`, `spoiled_ballots`, `demo_year_records`, `count_basis`, `decryption_shares`, `results`, `passphrase_keys`, `application_events`, `registry_events`, `fingerprint_flags`, `election_trustee_keys`, `election_admin_actions`, `election_ballot_options`, `election_ballot_labels`, `demo_year_actions`.
 - **The database checks the chains itself.** A board entry must extend the hash chain (`VS002`),
   and an election step must follow the one before it (`VS003`).
 - **No usable secrets at rest.** Enrollment codes, session tokens and application status tokens
@@ -65,8 +65,10 @@ can be recomputed, and the three tiers compare their copies (THREAT_MODEL S03).
 | [`count_basis`](#count_basis) | yes | yes | yes | Federal's signed count basis for an election (Phase 5b, DESIGN §12): for each county what federal saw at the county, its state and itself, the two-of-three outcome and the agreed sealed totals. |
 | [`decryption_shares`](#decryption_shares) | yes | yes | yes | The trustees' decryption shares (one per trustee, county, contest and option) this tier verified, each with its Chaum–Pedersen proof (DESIGN §8.6). |
 | [`results`](#results) | yes | yes | yes | This tier's result per county (Phase 5b): counted (the decrypted counts of the agreed totals, when this tier's own totals equal them), disputed (they differ; no numbers) or withheld. |
+| [`passphrase_keys`](#passphrase_keys) | yes | yes | yes | The public half of a passphrase key (Ed25519), with its salt and Argon2id parameters, one per application: the voter's browser derives the key from the passphrase chosen when registering. |
+| [`enrollment_proof_challenges`](#enrollment_proof_challenges) | yes | yes | yes | One-time challenges for the passphrase proof: the browser signs one with the passphrase key before a code may start a passkey enrollment. |
 | [`applications`](#applications) | yes |  |  | Voter registration applications. |
-| [`application_events`](#application_events) | yes |  |  | The county's audit trail: every application status change and every registrar action on a voter's credentials (enrollment code issued, passkey recovery), with the registrar's id. |
+| [`application_events`](#application_events) | yes |  |  | The county's audit trail: every application status change and every registrar action on a voter's credentials (enrollment code issued, passkey recovery), with the registrar's id, and every code the county cancelled after five wrong passphrases (`enrollment_code_cancelled`, actor `county`, on the application that owns the code's passphrase key). |
 | [`sync_cursors`](#sync_cursors) | yes | yes |  | How far this tier has read a peer's event feed: a county reads its state's `registry_events`, a state reads federal's `fingerprint_flags`. |
 | [`alias_links`](#alias_links) | yes |  |  | County only: which voter (principal) holds which anonymous alias in an election (DESIGN §10.1). |
 | [`roster_pushes`](#roster_pushes) | yes |  |  | County only: which of the county's roster entries its state and federal have acknowledged (the voting-passkey call and its retry loop). |
@@ -215,6 +217,26 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'vs: election record %/% does not extend the lifecycle', NEW.election_id, NEW.seq
       USING ERRCODE = 'VS003';
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+```
+
+### `vs_enrollment_code_forward_only`
+
+Keeps an enrollment code's counters and stamps moving forward: refuses lowering `attempts` or `proof_failures`, or changing a `used_at` or `superseded_at` once set (SQLSTATE `VS007`), so a cancelled or used code cannot be revived. It fires for the owner role too.
+
+```sql
+CREATE OR REPLACE FUNCTION vs_enrollment_code_forward_only()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+  IF NEW.attempts < OLD.attempts OR NEW.proof_failures < OLD.proof_failures
+     OR (OLD.used_at IS NOT NULL AND NEW.used_at IS DISTINCT FROM OLD.used_at)
+     OR (OLD.superseded_at IS NOT NULL AND NEW.superseded_at IS DISTINCT FROM OLD.superseded_at) THEN
+    RAISE EXCEPTION 'vs: enrollment codes only move forward' USING ERRCODE = 'VS007';
   END IF;
   RETURN NEW;
 END;
@@ -684,14 +706,16 @@ Privileges:
 
 ### `enrollment_codes`
 
-One-time codes for creating a passkey: first enrollment, recovery, or the first registrar or admin (a bootstrap code).
+One-time codes for creating a passkey: first enrollment, recovery, or the first registrar or admin (a bootstrap code). A voter code for a registration with a passphrase (`passphrase_key_id`) is a mailed letter: 16 characters, 14 days, and enrolling needs a proof of that passphrase too; other codes have 12 characters and last 15 minutes.
 
 **Where:** every tier. **Append-only:** no.
 
 What protects it:
 
-- Stored only as a tagged SHA-256 hash (`code_hash`): the database never holds a usable code.
-- They expire, are single use, and count failed attempts.
+- Stored only as a hash (`code_hash`): the database never holds a usable code. Version 2 (`code_hash_version`, every code issued since the enrollment passphrase) is HMAC-SHA256 under a key derived from the tier's signing key, which is not in the database, so a copy of the table alone cannot be used to check a guessed code. Version 1 (a tagged SHA-256, older rows) keeps working until the code is used or expires.
+- They expire, are single use, and count failed attempts (`attempts`: ceremonies started and failed passkey checks).
+- Wrong passphrase proofs count separately (`proof_failures`): the fifth cancels the code (`superseded_at`), recorded on the application by the county.
+- Counters and stamps only move forward: a trigger refuses lowering `attempts` or `proof_failures` or changing a set `used_at` or `superseded_at` (`VS007`), for the owner role too. A passphrase key goes only with a voter code and a version 2 hash (CHECKs).
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -704,15 +728,23 @@ What protects it:
 | `expires_at` | `timestamp with time zone` | yes |  |  |
 | `used_at` | `timestamp with time zone` |  |  | yes |
 | `superseded_at` | `timestamp with time zone` |  |  | yes |
+| `code_hash_version` | `smallint` | yes | `1` |  |
+| `passphrase_key_id` | `uuid` |  |  |  |
+| `proof_failures` | `integer` | yes | `0` | yes |
 
 Constraints:
 
 - `enrollment_codes_pkey`: `PRIMARY KEY (id)`
 - `enrollment_codes_code_hash_key`: `UNIQUE (code_hash)`
+- `enrollment_codes_passphrase_key_id_fkey`: `FOREIGN KEY (passphrase_key_id) REFERENCES passphrase_keys(id)`
 - `enrollment_codes_principal_id_fkey`: `FOREIGN KEY (principal_id) REFERENCES principals(id)`
 - `enrollment_codes_attempts_check`: `CHECK (attempts >= 0)`
 - `enrollment_codes_code_hash_check`: `CHECK (octet_length(code_hash) = 32)`
+- `enrollment_codes_code_hash_version_check`: `CHECK (code_hash_version = ANY (ARRAY[1, 2]))`
 - `enrollment_codes_county_purposes`: `CHECK (purpose = ANY (ARRAY['initial'::text, 'recovery'::text, 'registrar_bootstrap'::text]))` *(county only)*
+- `enrollment_codes_passphrase_keyed`: `CHECK (passphrase_key_id IS NULL OR code_hash_version = 2)`
+- `enrollment_codes_passphrase_voter_only`: `CHECK (passphrase_key_id IS NULL OR (purpose = ANY (ARRAY['initial'::text, 'recovery'::text])))`
+- `enrollment_codes_proof_failures_check`: `CHECK (proof_failures >= 0 AND proof_failures <= 5)`
 - `enrollment_codes_purpose_check`: `CHECK (purpose = ANY (ARRAY['initial'::text, 'recovery'::text, 'registrar_bootstrap'::text, 'admin_bootstrap'::text]))`
 - `enrollment_codes_federal_admin_only`: `CHECK (purpose = 'admin_bootstrap'::text)` *(federal only)*
 
@@ -720,10 +752,14 @@ Indexes:
 
 - `CREATE INDEX enrollment_codes_by_principal ON enrollment_codes USING btree (principal_id)`
 
+Triggers:
+
+- `CREATE TRIGGER enrollment_codes_forward_only BEFORE UPDATE ON enrollment_codes FOR EACH ROW EXECUTE FUNCTION vs_enrollment_code_forward_only()`
+
 Privileges:
 
 - `GRANT SELECT, INSERT ON enrollment_codes TO vote_app`
-- `GRANT UPDATE (attempts, used_at, superseded_at) ON enrollment_codes TO vote_app`
+- `GRANT UPDATE (attempts, used_at, superseded_at, proof_failures) ON enrollment_codes TO vote_app`
 
 ### `sessions`
 
@@ -1171,9 +1207,90 @@ Privileges:
 
 - `GRANT SELECT, INSERT ON results TO vote_app`
 
+### `passphrase_keys`
+
+The public half of a passphrase key (Ed25519), with its salt and Argon2id parameters, one per application: the voter's browser derives the key from the passphrase chosen when registering. Never the passphrase or the key's secret half.
+
+**Where:** every tier. **Append-only:** yes, enforced by triggers (`VS001`).
+
+What protects it:
+
+- Append-only (`VS001`), for the owner role too.
+- A leak allows only an offline Argon2id search per guessed passphrase, and a live enrollment code is needed too. The salt is released only to the holder of a valid code.
+- Unused at state and federal.
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `id` | `uuid` | yes |  |  |
+| `public_key` | `bytea` | yes |  |  |
+| `salt` | `bytea` | yes |  |  |
+| `kdf` | `text` | yes |  |  |
+| `kdf_version` | `integer` | yes |  |  |
+| `memory_kib` | `integer` | yes |  |  |
+| `iterations` | `integer` | yes |  |  |
+| `parallelism` | `integer` | yes |  |  |
+| `created_at` | `timestamp with time zone` | yes |  |  |
+
+Constraints:
+
+- `passphrase_keys_pkey`: `PRIMARY KEY (id)`
+- `passphrase_keys_iterations_check`: `CHECK (iterations >= 2 AND iterations <= 8)`
+- `passphrase_keys_kdf_check`: `CHECK (kdf = 'argon2id'::text)`
+- `passphrase_keys_kdf_version_check`: `CHECK (kdf_version = 19)`
+- `passphrase_keys_memory_kib_check`: `CHECK (memory_kib >= 19456 AND memory_kib <= 65536)`
+- `passphrase_keys_parallelism_check`: `CHECK (parallelism = 1)`
+- `passphrase_keys_public_key_check`: `CHECK (octet_length(public_key) = 32)`
+- `passphrase_keys_salt_check`: `CHECK (octet_length(salt) = 16)`
+
+Triggers:
+
+- `CREATE TRIGGER passphrase_keys_append_only BEFORE DELETE OR UPDATE ON passphrase_keys FOR EACH ROW EXECUTE FUNCTION vs_reject_modification()`
+- `CREATE TRIGGER passphrase_keys_no_truncate BEFORE TRUNCATE ON passphrase_keys FOR EACH STATEMENT EXECUTE FUNCTION vs_reject_modification()`
+
+Privileges:
+
+- `GRANT SELECT, INSERT ON passphrase_keys TO vote_app`
+
+### `enrollment_proof_challenges`
+
+One-time challenges for the passphrase proof: the browser signs one with the passphrase key before a code may start a passkey enrollment. Stored as a tagged hash, 120 seconds, at most one open per code.
+
+**Where:** every tier. **Append-only:** no.
+
+What protects it:
+
+- Single use and bound to one code, so a recorded proof cannot be replayed or used with another code.
+- Expired rows are deleted: one of the few tables where the app role may `DELETE`.
+
+| Column | Type | Not null | Default | App role may change |
+|---|---|---|---|---|
+| `id` | `uuid` | yes |  |  |
+| `enrollment_code_id` | `uuid` | yes |  |  |
+| `challenge_hash` | `bytea` | yes |  |  |
+| `created_at` | `timestamp with time zone` | yes |  |  |
+| `expires_at` | `timestamp with time zone` | yes |  |  |
+| `used_at` | `timestamp with time zone` |  |  | yes |
+
+Constraints:
+
+- `enrollment_proof_challenges_pkey`: `PRIMARY KEY (id)`
+- `enrollment_proof_challenges_challenge_hash_key`: `UNIQUE (challenge_hash)`
+- `enrollment_proof_challenges_enrollment_code_id_fkey`: `FOREIGN KEY (enrollment_code_id) REFERENCES enrollment_codes(id)`
+- `enrollment_proof_challenges_challenge_hash_check`: `CHECK (octet_length(challenge_hash) = 32)`
+- `enrollment_proof_challenges_check`: `CHECK (expires_at > created_at AND expires_at <= (created_at + '00:10:00'::interval))`
+
+Indexes:
+
+- `CREATE INDEX enrollment_proof_challenges_by_code ON enrollment_proof_challenges USING btree (enrollment_code_id)`
+
+Privileges:
+
+- `GRANT SELECT, INSERT, DELETE ON enrollment_proof_challenges TO vote_app`
+- `GRANT UPDATE (used_at) ON enrollment_proof_challenges TO vote_app`
+
 ### `applications`
 
-Voter registration applications. This is where personal data lives: name, date of birth, address, licence number and last four SSN digits (all fictional in this project). Registration is per year (`registration_year`, Phase 5a): a voter applies again every year, and a renewal links the new year's row to the same account (principal) and passkeys, so one account holds at most one application per year.
+Voter registration applications. This is where personal data lives: name, date of birth, address, licence number and last four SSN digits (all fictional in this project). Registration is per year (`registration_year`, Phase 5a): a voter applies again every year, and a renewal links the new year's row to the same account (principal) and passkeys, so one account holds at most one application per year. `passphrase_key_id`: the passphrase key filed with the application (null for a legacy one); a voter code is bound to the account's newest application's key, a recovery code to the recovery application's.
 
 **Where:** county databases only. **Append-only:** no.
 
@@ -1181,7 +1298,7 @@ What protects it:
 
 - Personal data stays at the county and its state: it never reaches the board or federal.
 - The applicant's status token is stored only as a hash (`status_token_hash`).
-- The app role can update only the decision fields, never the applicant's identity or the application's year.
+- The app role can update only the decision fields, never the applicant's identity, the application's year or its passphrase key.
 - CHECKs tie every status to the reasons it allows, so a row cannot claim an impossible state.
 - Rows of past years are kept, marked by year; nothing is purged.
 
@@ -1207,13 +1324,16 @@ What protects it:
 | `statewide_id` | `text` |  |  | yes |
 | `principal_id` | `uuid` |  |  | yes |
 | `registration_year` | `integer` | yes |  |  |
+| `passphrase_key_id` | `uuid` |  |  |  |
 
 Constraints:
 
 - `applications_pkey`: `PRIMARY KEY (id)`
+- `applications_passphrase_key_id_key`: `UNIQUE (passphrase_key_id)`
 - `applications_principal_year_key`: `UNIQUE (principal_id, registration_year)`
 - `applications_status_token_hash_key`: `UNIQUE (status_token_hash)`
 - `applications_decided_by_fkey`: `FOREIGN KEY (decided_by) REFERENCES principals(id)`
+- `applications_passphrase_key_id_fkey`: `FOREIGN KEY (passphrase_key_id) REFERENCES passphrase_keys(id)`
 - `applications_principal_id_fkey`: `FOREIGN KEY (principal_id) REFERENCES principals(id)`
 - `applications_check`: `CHECK ((status = ANY (ARRAY['submitted'::text, 'approved'::text, 'pending_federal'::text, 'registered'::text])) AND reason IS NULL OR status = 'rejected'::text AND reason IS NOT NULL AND (reason = ANY (ARRAY['identity_not_verified'::text, 'not_eligible'::text, 'duplicate_application'::text, 'other'::text, 'dmv_no_match'::text, 'already_registered'::text, 'registration_year_passed'::text])) OR status = 'pending_review'::text AND reason IS NOT NULL AND (reason = ANY (ARRAY['same_name_and_dob'::text, 'cross_state_match'::text])))`
 - `applications_check1`: `CHECK (statewide_id IS NOT NULL OR (status = ANY (ARRAY['submitted'::text, 'rejected'::text, 'approved'::text])))`
@@ -1240,13 +1360,14 @@ Privileges:
 
 ### `application_events`
 
-The county's audit trail: every application status change and every registrar action on a voter's credentials (enrollment code issued, passkey recovery), with the registrar's id.
+The county's audit trail: every application status change and every registrar action on a voter's credentials (enrollment code issued, passkey recovery), with the registrar's id, and every code the county cancelled after five wrong passphrases (`enrollment_code_cancelled`, actor `county`, on the application that owns the code's passphrase key).
 
 **Where:** county databases only. **Append-only:** yes, enforced by triggers (`VS001`).
 
 What protects it:
 
 - Every registrar power leaves an attributable row (THREAT_MODEL R-1).
+- A cancellation row holds no secret: only the action, the reason and the time.
 
 | Column | Type | Not null | Default | App role may change |
 |---|---|---|---|---|
@@ -1264,10 +1385,10 @@ Constraints:
 - `application_events_pkey`: `PRIMARY KEY (id)`
 - `application_events_application_id_fkey`: `FOREIGN KEY (application_id) REFERENCES applications(id)`
 - `application_events_registrar_id_fkey`: `FOREIGN KEY (registrar_id) REFERENCES principals(id)`
-- `application_events_action_check`: `CHECK (action = ANY (ARRAY['status_change'::text, 'enrollment_code_issued'::text, 'passkey_recovery'::text]))`
-- `application_events_actor_check`: `CHECK (actor = ANY (ARRAY['applicant'::text, 'registrar'::text, 'state'::text]))`
+- `application_events_action_actor`: `CHECK (action = 'status_change'::text OR (action = ANY (ARRAY['enrollment_code_issued'::text, 'passkey_recovery'::text])) AND actor = 'registrar'::text AND reason IS NULL OR action = 'enrollment_code_cancelled'::text AND actor = 'county'::text AND registrar_id IS NULL AND NOT reason IS DISTINCT FROM 'passphrase_failures'::text)`
+- `application_events_action_check`: `CHECK (action = ANY (ARRAY['status_change'::text, 'enrollment_code_issued'::text, 'passkey_recovery'::text, 'enrollment_code_cancelled'::text]))`
+- `application_events_actor_check`: `CHECK (actor = ANY (ARRAY['applicant'::text, 'registrar'::text, 'state'::text, 'county'::text]))`
 - `application_events_check`: `CHECK ((actor = 'registrar'::text) = (registrar_id IS NOT NULL))`
-- `application_events_check1`: `CHECK (action = 'status_change'::text OR actor = 'registrar'::text AND reason IS NULL)`
 - `application_events_status_check`: `CHECK (status = ANY (ARRAY['submitted'::text, 'rejected'::text, 'approved'::text, 'pending_federal'::text, 'registered'::text, 'pending_review'::text]))`
 
 Indexes:

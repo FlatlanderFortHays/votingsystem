@@ -21,15 +21,23 @@ home page shows them as two cards with a short "How it works":
 - **Vote**, one guided page with a step bar:
   - **Register to vote for this year** with a sample identity, or say you're already registered.
     Registration lasts one calendar year: it expires every January 1st (US Central time), and
-    registering again the next year renews your account, so your passkey keeps working.
+    registering again the next year renews your account, so your passkey keeps working. You also
+    **choose a passphrase**. It never leaves your device: your browser turns it into a key
+    (Argon2id) and sends the county only the key's public half.
   - **DMV check-in (simulated)** stands in for showing your ID at the county office. A simulated
     registrar then approves you at once, and the page shows each check (county, state DMV and
     registry, federal duplicate check) as it happens.
   - Then one of: "You are already registered for <year>"; "renewed, sign in with the passkey you
     already have"; or, the first time, your enrollment code appears in your own tab (in a real
-    election it would arrive by mail) and you create a passkey right there.
-  - **Sign in** (with "Lost your passkey?": redo your details and the check-in, and the simulated
-    registrar gives you a recovery code), **choose an open election** you're registered for, and
+    election it would arrive by mail, 16 characters, valid for 14 days) and you create a passkey
+    right there, typing your passphrase again next to the code. The code alone is not enough:
+    your browser uses the passphrase to sign a one-time challenge from the county, and the county
+    checks the signature against the key it stored with your application. So someone who steals
+    the letter from your mailbox can't create your passkey, and after 5 wrong passphrases the code
+    is cancelled.
+  - **Sign in** (with "Lost your passkey?": redo your details and the check-in with a **new**
+    passphrase, and the simulated registrar gives you a recovery code that needs it; this is also
+    how a forgotten passphrase is fixed), **choose an open election** you're registered for, and
     vote. The ballot shows its security checks as they happen. Your first visit creates a separate
     voting passkey for this election. Your choice is encrypted in the browser, and the tracking
     code appears before you pick Cast or Audit. Audit (signed with your voting passkey) reveals
@@ -86,6 +94,8 @@ Use this address only: other copies of the site (such as Pages per-deployment li
 calls and show a link back here.
 
 ## Status (2026-12-04)
+
+Phases 1 to 5b and the enrollment passphrase are built (details below).
 
 Phase 1 is built:
 - the workspace and config;
@@ -185,6 +195,20 @@ After Phase 5b (2026-12-04), each simulated election became a step-by-step wizar
 Register voters, Vote, Cheat (optional), Close voting, Count and Results, one step at a time. The
 winner map uses US election colours: Team A blue, Team B red, Team C gold, ties purple.
 
+The enrollment passphrase is built (2026-12-04). In a real election the enrollment code arrives by
+mail, and until now whoever held the letter could create the voter's passkey and vote as them:
+- the voter chooses a passphrase when registering. It never leaves the device: the browser
+  derives a key from it (Argon2id) and the county stores only the public half;
+- a mailed code (16 characters, 14 days) works only together with a signature by that key over a
+  one-time challenge from the county; 5 wrong passphrases cancel the code, and the county records
+  it;
+- every tier stores codes under a keyed hash derived from its own signing key, so a stolen copy
+  of a database can't be used to guess codes;
+- it protects against **mail theft and leaked database copies**, not against a dishonest
+  registrar or county insider, who can still issue codes directly. That stays detected, not
+  prevented: every passkey change is on the public board, and Check my vote shows a replaced
+  ballot (THREAT_MODEL S51–S54, R-31).
+
 Next comes the scorecard against mail-in voting (with every attack scenario in one run) and the
 "How it's secured" page.
 
@@ -203,7 +227,8 @@ wizard (Next moves on once a step is possible):
 1. **Create**: New election, then Create;
 2. **Setup**: watch it check itself off as your browser verifies each record;
 3. **Register voters**: Simulate registration;
-4. **Vote**: Simulate voting; **Vote yourself** if you like (with a sample identity);
+4. **Vote**: Simulate voting; **Vote yourself** if you like (with a sample identity and a
+   passphrase you choose);
 5. **Cheat (optional)**: for example a county stuffing 20 ballots for one team; within about a
    minute **Cheating checks** flags that county, names it as the odd database and says what the
    state and federal found (or press Skip cheating);

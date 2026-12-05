@@ -15,7 +15,6 @@ import {
   ErrorAlert,
   NotDeployedNotice,
   PageTitle,
-  formatRemaining,
   formatTime,
   useCounty,
   useNow,
@@ -30,6 +29,8 @@ import {
   STATUS_LABELS,
 } from '../lib/messages.js';
 import { PAGE_PATHS, signInPath, staffEnrollPath } from '../lib/routes.js';
+import { codeTimeLeft } from '../lib/codes.js';
+import { REGISTRAR_LONG_CODE_NOTE } from '../lib/passphrase.js';
 import { countyName } from '../lib/tiers.js';
 import { passkeysSupported } from '../lib/webauthn.js';
 import { useSession, type ActiveSession } from '../use-session.js';
@@ -470,6 +471,8 @@ function CodeDisplay({ issue, name }: { issue: EnrollmentCodeIssue; name: string
   const now = useNow(1000);
   const remaining = Date.parse(issue.expiresAt) - now;
   const minutes = Math.max(1, Math.ceil(remaining / 60_000));
+  // A 16-character code: the registration has a passphrase (a mailed letter, 14 days).
+  const long = issue.code.replace(/-/g, '').length === 16;
   const title =
     issue.purpose === 'recovery'
       ? `Recovery code for ${name}`
@@ -484,14 +487,22 @@ function CodeDisplay({ issue, name }: { issue: EnrollmentCodeIssue; name: string
       <p className="big-code" aria-label={`Code ${issue.code.split('').join(' ')}`}>
         {issue.code}
       </p>
-      <p>
-        Give this code to the voter; it works once and expires in{' '}
-        {remaining > 0 ? `${minutes} minute${minutes === 1 ? '' : 's'}` : 'no time: it has expired'}
-        . It is shown only once.
-      </p>
+      {long ? (
+        <>
+          <p>{REGISTRAR_LONG_CODE_NOTE}</p>
+          <p>It works once and is shown only once.</p>
+        </>
+      ) : (
+        <p>
+          Give this code to the voter; it works once and expires in{' '}
+          {remaining > 0
+            ? `${minutes} minute${minutes === 1 ? '' : 's'}`
+            : 'no time: it has expired'}
+          . It is shown only once.
+        </p>
+      )}
       <p className="countdown" aria-live="off">
-        Time left: <strong>{formatRemaining(remaining)}</strong> (until{' '}
-        {formatTime(issue.expiresAt)})
+        Time left: <strong>{codeTimeLeft(remaining)}</strong> (until {formatTime(issue.expiresAt)})
       </p>
     </Alert>
   );

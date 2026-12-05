@@ -1,16 +1,19 @@
 // The first registrar of a county and the first election admin at federal: bootstrapRegistrar,
 // bootstrapAdmin, bootstrapPrincipal and the admin:bootstrap CLI (spec 10.3, 10.4; Phase 3 spec
-// 12.1, 12.2).
+// 12.1, 12.2). The codes are stored under the tier's keyed hash, so every call names the tier
+// identity (codeHasher), and the CLI loads the tier's key (here from TIER_SIGNING_KEY_PINE in the
+// env file, or from a keys dir for federal) matching a temp copy of the test config.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { REPO_ROOT, TEST_CONFIG_PATH } from '@vs/shared/node';
+import { bytesToB64u, ed25519Keygen } from '@vs/crypto/ledger';
+import { REPO_ROOT, TEST_CONFIG_PATH, tierKeyPath } from '@vs/shared/node';
 import { testDb, underHarness } from '@vs/test-harness/env';
 import { bootstrapAdmin, bootstrapPrincipal, bootstrapRegistrar } from '../../src/auth/index.js';
-import { bindDatabaseToTier, createPool } from '../../src/index.js';
+import { bindDatabaseToTier, createPool, identityFromSecretKey } from '../../src/index.js';
 import { resetSchema, resetTestDatabase } from '../helpers/db.js';
 import {
   boardBodies,
@@ -29,7 +32,31 @@ const FEDERAL_UNBOUND = {
 };
 const CODE_RE = /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/;
 
-function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+// The tiers' signing seeds for these tests (the apps and the CLI share them).
+const PINE = ed25519Keygen();
+const FEDERAL = ed25519Keygen();
+// For the calls that are refused before any code exists.
+const UNUSED_HASHER = identityFromSecretKey('pine', 'county', ed25519Keygen().secretKey);
+
+/** A copy of the six-tier test config whose pine and federal public keys are this file's. */
+async function writeTestConfig(dir: string): Promise<string> {
+  const raw = JSON.parse(await readFile(TEST_CONFIG_PATH, 'utf8')) as {
+    federal: { publicKey: string | null };
+    states: { counties: { id: string; publicKey: string | null }[] }[];
+  };
+  raw.federal.publicKey = bytesToB64u(FEDERAL.publicKey);
+  for (const c of raw.states.flatMap((s) => s.counties)) {
+    if (c.id === 'pine') c.publicKey = bytesToB64u(PINE.publicKey);
+  }
+  const path = join(dir, 'jurisdictions.json');
+  await writeFile(path, JSON.stringify(raw, null, 2) + '\n');
+  return path;
+}
+
+function runCli(
+  args: string[],
+  configPath: string = TEST_CONFIG_PATH,
+): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(
       process.execPath,
@@ -40,7 +67,7 @@ function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr:
         join(REPO_ROOT, 'tools/admin/src/bootstrap.ts'),
         ...args,
         '--config',
-        TEST_CONFIG_PATH,
+        configPath,
       ],
       { cwd: REPO_ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
@@ -70,34 +97,62 @@ describe('registrar bootstrap', { skip: underHarness() ? false : 'run through np
     const pool = createPool(testDb('county').app, 1);
     try {
       await assert.rejects(
-        bootstrapRegistrar(pool, { countyId: 'pine', codeTtlMs: 900_000 }),
+        bootstrapRegistrar(pool, {
+          countyId: 'pine',
+          codeTtlMs: 900_000,
+          codeHasher: UNUSED_HASHER,
+        }),
         UNBOUND,
       );
-      await assert.rejects(bootstrapAdmin(pool, { codeTtlMs: 900_000 }), FEDERAL_UNBOUND);
+      await assert.rejects(
+        bootstrapAdmin(pool, { codeTtlMs: 900_000, codeHasher: UNUSED_HASHER }),
+        FEDERAL_UNBOUND,
+      );
     } finally {
       await pool.end();
     }
   });
 
   it('refuses a migrated database that is not bound to that county', async () => {
-    h = await setupAuth();
+    h = await setupAuth({ secretKey: PINE.secretKey });
     await assert.rejects(
-      bootstrapRegistrar(h.pool, { countyId: 'pine', codeTtlMs: 900_000 }),
+      bootstrapRegistrar(h.pool, {
+        countyId: 'pine',
+        codeTtlMs: 900_000,
+        codeHasher: UNUSED_HASHER,
+      }),
       UNBOUND,
     );
     await bindDatabaseToTier(h.pool, 'pine', 'county');
-    await assert.rejects(bootstrapRegistrar(h.pool, { countyId: 'cedar', codeTtlMs: 900_000 }), {
-      message: 'database is not bound to county cedar; start the tier once first',
-    });
+    await assert.rejects(
+      bootstrapRegistrar(h.pool, {
+        countyId: 'cedar',
+        codeTtlMs: 900_000,
+        codeHasher: UNUSED_HASHER,
+      }),
+      {
+        message: 'database is not bound to county cedar; start the tier once first',
+      },
+    );
     const { rows } = await h.pool.query('SELECT 1 FROM principals');
     assert.equal(rows.length, 0);
   });
 
   it('bootstrapAdmin refuses a county-bound database (admins exist only at federal)', async () => {
-    await assert.rejects(bootstrapAdmin(h.pool, { codeTtlMs: 900_000 }), FEDERAL_UNBOUND);
-    await assert.rejects(bootstrapPrincipal(h.pool, { tierId: 'cedar', codeTtlMs: 900_000 }), {
-      message: 'database is not bound to tier cedar; start the tier once first',
-    });
+    await assert.rejects(
+      bootstrapAdmin(h.pool, { codeTtlMs: 900_000, codeHasher: UNUSED_HASHER }),
+      FEDERAL_UNBOUND,
+    );
+    await assert.rejects(
+      bootstrapPrincipal(h.pool, {
+        tierId: 'cedar',
+        codeTtlMs: 900_000,
+        codeHasher: UNUSED_HASHER,
+      }),
+      {
+        message: 'database is not bound to tier cedar; start the tier once first',
+      },
+    );
     const { rows } = await h.pool.query('SELECT 1 FROM principals');
     assert.equal(rows.length, 0);
   });
@@ -107,6 +162,7 @@ describe('registrar bootstrap', { skip: underHarness() ? false : 'run through np
       countyId: 'pine',
       codeTtlMs: 600_000,
       now: h.clock.now,
+      codeHasher: h.identity,
     });
     assert.match(result.code, CODE_RE);
     assert.equal(result.expiresAt.getTime(), h.clock.ms + 600_000);
@@ -135,6 +191,7 @@ describe('registrar bootstrap', { skip: underHarness() ? false : 'run through np
       tierId: 'pine',
       codeTtlMs: 600_000,
       now: h.clock.now,
+      codeHasher: h.identity,
     });
     assert.equal(result.role, 'registrar');
     assert.match(result.code, CODE_RE);
@@ -150,9 +207,14 @@ describe('registrar bootstrap', { skip: underHarness() ? false : 'run through np
     const url = testDb('county').app;
     const password = decodeURIComponent(new URL(url).password);
     const envFile = join(tmp, 'admin.env');
-    await writeFile(envFile, `DATABASE_URL_PINE=${url}\n`);
-    const { code, stdout, stderr } = await runCli(['--tier', 'pine', '--env-file', envFile]);
+    const secret = bytesToB64u(PINE.secretKey);
+    await writeFile(envFile, `DATABASE_URL_PINE=${url}\nTIER_SIGNING_KEY_PINE=${secret}\n`);
+    const { code, stdout, stderr } = await runCli(
+      ['--tier', 'pine', '--env-file', envFile],
+      await writeTestConfig(tmp),
+    );
     assert.equal(code, 0, stderr);
+    for (const text of [stdout, stderr]) assert.ok(!text.includes(secret), 'key printed');
     for (const text of [stdout, stderr]) {
       assert.ok(!text.includes(url), 'URL printed');
       assert.ok(!text.includes(password), 'password printed');
@@ -208,18 +270,31 @@ describe('admin bootstrap', { skip: underHarness() ? false : 'run through npm te
     await resetSchema('federal');
     const pool = createPool(testDb('federal').app, 1);
     try {
-      await assert.rejects(bootstrapAdmin(pool, { codeTtlMs: 900_000 }), FEDERAL_UNBOUND);
+      await assert.rejects(
+        bootstrapAdmin(pool, { codeTtlMs: 900_000, codeHasher: UNUSED_HASHER }),
+        FEDERAL_UNBOUND,
+      );
     } finally {
       await pool.end();
     }
   });
 
   it('refuses a migrated federal database that is not bound yet', async () => {
-    h = await setupAuth({ tierId: 'federal' });
-    await assert.rejects(bootstrapAdmin(h.pool, { codeTtlMs: 900_000 }), FEDERAL_UNBOUND);
-    await assert.rejects(bootstrapPrincipal(h.pool, { tierId: 'federal', codeTtlMs: 900_000 }), {
-      message: 'database is not bound to tier federal; start the tier once first',
-    });
+    h = await setupAuth({ tierId: 'federal', secretKey: FEDERAL.secretKey });
+    await assert.rejects(
+      bootstrapAdmin(h.pool, { codeTtlMs: 900_000, codeHasher: UNUSED_HASHER }),
+      FEDERAL_UNBOUND,
+    );
+    await assert.rejects(
+      bootstrapPrincipal(h.pool, {
+        tierId: 'federal',
+        codeTtlMs: 900_000,
+        codeHasher: UNUSED_HASHER,
+      }),
+      {
+        message: 'database is not bound to tier federal; start the tier once first',
+      },
+    );
     const { rows } = await h.pool.query('SELECT 1 FROM principals');
     assert.equal(rows.length, 0);
   });
@@ -227,11 +302,22 @@ describe('admin bootstrap', { skip: underHarness() ? false : 'run through npm te
   it('creates an admin whose code enrolls an admin passkey at federal', async () => {
     await bindDatabaseToTier(h.pool, 'federal', 'federal');
     // A registrar cannot be bootstrapped on the federal database.
-    await assert.rejects(bootstrapRegistrar(h.pool, { countyId: 'federal', codeTtlMs: 900_000 }), {
-      message: 'database is not bound to county federal; start the tier once first',
-    });
+    await assert.rejects(
+      bootstrapRegistrar(h.pool, {
+        countyId: 'federal',
+        codeTtlMs: 900_000,
+        codeHasher: UNUSED_HASHER,
+      }),
+      {
+        message: 'database is not bound to county federal; start the tier once first',
+      },
+    );
 
-    const result = await bootstrapAdmin(h.pool, { codeTtlMs: 600_000, now: h.clock.now });
+    const result = await bootstrapAdmin(h.pool, {
+      codeTtlMs: 600_000,
+      now: h.clock.now,
+      codeHasher: h.identity,
+    });
     assert.match(result.code, CODE_RE);
     assert.equal(result.expiresAt.getTime(), h.clock.ms + 600_000);
     const { rows } = await h.pool.query<{
@@ -268,6 +354,7 @@ describe('admin bootstrap', { skip: underHarness() ? false : 'run through npm te
       tierId: 'federal',
       codeTtlMs: 600_000,
       now: h.clock.now,
+      codeHasher: h.identity,
     });
     assert.equal(result.role, 'admin');
     const { rows } = await h.pool.query<{ role: string; purpose: string }>(
@@ -282,10 +369,20 @@ describe('admin bootstrap', { skip: underHarness() ? false : 'run through npm te
     const pool = await resetTestDatabase('state');
     try {
       await bindDatabaseToTier(pool, 'aurora', 'state');
-      await assert.rejects(bootstrapPrincipal(pool, { tierId: 'aurora', codeTtlMs: 900_000 }), {
-        message: 'aurora is a state tier; state tiers have no admins or registrars',
-      });
-      await assert.rejects(bootstrapAdmin(pool, { codeTtlMs: 900_000 }), FEDERAL_UNBOUND);
+      await assert.rejects(
+        bootstrapPrincipal(pool, {
+          tierId: 'aurora',
+          codeTtlMs: 900_000,
+          codeHasher: UNUSED_HASHER,
+        }),
+        {
+          message: 'aurora is a state tier; state tiers have no admins or registrars',
+        },
+      );
+      await assert.rejects(
+        bootstrapAdmin(pool, { codeTtlMs: 900_000, codeHasher: UNUSED_HASHER }),
+        FEDERAL_UNBOUND,
+      );
       const { rows } = await pool.query('SELECT 1 FROM principals');
       assert.equal(rows.length, 0);
     } finally {
@@ -296,9 +393,27 @@ describe('admin bootstrap', { skip: underHarness() ? false : 'run through npm te
   it('the CLI with --tier federal prints a code that enrolls an admin', async () => {
     const url = testDb('federal').app;
     const password = decodeURIComponent(new URL(url).password);
+    // This time the key comes from a keys dir (VS_KEYS_DIR), as the launcher's would.
+    const keysDir = join(tmp, 'keys');
+    await mkdir(keysDir, { recursive: true });
+    await writeFile(
+      tierKeyPath(keysDir, 'federal'),
+      JSON.stringify({
+        format: 'vs-tier-key/v1',
+        tierId: 'federal',
+        algorithm: 'Ed25519',
+        secretKey: bytesToB64u(FEDERAL.secretKey),
+        publicKey: bytesToB64u(FEDERAL.publicKey),
+        createdAt: '2026-12-01T00:00:00.000Z',
+      }),
+      { mode: 0o600 },
+    );
     const envFile = join(tmp, 'federal.env');
-    await writeFile(envFile, `DATABASE_URL_FEDERAL=${url}\n`);
-    const { code, stdout, stderr } = await runCli(['--tier', 'federal', '--env-file', envFile]);
+    await writeFile(envFile, `DATABASE_URL_FEDERAL=${url}\nVS_KEYS_DIR=${keysDir}\n`);
+    const { code, stdout, stderr } = await runCli(
+      ['--tier', 'federal', '--env-file', envFile],
+      await writeTestConfig(tmp),
+    );
     assert.equal(code, 0, stderr);
     assert.equal(stderr, '');
     for (const text of [stdout, stderr]) {

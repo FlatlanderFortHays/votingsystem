@@ -3,7 +3,12 @@
 // admin CLI can call it without starting the tier; the database must already be bound to that tier
 // (the tier service binds it on its first start). Further registrars or admins are added the same
 // way: each run creates one more principal.
+//
+// The code is stored under the tier's keyed hash (DESIGN 6), so every caller passes the tier's
+// identity as `codeHasher` (the admin CLI and the demo load it from keys/ or TIER_SIGNING_KEY_<ID>,
+// as the launcher does). Bootstrap codes stay 12 characters, without a passphrase.
 import { withTransaction, pgErrorCode, type Pool, type Queryable } from '../db.js';
+import type { EnrollmentCodeHasher } from './contract.js';
 import { insertEnrollmentCode } from './enrollment-codes.js';
 import { insertPrincipal } from './principals.js';
 
@@ -47,6 +52,7 @@ async function bootstrap(
     unbound: () => Error;
     codeTtlMs: number;
     now: (() => Date) | undefined;
+    codeHasher: EnrollmentCodeHasher;
   },
 ): Promise<BootstrapResult> {
   const now = (spec.now ?? ((): Date => new Date()))();
@@ -66,6 +72,8 @@ async function bootstrap(
       purpose: spec.purpose,
       now,
       ttlMs: spec.codeTtlMs,
+      hasher: spec.codeHasher,
+      passphraseKeyId: null,
     });
     return { principalId: principal.id, code: issued.code, expiresAt: issued.expiresAt };
   });
@@ -74,7 +82,12 @@ async function bootstrap(
 /** Unchanged behaviour: a registrar + registrar_bootstrap code at a county-bound database. */
 export async function bootstrapRegistrar(
   pool: Pool,
-  input: { countyId: string; codeTtlMs: number; now?: () => Date },
+  input: {
+    countyId: string;
+    codeTtlMs: number;
+    now?: () => Date;
+    codeHasher: EnrollmentCodeHasher;
+  },
 ): Promise<BootstrapResult> {
   return bootstrap(pool, {
     tierId: input.countyId,
@@ -85,13 +98,14 @@ export async function bootstrapRegistrar(
       new Error(`database is not bound to county ${input.countyId}; start the tier once first`),
     codeTtlMs: input.codeTtlMs,
     now: input.now,
+    codeHasher: input.codeHasher,
   });
 }
 
 /** An election admin + admin_bootstrap code at the federal-bound database (tier_kind 'federal'). */
 export async function bootstrapAdmin(
   pool: Pool,
-  input: { codeTtlMs: number; now?: () => Date },
+  input: { codeTtlMs: number; now?: () => Date; codeHasher: EnrollmentCodeHasher },
 ): Promise<BootstrapResult> {
   return bootstrap(pool, {
     tierId: null,
@@ -102,13 +116,14 @@ export async function bootstrapAdmin(
       new Error('database is not bound to the federal tier; start the tier once first'),
     codeTtlMs: input.codeTtlMs,
     now: input.now,
+    codeHasher: input.codeHasher,
   });
 }
 
 /** Dispatch on the bound tier: county -> registrar, federal -> admin; state or unbound -> Error. */
 export async function bootstrapPrincipal(
   pool: Pool,
-  input: { tierId: string; codeTtlMs: number; now?: () => Date },
+  input: { tierId: string; codeTtlMs: number; now?: () => Date; codeHasher: EnrollmentCodeHasher },
 ): Promise<BootstrapResult & { role: 'registrar' | 'admin' }> {
   const unbound = (): Error =>
     new Error(`database is not bound to tier ${input.tierId}; start the tier once first`);
@@ -118,6 +133,7 @@ export async function bootstrapPrincipal(
     const result = await bootstrapRegistrar(pool, {
       countyId: input.tierId,
       codeTtlMs: input.codeTtlMs,
+      codeHasher: input.codeHasher,
       ...(input.now !== undefined ? { now: input.now } : {}),
     });
     return { ...result, role: 'registrar' };
@@ -125,6 +141,7 @@ export async function bootstrapPrincipal(
   if (bound.kind === 'federal') {
     const result = await bootstrapAdmin(pool, {
       codeTtlMs: input.codeTtlMs,
+      codeHasher: input.codeHasher,
       ...(input.now !== undefined ? { now: input.now } : {}),
     });
     return { ...result, role: 'admin' };

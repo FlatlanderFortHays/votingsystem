@@ -58,9 +58,10 @@ const bootstrapCodes: string[] = [];
 const manualCodes: string[] = [];
 const statusTokens: string[] = []; // the manual applicant's, never to be logged
 // A code standing alone (no letter, digit or dash next to it): a run of digits inside a job's UUID
-// (about 1% of UUIDs hold one) is not a code.
+// (about 1% of UUIDs hold one) is not a code. 12 characters, or 16 (a letter for a registration
+// with a passphrase).
 const ENROLLMENT_CODE_RE =
-  /(?<![0-9A-Za-z-])[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}(?![0-9A-Za-z-])/;
+  /(?<![0-9A-Za-z-])[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4})?(?![0-9A-Za-z-])/;
 const electionIds: string[] = [];
 
 // The scripted random: the first randomize includes vale (first draw 0, then 0.5 for every other
@@ -661,6 +662,9 @@ describe(
         for (const v of file.voters) {
           for (const r of v.registrations) forbidden.push(r.statusToken);
           if (v.credential !== null) forbidden.push(v.credential.secretKey);
+          // The simulation shortcut's passphrase seed (DESIGN 20): a secret like the passkey's.
+          assert.ok(v.passphraseSeed, 'every simulated voter has a passphrase seed');
+          forbidden.push(v.passphraseSeed);
           const id = simulatedVoterIdentity(layout, countyId, v.k);
           // The long identity values (short digit strings could occur in a UUID by chance).
           forbidden.push(

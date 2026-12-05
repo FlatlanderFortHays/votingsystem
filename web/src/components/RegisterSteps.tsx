@@ -3,26 +3,33 @@
 // and DMV, federal duplicate check), the enrollment code in this tab (POST /sim/my-code, verified
 // with the status token), the passkey, and "Continue an application" with a pasted status code.
 // The state machine is lib/register-flow.ts; these components perform its requests. The
-// enrollment code lives only in memory and is never stored.
+// enrollment code lives only in memory and is never stored. The enrollment passphrase: a code
+// bound to one (16 characters, or the county says so) also needs the passphrase chosen when
+// registering; it is checked in this browser (PassphraseEntry) and never leaves it.
 import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import { parseEnrollmentCode } from '@vs/shared';
 import { useApp } from '../app-context.js';
+import { Alert, CopyButton, CountySelect, ErrorAlert, useNow } from '../components.js';
 import {
-  Alert,
-  CopyButton,
-  CountySelect,
-  ErrorAlert,
-  formatRemaining,
-  useNow,
-} from '../components.js';
+  isPassphraseEntryError,
+  PassphraseEnrollFields,
+  usePassphraseEnrollment,
+} from './PassphraseEntry.js';
 import { ProgressSteps } from './ProgressSteps.js';
 import { Link } from '../router.js';
-import { formatEnrollmentCodeInput, joinStatusCode, splitStatusCode } from '../lib/codes.js';
-import { enrollWithCode, ENROLLMENT_CODE_FORMAT_MESSAGE } from '../lib/enroll.js';
+import {
+  codeTimeLeft,
+  ENROLLMENT_CODE_PLACEHOLDER,
+  formatEnrollmentCodeInput,
+  joinStatusCode,
+  splitStatusCode,
+} from '../lib/codes.js';
+import { ENROLLMENT_CODE_FORMAT_MESSAGE } from '../lib/enroll.js';
 import {
   CODE_GAVE_UP_TEXT,
   currentStepText,
   flowReducer,
+  myCodeRequest,
   nextCodeDelayMs,
   nextStatusDelayMs,
   noMatchText,
@@ -34,6 +41,7 @@ import {
   type FlowApp,
   type FlowEvent,
   type FlowNames,
+  type FlowProblem,
   type FlowState,
 } from '../lib/register-flow.js';
 import { PAGE_PATHS } from '../lib/routes.js';
@@ -289,7 +297,7 @@ export function CodeStep({ state, names, headingRef, dispatch, onSignIn }: StepP
                 autoComplete="one-time-code"
                 autoCapitalize="characters"
                 spellCheck={false}
-                placeholder="XXXX-XXXX-XXXX"
+                placeholder={ENROLLMENT_CODE_PLACEHOLDER}
                 aria-invalid={typedError !== null}
                 aria-describedby={typedError !== null ? `${id}-code-err` : undefined}
                 onChange={(e) => setTyped(formatEnrollmentCodeInput(e.target.value))}
@@ -334,7 +342,11 @@ function CodePoller({
     async (isCurrent) => {
       let event: FlowEvent;
       try {
-        const answer = await sim.myCode({ countyId, applicationId, statusToken });
+        const now = current.current;
+        const stale = now.step === 'code' ? now.staleCode : null;
+        const answer = await sim.myCode(
+          myCodeRequest({ countyId, applicationId, statusToken }, stale),
+        );
         event = { type: 'code_answer', answer, nowMs: Date.now() };
       } catch (error) {
         event = { type: 'code_failed', error, nowMs: Date.now() };
@@ -373,34 +385,39 @@ export function CodePasskeyForm({
   onAskAgain,
   onSignIn,
   codeLabel = 'Enrollment code',
+  passphraseHint,
 }: {
   codeLabel?: string;
+  /** Under the passphrase field (the recovery code: the new passphrase). */
+  passphraseHint?: string;
   countyId: string;
   code: { code: string; expiresAt: string | null };
   headingRef: RefObject<HTMLHeadingElement | null>;
   title: string;
   intro: string;
-  problem: { kind: 'invalid_code' } | { kind: 'other'; message: string } | null;
+  problem: FlowProblem | null;
   onEnrolled: (boardSeq: number) => void;
   onFailed: (error: unknown) => void;
   onAskAgain: (() => void) | null;
   onSignIn: () => void;
 }) {
-  const { api } = useApp();
+  const { api, cfg } = useApp();
   const id = useId();
   const now = useNow(1000);
   const [input, setInput] = useState(code.code);
   const [busy, setBusy] = useState(false);
+  const passphrase = usePassphraseEnrollment();
   const { expiresAt } = code;
   const left = expiresAt === null ? null : Date.parse(expiresAt) - now;
 
   const enroll = async () => {
     try {
-      const result = await enrollWithCode(api, countyId, input, createPasskey);
+      const result = await passphrase.enroll(api, countyId, input, createPasskey);
       setInput(''); // single use: never kept
       onEnrolled(result.boardSeq);
     } catch (error) {
-      onFailed(error);
+      // No passphrase typed (or the county asked for one): the field says so, nothing else.
+      if (!isPassphraseEntryError(error)) onFailed(error);
     }
   };
 
@@ -420,7 +437,7 @@ export function CodePasskeyForm({
             <code className="mono sim-code-value">{code.code}</code>
             <CopyButton text={code.code} />
             <span className="hint countdown">
-              {left > 0 ? `expires in ${formatRemaining(left)}` : 'expired'}
+              {left > 0 ? `expires in ${codeTimeLeft(left)}` : 'expired'}
             </span>
           </p>
           <p className="hint">
@@ -467,14 +484,24 @@ export function CodePasskeyForm({
               autoComplete="one-time-code"
               autoCapitalize="characters"
               spellCheck={false}
-              placeholder="XXXX-XXXX-XXXX"
+              placeholder={ENROLLMENT_CODE_PLACEHOLDER}
               onChange={(e) => setInput(formatEnrollmentCodeInput(e.target.value))}
             />
           </div>
+          <PassphraseEnrollFields
+            p={passphrase}
+            typed={input}
+            county={countyName(cfg, countyId)}
+            disabled={busy}
+            {...(passphraseHint !== undefined ? { hint: passphraseHint } : {})}
+          />
           <div aria-live="polite">
             {problem?.kind === 'invalid_code' && (
               <Alert tone="error">
-                <p>This code no longer works: it may have been used, replaced or expired.</p>
+                <p>
+                  This code no longer works: it may have been used, replaced, expired or cancelled
+                  after 5 wrong passphrases.
+                </p>
                 {onAskAgain !== null && (
                   <div className="actions">
                     <button type="button" onClick={onAskAgain}>
@@ -495,7 +522,11 @@ export function CodePasskeyForm({
           </div>
           <div className="actions">
             <button type="submit" disabled={busy} aria-busy={busy}>
-              {busy ? 'Waiting for your device…' : 'Create your passkey'}
+              {busy
+                ? passphrase.checking !== null
+                  ? passphrase.checking.text
+                  : 'Waiting for your device…'
+                : 'Create your passkey'}
             </button>
           </div>
         </form>

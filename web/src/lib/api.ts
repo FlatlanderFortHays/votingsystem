@@ -18,6 +18,7 @@ import {
   PasskeyListSchema,
   PasskeyRegisterOptionsResponseSchema,
   PasskeyRegisterVerifyResponseSchema,
+  PassphraseChallengeResponseSchema,
   ReconcileSummarySchema,
   RegistrarActionResponseSchema,
   RegistrarQueueSchema,
@@ -46,6 +47,9 @@ import {
   type PasskeyList,
   type PasskeyRegisterOptionsResponse,
   type PasskeyRegisterVerifyResponse,
+  type PassphraseChallengeResponse,
+  type PassphraseKey,
+  type PassphraseProof,
   type ReconcileSummary,
   type RegistrarActionResponse,
   type RegistrarQueue,
@@ -169,7 +173,9 @@ export interface ApiClientOptions {
   fetch?: FetchLike;
 }
 
-export type RegisterOptionsAuth = { enrollmentCode: string } | { token: string };
+/** A code (with the passphrase proof when the county asked for one), or a session token. */
+export type RegisterOptionsAuth =
+  { enrollmentCode: string; passphraseProof?: PassphraseProof } | { token: string };
 
 /** One typed function per tier route. Base URLs come from tierBaseUrl (dev proxy, API origin or publicUrl). */
 export function createApiClient(options: ApiClientOptions) {
@@ -191,15 +197,31 @@ export function createApiClient(options: ApiClientOptions) {
     // ---- applicant (public) ----
     /**
      * POST /applications. `registrationYear` (Phase 5a) is the year the page registers for; left
-     * out, the county uses its own current year (what the site before 5a sent).
+     * out, the county uses its own current year (what the site before 5a sent). `passphraseKey`
+     * (the enrollment passphrase): the public half of the key this browser derived from the
+     * voter's passphrase, with its salt and Argon2id parameters; never the passphrase itself.
      */
     apply(
       countyId: string,
       identity: IdentityInput,
       registrationYear?: number,
+      passphraseKey?: PassphraseKey,
     ): Promise<ApplicationCreated> {
       const body: Record<string, unknown> = { countyId, identity };
       if (registrationYear !== undefined) body.registrationYear = registrationYear;
+      if (passphraseKey !== undefined) {
+        body.passphraseKey = {
+          publicKey: passphraseKey.publicKey,
+          kdf: {
+            algorithm: passphraseKey.kdf.algorithm,
+            version: passphraseKey.kdf.version,
+            memoryKiB: passphraseKey.kdf.memoryKiB,
+            iterations: passphraseKey.kdf.iterations,
+            parallelism: passphraseKey.kdf.parallelism,
+            salt: passphraseKey.kdf.salt,
+          },
+        };
+      }
       return county(countyId, '/applications', { method: 'POST', body }, ApplicationCreatedSchema);
     },
     /** POST /applications for the county's current year (the same as apply without a year). */
@@ -241,14 +263,40 @@ export function createApiClient(options: ApiClientOptions) {
     },
 
     // ---- passkeys and sessions ----
+    /**
+     * POST /passkeys/register/passphrase-challenge: for a valid, usable code, whether it needs the
+     * registration's passphrase and, if so, a one-time challenge with the key's salt and Argon2id
+     * parameters. A server before the passphrase answers 404 (callers treat it as not required).
+     */
+    passphraseChallenge(
+      countyId: string,
+      enrollmentCode: string,
+    ): Promise<PassphraseChallengeResponse> {
+      return county(
+        countyId,
+        '/passkeys/register/passphrase-challenge',
+        { method: 'POST', body: { enrollmentCode } },
+        PassphraseChallengeResponseSchema,
+      );
+    },
     passkeyRegisterOptions(
       countyId: string,
       auth: RegisterOptionsAuth,
     ): Promise<PasskeyRegisterOptionsResponse> {
-      const opts: CallOptions =
-        'enrollmentCode' in auth
-          ? { method: 'POST', body: { enrollmentCode: auth.enrollmentCode } }
-          : { method: 'POST', body: {}, token: auth.token };
+      let opts: CallOptions;
+      if ('enrollmentCode' in auth) {
+        const body: Record<string, unknown> = { enrollmentCode: auth.enrollmentCode };
+        if (auth.passphraseProof !== undefined) {
+          body.passphraseProof = {
+            challengeId: auth.passphraseProof.challengeId,
+            challenge: auth.passphraseProof.challenge,
+            signature: auth.passphraseProof.signature,
+          };
+        }
+        opts = { method: 'POST', body };
+      } else {
+        opts = { method: 'POST', body: {}, token: auth.token };
+      }
       return county(
         countyId,
         '/passkeys/register/options',
@@ -333,7 +381,8 @@ export function createApiClient(options: ApiClientOptions) {
       return county(
         countyId,
         `/registrar/applications/${id(applicationId)}/approve`,
-        { method: 'POST', body: {}, token },
+        // This page can show a 16-character code (a registration with a passphrase).
+        { method: 'POST', body: { acceptLongCodes: true }, token },
         RegistrarActionResponseSchema,
       );
     },
@@ -358,7 +407,7 @@ export function createApiClient(options: ApiClientOptions) {
       return county(
         countyId,
         `/registrar/applications/${id(applicationId)}/enrollment-code`,
-        { method: 'POST', body: {}, token },
+        { method: 'POST', body: { acceptLongCodes: true }, token },
         RegistrarActionResponseSchema,
       );
     },
@@ -370,7 +419,7 @@ export function createApiClient(options: ApiClientOptions) {
       return county(
         countyId,
         `/registrar/applications/${id(applicationId)}/recovery`,
-        { method: 'POST', body: { identityReverified: true }, token },
+        { method: 'POST', body: { identityReverified: true, acceptLongCodes: true }, token },
         RegistrarActionResponseSchema,
       );
     },

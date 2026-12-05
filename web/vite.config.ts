@@ -79,7 +79,13 @@ function cspConnectSrc(apiOrigin: string | null): Plugin {
 export default defineConfig(({ command, mode }) => {
   if (command !== 'build') {
     // Dev server: VITE_VS_API_ORIGIN is ignored (the site uses the proxy table above).
-    return { envDir: webDir, plugins: [react()], server: { port: 5173, strictPort: true, proxy } };
+    return {
+      envDir: webDir,
+      plugins: [react()],
+      // The passphrase worker (lib/passphrase.worker.ts) as an ES module, like the build.
+      worker: { format: 'es' },
+      server: { port: 5173, strictPort: true, proxy },
+    };
   }
   // The same value the bundle gets, validated (a throw fails the build), and the same value the
   // CSP's connect-src allows: the two can never disagree.
@@ -87,6 +93,9 @@ export default defineConfig(({ command, mode }) => {
   return {
     envDir: webDir,
     plugins: [react(), cspConnectSrc(apiOrigin)],
+    // The passphrase worker is emitted as its own same-origin /assets/*.js ES module, which
+    // script-src 'self' already allows (never an inline or blob worker: default-src 'self').
+    worker: { format: 'es' },
     server: { port: 5173, strictPort: true, proxy },
   };
 });

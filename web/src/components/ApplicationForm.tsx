@@ -3,8 +3,11 @@
 // sample-identity picker, the eight identity fields with their validation, and the submit. Two
 // modes: `onSubmitted` submits the application to the county and hands back only the county's
 // answer; `onDetails` hands the validated details to the wizard, which submits them at its DMV
-// check-in step. Either way the personal details are cleared from the form afterwards.
-import { useId, useMemo, useState, type FormEvent, type RefObject } from 'react';
+// check-in step. Either way the personal details are cleared from the form afterwards. The
+// enrollment passphrase: the wizard adds its passphrase fields (`extraFields`, inside the same form,
+// before the buttons) and checks them (`beforeSubmit`); its `onDetails` may be asynchronous (the
+// passphrase key is made in this browser first) and the details are kept when it answers false.
+import { useId, useMemo, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import {
   IDENTITY_FIELDS,
   IdentityInputSchema,
@@ -114,12 +117,23 @@ export function ApplicationForm({
   headingRef,
   title = 'Application',
   submitLabel = 'Submit application',
+  busyLabel = 'Submitting…',
   samples = true,
+  extraFields,
+  beforeSubmit,
 }: {
   countyId: string;
   onSubmitted?: (created: ApplicationCreated) => void;
-  /** The wizard's mode: the validated details, nothing sent yet. */
-  onDetails?: (identity: IdentityInput) => void;
+  /** The wizard's mode: the validated details, nothing sent yet. A promise answering false keeps
+   *  the details in the form (nothing went anywhere). */
+  onDetails?: (identity: IdentityInput) => void | Promise<boolean>;
+  /** Rendered inside the form, after the identity fields and before the buttons. */
+  extraFields?: ReactNode;
+  /** Runs on every submit, whether or not the identity fields are valid, with the typed names
+   *  (`focus`: no identity error takes the focus first); false keeps everything (it shows its own
+   *  errors), so every field's error shows at once. */
+  beforeSubmit?: (names: { givenName: string; familyName: string }, focus: boolean) => boolean;
+  busyLabel?: string;
   /** The flow moves focus here when it returns to the form. */
   headingRef?: RefObject<HTMLHeadingElement | null>;
   title?: string;
@@ -154,6 +168,13 @@ export function ApplicationForm({
     const candidate: Record<Field, string> = { ...form };
     for (const f of IDENTITY_FIELDS) candidate[f] = candidate[f].trim();
     const parsed = IdentityInputSchema.safeParse(candidate);
+    // The extra fields' own check runs either way, so their errors show with the identity's.
+    const extraOk =
+      beforeSubmit === undefined ||
+      beforeSubmit(
+        { givenName: candidate.givenName, familyName: candidate.familyName },
+        parsed.success,
+      );
     if (!parsed.success) {
       const errs: Partial<Record<Field, string>> = {};
       for (const issue of parsed.error.issues) {
@@ -167,9 +188,14 @@ export function ApplicationForm({
       setError('Please correct the highlighted fields.');
       return;
     }
+    if (!extraOk) {
+      setError('Please correct the highlighted fields.');
+      return;
+    }
     if (onDetails !== undefined) {
+      const answer = onDetails(parsed.data satisfies IdentityInput);
+      if (answer instanceof Promise && !(await answer)) return; // kept: nothing went anywhere
       setForm(EMPTY_FORM); // the wizard holds them in memory until its check-in step
-      onDetails(parsed.data satisfies IdentityInput);
       return;
     }
     try {
@@ -254,10 +280,11 @@ export function ApplicationForm({
             );
           })}
         </div>
+        {extraFields}
         <ErrorAlert message={error} />
         <div className="actions">
           <button type="submit" disabled={submitting} aria-busy={submitting}>
-            {submitting ? 'Submitting…' : submitLabel}
+            {submitting ? busyLabel : submitLabel}
           </button>
         </div>
       </form>

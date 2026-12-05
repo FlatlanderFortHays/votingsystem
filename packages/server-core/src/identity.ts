@@ -2,7 +2,10 @@ import { statSync } from 'node:fs';
 import {
   b64uToBytes,
   bytesToB64u,
+  deriveTierSubkey,
   ed25519PublicKey,
+  KEY_TAGS,
+  keyedEnrollmentCodeHash,
   signTagged,
   type SigTag,
 } from '@vs/crypto/ledger';
@@ -15,6 +18,13 @@ export interface TierIdentity {
   readonly publicKey: Uint8Array;
   readonly publicKeyB64u: string;
   sign(tag: SigTag, payload: Uint8Array): Uint8Array;
+  /**
+   * The v2 stored hash of an enrollment code (DESIGN 6): HMAC-SHA256 under this tier's code-hash
+   * key, derived from the signing seed (KEY_TAGS.enrollmentCodeHash, HKDF with the tier id). The
+   * key never leaves this closure, so a copy of the database alone cannot be used to check a
+   * guessed code. `canonical`: 12 or 16 Crockford chars (RangeError otherwise).
+   */
+  enrollmentCodeHash(canonical: string): Uint8Array;
 }
 
 export function identityFromSecretKey(
@@ -26,6 +36,9 @@ export function identityFromSecretKey(
   // JSON.stringify, a logger or an error object.
   const secret = Uint8Array.from(secretKey);
   const publicKey = ed25519PublicKey(secret);
+  // Derived here, from the caller's seed, before loadTierIdentity zeroes it; like `secret`, only
+  // this closure holds it. No new key file, env var or deploy step.
+  const codeHashKey = deriveTierSubkey(secret, KEY_TAGS.enrollmentCodeHash, tierId);
   const publicKeyB64u = bytesToB64u(publicKey);
   return Object.freeze({
     tierId,
@@ -34,6 +47,9 @@ export function identityFromSecretKey(
     publicKeyB64u,
     sign(tag: SigTag, payload: Uint8Array): Uint8Array {
       return signTagged(tag, payload, secret);
+    },
+    enrollmentCodeHash(canonical: string): Uint8Array {
+      return keyedEnrollmentCodeHash(codeHashKey, canonical);
     },
   });
 }

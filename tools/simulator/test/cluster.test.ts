@@ -9,11 +9,18 @@
 // their own background sync loops. Phase 5a: each person's application is checked in (POST
 // /sim/check-in) as the voting wizard does, so the simulated registrar approves it at once. The
 // create flow is in create.test.ts (a stub federal) and the integrator's simulator.e2e.test.ts.
+// The enrollment passphrase (DESIGN 5, 6, 20): simulated voters file the public key of their random
+// passphrase seed and enroll through the signed challenge; a person's application made by the new
+// site (with a passphrase key) gets a 16-character code that /sim/my-code and the recovery
+// check-in release only with the page's opt-in, while the deployed old site's bodies keep their
+// 2024e92 answers (passphrase spec 6, 10).
 // Only ever runs on the throwaway `npm test` cluster.
 import assert from 'node:assert/strict';
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { b64uToBytes, bytesToB64u, ed25519PublicKey, randomBytes } from '@vs/crypto/ledger';
+import { derivePassphraseSeed, passphraseKeyFor } from '@vs/crypto/passphrase';
 import { startCluster, type E2eCluster } from '@vs/e2e/harness';
 import {
   layoutOfCounty,
@@ -26,14 +33,22 @@ import {
   ApplicationStatusViewSchema,
   IDENTITY_FIELDS,
   listCountyIds,
+  PASSPHRASE_KDF,
   RegistrarQueueSchema,
+  SIM_PATHS,
   SimAccessGrantSchema,
+  SimCheckInResponseSchema,
   SimJobViewSchema,
   SimMyCodeResponseSchema,
+  SimRecoveryResponseSchema,
   SimStatusSchema,
+  SimStatusV3Schema,
+  SimStatusV5Schema,
+  SimStatusV6Schema,
   type ApplicationCreated,
   type ApplicationStatusView,
   type IdentityInput,
+  type PassphraseKey,
   type SimJobView,
   type SimMyCodeResponse,
   type SimRegisterResult,
@@ -41,7 +56,7 @@ import {
 import { underHarness } from '@vs/test-harness/env';
 import { VirtualAuthenticator } from '@vs/virtual-authenticator';
 import { enrollWithCode, loginWith } from '../src/actors.js';
-import { createTierClient } from '../src/tiers.js';
+import { createTierClient, TierError } from '../src/tiers.js';
 import { createSimulator, SimVotersFileSchema, type Simulator } from '../src/index.js';
 import { tempRoot, WEB_ORIGIN, waitFor, type TempRoot } from './helpers.js';
 
@@ -60,9 +75,39 @@ const bootstrapCodes: string[] = [];
 const secretsSeen: string[] = []; // codes and tokens handed to the test, never to be logged
 const peopleSeen: IdentityInput[] = []; // the people's own identities, never to be logged
 // A code standing alone (no letter, digit or dash next to it): a run of digits inside a job's UUID
-// (about 1% of UUIDs hold one) is not a code.
+// (about 1% of UUIDs hold one) is not a code. 12 characters, or 16 (a letter for a registration
+// with a passphrase).
 const ENROLLMENT_CODE_RE =
-  /(?<![0-9A-Za-z-])[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}(?![0-9A-Za-z-])/;
+  /(?<![0-9A-Za-z-])[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4})?(?![0-9A-Za-z-])/;
+// The deployed (2024e92) site's code schema: 12 characters only.
+const OLD_CODE_RE = /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/;
+const LONG_CODE_RE =
+  /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/;
+// The 2024e92 key sets of the /sim answers the old site parses.
+const OLD_KEYS = {
+  myCode: ['applicationId', 'countyId', 'enrollmentCode', 'format', 'status'],
+  recovery: ['applicationId', 'countyId', 'enrollmentCode', 'format', 'outcome'],
+  checkIn: ['applicationId', 'checkedIn', 'countyId', 'format', 'status'],
+  code: ['code', 'expiresAt'],
+} as const;
+
+function expectKeys(value: unknown, expected: readonly string[], what: string): void {
+  assert.ok(value !== null && typeof value === 'object', what);
+  assert.deepEqual(Object.keys(value).sort(), [...expected], `${what}: ${JSON.stringify(value)}`);
+}
+
+/** A person's passphrase as the new site handles it: the key it files, and the seed it re-derives. */
+interface PersonPassphrase {
+  key: PassphraseKey;
+  seed: Uint8Array;
+}
+async function personPassphrase(passphrase: string): Promise<PersonPassphrase> {
+  const salt = randomBytes(16);
+  const pk = await passphraseKeyFor(passphrase, salt, PASSPHRASE_KDF, { mode: 'sync' });
+  const key = { publicKey: bytesToB64u(pk), kdf: { ...PASSPHRASE_KDF, salt: bytesToB64u(salt) } };
+  const seed = derivePassphraseSeed(passphrase, salt, PASSPHRASE_KDF);
+  return { key, seed };
+}
 
 async function post(path: string, body: unknown): Promise<{ status: number; json: unknown }> {
   const res = await fetch(`${base}${path}`, {
@@ -90,22 +135,31 @@ async function runJob(path: string, body: unknown): Promise<SimJobView> {
 }
 
 /** A person applies at `countyId` as the website does (the status token is a secret). */
-async function apply(countyId: string, identity: IdentityInput): Promise<ApplicationCreated> {
+async function apply(
+  countyId: string,
+  identity: IdentityInput,
+  key: PassphraseKey | null = null,
+  checkIn = true,
+): Promise<ApplicationCreated> {
   const res = await c.request(countyId, 'POST', '/applications', {
-    body: { countyId, identity: plain(identity) },
+    body: { countyId, identity: plain(identity), ...(key !== null ? { passphraseKey: key } : {}) },
   });
   assert.equal(res.status, 201, JSON.stringify(res.body));
   const created = ApplicationCreatedSchema.parse(res.body);
   secretsSeen.push(created.statusToken);
   peopleSeen.push(plain(identity));
-  // The wizard's "DMV check-in (simulated)" (Phase 5a): approved at once, not after 20 s.
-  const checkIn = await post('/sim/check-in', {
+  if (key !== null) secretsSeen.push(key.kdf.salt, key.publicKey);
+  if (!checkIn) return created;
+  // The wizard's "DMV check-in (simulated)" (Phase 5a): approved at once, not after 20 s. The old
+  // site's body and answer (the check-in takes no opt-in).
+  const answer = await post('/sim/check-in', {
     countyId,
     applicationId: created.applicationId,
     statusToken: created.statusToken,
   });
-  assert.equal(checkIn.status, 200, JSON.stringify(checkIn.json));
-  assert.equal((checkIn.json as { checkedIn?: boolean }).checkedIn, true);
+  assert.equal(answer.status, 200, JSON.stringify(answer.json));
+  expectKeys(answer.json, OLD_KEYS.checkIn, 'check-in');
+  assert.equal(SimCheckInResponseSchema.parse(answer.json).checkedIn, true);
   return created;
 }
 
@@ -133,10 +187,36 @@ async function myCode(body: {
   countyId: string;
   applicationId: string;
   statusToken: string;
+  acceptLongCodes?: true;
 }): Promise<SimMyCodeResponse> {
   const res = await post('/sim/my-code', body);
   assert.equal(res.status, 200, JSON.stringify(res.json));
-  return SimMyCodeResponseSchema.parse(res.json);
+  // The 2024e92 key set, and without the opt-in never a code the old site can't parse.
+  expectKeys(res.json, OLD_KEYS.myCode, 'my-code');
+  const parsed = SimMyCodeResponseSchema.parse(res.json);
+  if (parsed.enrollmentCode !== null) {
+    expectKeys(parsed.enrollmentCode, OLD_KEYS.code, 'my-code.enrollmentCode');
+    if (body.acceptLongCodes !== true) assert.match(parsed.enrollmentCode.code, OLD_CODE_RE);
+  }
+  return parsed;
+}
+
+/** Polls my-code (the website asks every few seconds) until a code is released or 10 s pass. */
+async function myCodeEventually(
+  body: Parameters<typeof myCode>[0],
+  timeoutMs = 10_000,
+): Promise<SimMyCodeResponse> {
+  let answer = await myCode(body);
+  const deadline = Date.now() + timeoutMs;
+  while (answer.enrollmentCode === null && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 250));
+    answer = await myCode(body);
+  }
+  return answer;
+}
+
+function tierClient(): ReturnType<typeof createTierClient> {
+  return createTierClient({ baseUrl: c.baseUrl, timeoutMs: 10_000, origin: WEB_ORIGIN });
 }
 
 /** Resolves once the simulated registrar finished `n` more passes. */
@@ -265,6 +345,45 @@ describe(
         status.voters.map((v) => [v.countyId, v.defaultTarget, v.simulated, v.enrolled]),
         listCountyIds(c.cfg).map((id) => [id, 3, 2, 2]),
       );
+
+      // The simulation shortcut (DESIGN 20): every simulated voter filed the public key of its
+      // saved seed, got a code bound to it, and enrolled through a verified proof.
+      for (const countyId of listCountyIds(c.cfg)) {
+        const file = SimVotersFileSchema.parse(
+          JSON.parse(await readFile(join(dirs.dataDir, 'voters', `${countyId}.json`), 'utf8')),
+        );
+        for (const v of file.voters) {
+          assert.ok(v.passphraseSeed, 'a simulated voter keeps its passphrase seed');
+          const applicationId = v.registrations.at(-1)?.applicationId;
+          const rows = await c.sql<{ public_key: Buffer }>(
+            countyId,
+            `SELECT k.public_key FROM applications a JOIN passphrase_keys k ON k.id = a.passphrase_key_id
+              WHERE a.id = $1`,
+            [applicationId],
+          );
+          assert.equal(rows.length, 1, 'the application holds a passphrase key');
+          assert.equal(
+            bytesToB64u(rows[0]!.public_key),
+            bytesToB64u(ed25519PublicKey(b64uToBytes(v.passphraseSeed, 32))),
+          );
+        }
+        assert.equal(
+          await countyCount(
+            countyId,
+            `SELECT count(*) AS n FROM enrollment_codes e JOIN principals p ON p.id = e.principal_id
+              WHERE p.role = 'voter' AND e.used_at IS NOT NULL AND e.passphrase_key_id IS NOT NULL`,
+          ),
+          2,
+          'both enrollments used a code bound to a passphrase key',
+        );
+        assert.ok(
+          (await countyCount(
+            countyId,
+            'SELECT count(*) AS n FROM enrollment_proof_challenges WHERE used_at IS NOT NULL',
+          )) >= 2,
+          'each enrollment spent a proof challenge',
+        );
+      }
     });
 
     it('a simulated voter logs in with its passkey restored from sim-data', async () => {
@@ -307,6 +426,7 @@ describe(
     });
 
     let manual: ApplicationCreated | null = null;
+    let mineVa: VirtualAuthenticator | null = null;
 
     it('a person’s own application is registered within 10 s with no button pressed; only its token gets the code', async () => {
       const layout = layoutOfCounty(c.cfg, 'pine');
@@ -356,21 +476,18 @@ describe(
       assert.equal(statusText.includes('manualCodes'), false);
       assert.equal(statusText.includes(mine.applicationId), false);
 
-      // The person enrolls a passkey of their own with that code.
+      // The person enrolls a passkey of their own with that code (the old site's way: the code
+      // alone; an application without a passphrase key needs nothing else).
       const va = new VirtualAuthenticator({ origin: WEB_ORIGIN, rpId: 'localhost' });
-      const client = createTierClient({
-        baseUrl: c.baseUrl,
-        timeoutMs: 10_000,
-        origin: WEB_ORIGIN,
-      });
       const enrolled = await enrollWithCode(
-        client,
+        tierClient(),
         'pine',
         va,
         entry.code,
         new AbortController().signal,
       );
       assert.equal(enrolled.role, 'voter');
+      mineVa = va;
 
       // No further code is ever issued for it.
       const issued = sim.status().autoApprove.totals.codesIssued;
@@ -424,6 +541,144 @@ describe(
       });
       assert.equal(answer.status, 'pending_review');
       assert.equal(answer.enrollmentCode, null);
+    });
+
+    let keyed: { seed: Uint8Array; va: VirtualAuthenticator } | null = null;
+
+    it("a new site's application with a passphrase key: its 16-character code goes only to the opt-in, and enrolls only with the passphrase", async () => {
+      const layout = layoutOfCounty(c.cfg, 'pine');
+      const pp = await personPassphrase('juniper copper falcon tide');
+      secretsSeen.push(bytesToB64u(pp.seed));
+      const mine = await apply('pine', regularIdentity(layout, 'pine', 6), pp.key);
+      assert.equal((await settled(mine)).status, 'registered');
+      await passes(1);
+      const body = {
+        countyId: 'pine',
+        applicationId: mine.applicationId,
+        statusToken: mine.statusToken,
+      };
+      // The deployed old site (no opt-in): the old shape with no code, however often it asks.
+      for (let i = 0; i < 3; i++) {
+        const old = await myCode(body);
+        assert.equal(old.status, 'registered');
+        assert.equal(old.enrollmentCode, null);
+      }
+      assert.ok(logs.some((l) => l.includes('enrollment code withheld: page out of date')));
+      // The new site: the held letter, 16 characters.
+      const answer = await myCodeEventually({ ...body, acceptLongCodes: true });
+      const entry = answer.enrollmentCode;
+      assert.ok(entry);
+      secretsSeen.push(entry.code);
+      assert.match(entry.code, LONG_CODE_RE);
+
+      const signal = new AbortController().signal;
+      const va = new VirtualAuthenticator({ origin: WEB_ORIGIN, rpId: 'localhost' });
+      // The code alone (a thief with the letter), then a wrong passphrase: refused.
+      await assert.rejects(
+        enrollWithCode(tierClient(), 'pine', va, entry.code, signal, { seed: null }),
+        (e: unknown) => e instanceof TierError && e.errorCode === 'passphrase_required',
+      );
+      await assert.rejects(
+        enrollWithCode(tierClient(), 'pine', va, entry.code, signal, { seed: randomBytes(32) }),
+        (e: unknown) => e instanceof TierError && e.errorCode === 'passphrase_mismatch',
+      );
+      const enrolled = await enrollWithCode(tierClient(), 'pine', va, entry.code, signal, {
+        seed: pp.seed,
+      });
+      assert.equal(enrolled.role, 'voter');
+      assert.equal(enrolled.via, 'enrollment_code');
+      keyed = { seed: pp.seed, va };
+    });
+
+    it('"Lost your passkey?" through the recovery check-in: old bodies keep 12-character codes; the new site\'s code needs the NEW passphrase', async () => {
+      assert.ok(mineVa && keyed);
+      const layout = layoutOfCounty(c.cfg, 'pine');
+      const signal = new AbortController().signal;
+      const recoveryCheckIn = async (
+        app: ApplicationCreated,
+        optIn: boolean,
+      ): Promise<{ status: number; json: unknown }> =>
+        post(SIM_PATHS.recoveryCheckIn, {
+          countyId: 'pine',
+          applicationId: app.applicationId,
+          statusToken: app.statusToken,
+          ...(optIn ? { acceptLongCodes: true } : {}),
+        });
+
+      // The old site, a legacy registration: the 2024e92 answer with a 12-character code.
+      const legacyVehicle = await apply('pine', regularIdentity(layout, 'pine', 5), null, false);
+      const legacy = await recoveryCheckIn(legacyVehicle, false);
+      assert.equal(legacy.status, 200, JSON.stringify(legacy.json));
+      expectKeys(legacy.json, OLD_KEYS.recovery, 'recovery check-in');
+      const legacyAnswer = SimRecoveryResponseSchema.parse(legacy.json);
+      assert.equal(legacyAnswer.outcome, 'recovered');
+      assert.ok(legacyAnswer.enrollmentCode);
+      expectKeys(legacyAnswer.enrollmentCode, OLD_KEYS.code, 'recovery check-in code');
+      secretsSeen.push(legacyAnswer.enrollmentCode.code);
+      assert.match(legacyAnswer.enrollmentCode.code, OLD_CODE_RE);
+      const legacyVa = new VirtualAuthenticator({ origin: WEB_ORIGIN, rpId: 'localhost' });
+      await enrollWithCode(
+        tierClient(),
+        'pine',
+        legacyVa,
+        legacyAnswer.enrollmentCode.code,
+        signal,
+        {
+          seed: null,
+        },
+      );
+      await assert.rejects(loginWith(tierClient(), 'pine', mineVa, signal));
+      await loginWith(tierClient(), 'pine', legacyVa, signal);
+
+      // A new-site recovery application with a NEW passphrase key, sent without the opt-in (a
+      // page out of date): 409 with the reload hint, nothing revoked, the vehicle rejected.
+      const stale = await personPassphrase('ripple saddle hazel comet');
+      const staleVehicle = await apply(
+        'pine',
+        regularIdentity(layout, 'pine', 6),
+        stale.key,
+        false,
+      );
+      const refused = await recoveryCheckIn(staleVehicle, false);
+      assert.equal(refused.status, 409, JSON.stringify(refused.json));
+      assert.equal((refused.json as { error?: string }).error, 'long_code_not_accepted');
+      await loginWith(tierClient(), 'pine', keyed.va, signal);
+      const staleRow = await c.sql<{ status: string; reason: string | null }>(
+        'pine',
+        'SELECT status, reason FROM applications WHERE id = $1',
+        [staleVehicle.applicationId],
+      );
+      assert.deepEqual(staleRow, [{ status: 'rejected', reason: 'other' }]);
+
+      // The new site with the opt-in: a 16-character recovery code bound to the new passphrase.
+      const renewed = await personPassphrase('ripple saddle hazel comets');
+      secretsSeen.push(bytesToB64u(renewed.seed));
+      const vehicle = await apply('pine', regularIdentity(layout, 'pine', 6), renewed.key, false);
+      const ok = await recoveryCheckIn(vehicle, true);
+      assert.equal(ok.status, 200, JSON.stringify(ok.json));
+      const answer = SimRecoveryResponseSchema.parse(ok.json);
+      assert.equal(answer.outcome, 'recovered');
+      assert.ok(answer.enrollmentCode);
+      secretsSeen.push(answer.enrollmentCode.code);
+      assert.match(answer.enrollmentCode.code, LONG_CODE_RE);
+      const va = new VirtualAuthenticator({ origin: WEB_ORIGIN, rpId: 'localhost' });
+      await assert.rejects(
+        enrollWithCode(tierClient(), 'pine', va, answer.enrollmentCode.code, signal, {
+          seed: keyed.seed, // the forgotten (old) passphrase
+        }),
+        (e: unknown) => e instanceof TierError && e.errorCode === 'passphrase_mismatch',
+      );
+      const enrolled = await enrollWithCode(
+        tierClient(),
+        'pine',
+        va,
+        answer.enrollmentCode.code,
+        signal,
+        { seed: renewed.seed },
+      );
+      assert.equal(enrolled.via, 'recovery_code');
+      await assert.rejects(loginWith(tierClient(), 'pine', keyed.va, signal));
+      await loginWith(tierClient(), 'pine', va, signal);
     });
 
     it('Become a registrar: a new registrar of pine with a one-time code, never in the status', async () => {
@@ -559,6 +814,7 @@ describe(
         for (const v of file.voters) {
           for (const r of v.registrations) forbidden.push(r.statusToken);
           if (v.credential !== null) forbidden.push(v.credential.secretKey);
+          if (v.passphraseSeed !== undefined) forbidden.push(v.passphraseSeed);
           const id = simulatedVoterIdentity(layout, countyId, v.k);
           // The long identity values (short digit strings could occur inside a UUID by chance).
           forbidden.push(
@@ -584,10 +840,18 @@ describe(
       for (const value of forbidden) {
         assert.equal(text.includes(value), false, 'a secret or identity value is in the log');
       }
-      // Nor in the status the panel reads.
-      const status = await (await fetch(`${base}/sim/status/v4`)).text();
-      for (const value of forbidden.filter((v) => !secretsSeen.includes(v))) {
-        assert.equal(status.includes(value), false);
+      // Nor in any status document the panel reads (each parses with its strict schema: the
+      // format is unchanged, no v7).
+      for (const [path, schema] of [
+        [SIM_PATHS.status, SimStatusV3Schema],
+        [SIM_PATHS.statusV4, SimStatusSchema],
+        [SIM_PATHS.statusV5, SimStatusV5Schema],
+        [SIM_PATHS.statusV6, SimStatusV6Schema],
+      ] as const) {
+        const status = await (await fetch(`${base}${path}`)).text();
+        schema.parse(JSON.parse(status));
+        assert.equal(ENROLLMENT_CODE_RE.test(status), false, path);
+        for (const value of forbidden) assert.equal(status.includes(value), false, path);
       }
     });
 

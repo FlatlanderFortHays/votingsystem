@@ -8,10 +8,15 @@
 // the visitor's behalf (their cf-connecting-ip), so it applies that visitor's own status budget and
 // the simulator's local budget stays its own (review F4); the county's 429 is passed on as a 429.
 // A confirmed registered application with no code held becomes a code request: the next pass
-// issues one, and the browser's next ask gets it.
+// issues one, and the browser's next ask gets it. A held 16-character code (a registration with a
+// passphrase key; DESIGN 5, 6) is released only when the request says the page can show one
+// (`acceptLongCodes`, sent by the new site only); otherwise the answer keeps its old shape with
+// `enrollmentCode: null`, and no code request is recorded. The new site also names the code it saw
+// fail (`failedCode`): a held code equal to it is dropped first, so a new one is requested.
 import {
   ApplicationStatusViewSchema,
   listCountyIds,
+  parseEnrollmentCode,
   SIM_AUTO_APPROVE,
   SIM_MY_CODE_FORMAT,
   SimMyCodeRequestSchema,
@@ -24,6 +29,9 @@ import { recordCodeRequest, type SimContext } from './context.js';
 import { InterruptedError } from './errors.js';
 import { parseBody, SimHttpError } from './server.js';
 import { TierError } from './tiers.js';
+
+/** XXXX-XXXX-XXXX: a 12-character code as displayed (a 16-character one has 19). */
+export const SHORT_CODE_DISPLAY_CHARS = 14;
 
 /** One try, 5 s: an interactive request must not sit through the job retry backoff. */
 export const MY_CODE_TIMEOUT_MS = 5_000;
@@ -106,14 +114,38 @@ export async function releaseMyCode(
   const { applicationId, view } = await confirmApplication(sim, request, signal, clientIp);
 
   pruneManualCodes(sim);
+  // The page says this code failed (review PP-1): a held code equal to it is dead (used up, or
+  // cancelled after 5 wrong passphrases) and is never released again. Without this, a dead 14-day
+  // code of an application the registrar queue no longer shows (step 3c of the pass sees only the
+  // 50 most recent) would be handed out until it expired, and no new code would ever be asked for.
+  const failed = request.failedCode === undefined ? null : parseEnrollmentCode(request.failedCode);
+  const before = sim.manualCodes.get(applicationId);
+  if (
+    failed !== null &&
+    before !== undefined &&
+    before.countyId === request.countyId &&
+    parseEnrollmentCode(before.code) === failed
+  ) {
+    sim.manualCodes.delete(applicationId);
+    sim.log('info', 'held enrollment code dropped: it failed', { county: request.countyId });
+  }
   const held = sim.manualCodes.get(applicationId);
-  const release =
+  const usable =
     held !== undefined &&
     held.countyId === request.countyId &&
     Date.parse(held.expiresAt) > sim.now().getTime() &&
     view.status === 'registered';
+  // A 16-character code (a registration with a passphrase) only to a page that can show one: the
+  // deployed older site parses 12-character codes only, and never sends the opt-in.
+  const fits =
+    held !== undefined &&
+    (held.code.length === SHORT_CODE_DISPLAY_CHARS || request.acceptLongCodes === true);
+  const release = usable && fits;
   if (release) {
     sim.log('info', 'enrollment code released', { county: request.countyId });
+  } else if (usable) {
+    // Held, but the page is out of date: no code and no code request (the held one stands).
+    sim.log('info', 'enrollment code withheld: page out of date', { county: request.countyId });
   } else if (view.status === 'registered') {
     // Registered but no code held (approved before the state answered, the code expired, or a
     // restart lost it): a code request for the simulated registrar's next pass, which is started

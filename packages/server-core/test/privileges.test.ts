@@ -203,6 +203,8 @@ describe(
         'count_basis',
         'decryption_shares',
         'results',
+        'passphrase_keys', // 0010
+        'enrollment_proof_challenges',
       ]) {
         await app.query(`SELECT * FROM ${t} LIMIT 1`);
       }

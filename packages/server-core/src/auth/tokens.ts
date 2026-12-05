@@ -1,6 +1,7 @@
 // Random secrets the auth layer hands out, and the tagged hashes it stores instead of them
 // (spec 10.2). Session tokens and enrollment codes exist in clear only in the response that
-// issues them; the database holds sha256(lp(tag) || secret).
+// issues them; the database holds sha256(lp(tag) || secret), or for an enrollment code issued since
+// the enrollment passphrase, a keyed hash (TierIdentity.enrollmentCodeHash, code_hash_version 2).
 import { randomUUID } from 'node:crypto';
 import {
   b64uToBytes,
@@ -12,12 +13,19 @@ import {
   sha256,
   utf8Encode,
 } from '@vs/crypto/ledger';
-import { crockfordFromRandomBytes, ENROLLMENT_CODE_CHARS, formatEnrollmentCode } from '@vs/shared';
+import {
+  crockfordFromRandomBytes,
+  ENROLLMENT_CODE_CHARS,
+  formatEnrollmentCode,
+  LONG_ENROLLMENT_CODE_CHARS,
+} from '@vs/shared';
 import type { PrincipalRole } from '@vs/shared';
+import type { EnrollmentCodeHasher } from './contract.js';
 
 export const HASH_TAGS = {
   session: 'vs/session/v1',
-  enrollmentCode: 'vs/enrollment-code/v1',
+  enrollmentCode: 'vs/enrollment-code/v1', // the legacy (v1) unkeyed code hash
+  proofChallenge: 'vs/enroll-proof-challenge/v1', // the stored hash of a passphrase proof challenge
 } as const satisfies Record<string, string>;
 
 const SESSION_TOKEN_BYTES = 32;
@@ -58,19 +66,35 @@ export function sessionTokenHashFromHeader(
   return hashSessionTokenBytes(bytes);
 }
 
-/** canonical = 12 Crockford chars, no hyphens (parseEnrollmentCode output). */
+/**
+ * The legacy v1 hash (code_hash_version 1, every code issued before the enrollment passphrase).
+ * canonical = 12 Crockford chars, no hyphens (parseEnrollmentCode output): a 16-character code was
+ * never stored this way, so it is never looked up as v1.
+ */
 export function hashEnrollmentCode(canonical: string): Uint8Array {
   return sha256(concatBytes(lpUtf8(HASH_TAGS.enrollmentCode), utf8Encode(canonical)));
 }
 
-export interface NewEnrollmentCode {
-  display: string; // XXXX-XXXX-XXXX
-  codeHash: Uint8Array;
+/** The stored hash of a passphrase proof challenge (32 random bytes). */
+export function hashProofChallenge(challenge: Uint8Array): Uint8Array {
+  return sha256(concatBytes(lpUtf8(HASH_TAGS.proofChallenge), challenge));
 }
 
-export function newEnrollmentCode(): NewEnrollmentCode {
-  const canonical = crockfordFromRandomBytes(randomBytes(ENROLLMENT_CODE_CHARS));
-  return { display: formatEnrollmentCode(canonical), codeHash: hashEnrollmentCode(canonical) };
+export interface NewEnrollmentCode {
+  display: string; // XXXX-XXXX-XXXX or XXXX-XXXX-XXXX-XXXX
+  codeHash: Uint8Array; // v2: keyed with the tier's code-hash key
+}
+
+/** A fresh random code of `chars` characters and its v2 (keyed) hash. */
+export function newEnrollmentCode(
+  hasher: EnrollmentCodeHasher,
+  chars: typeof ENROLLMENT_CODE_CHARS | typeof LONG_ENROLLMENT_CODE_CHARS,
+): NewEnrollmentCode {
+  const canonical = crockfordFromRandomBytes(randomBytes(chars));
+  return {
+    display: formatEnrollmentCode(canonical),
+    codeHash: hasher.enrollmentCodeHash(canonical),
+  };
 }
 
 export function newUserHandle(): Uint8Array {

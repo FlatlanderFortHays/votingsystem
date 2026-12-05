@@ -6,7 +6,9 @@ import { after, before, describe, it } from 'node:test';
 import {
   bytesToB64u,
   bytesToHex,
+  deriveTierSubkey,
   ed25519Keygen,
+  KEY_TAGS,
   SIG_TAGS,
   utf8Encode,
   verifyTagged,
@@ -149,6 +151,7 @@ describe('tier identity', () => {
     for (const secret of [pineSecret, bytesToHex(pine.secretKey)])
       assert.ok(!json.includes(secret));
     assert.deepEqual(Object.keys(id).sort(), [
+      'enrollmentCodeHash',
       'kind',
       'publicKey',
       'publicKeyB64u',
@@ -158,5 +161,50 @@ describe('tier identity', () => {
     const rfc = identityFromSecretKey('pine', 'county', RFC_SECRET);
     assert.ok(!JSON.stringify(rfc).includes(bytesToB64u(RFC_SECRET)));
     assert.ok(Object.isFrozen(rfc));
+  });
+
+  it('enrollmentCodeHash: the keyed (v2) code hash under the derived code-hash key (spec 2.8)', async () => {
+    const rfc = identityFromSecretKey('pine', 'county', RFC_SECRET);
+    assert.equal(
+      bytesToHex(rfc.enrollmentCodeHash('ABCDEFGHJKMNPQRS')),
+      'b05d50b95ebd07e0de6061df8bfb8df23404ffb287e8819118a4a909abbcfa77',
+    );
+    assert.equal(
+      bytesToHex(rfc.enrollmentCodeHash('ABCDEFGHJKMN')),
+      '39618cce73ae57d0f574ad1f3a6c3b92b27e9865f3a41e8af4c91a904a2c979f',
+    );
+    // The same seed at another tier gives another key, so another hash.
+    const federal = identityFromSecretKey('federal', 'federal', RFC_SECRET);
+    assert.notEqual(
+      bytesToHex(federal.enrollmentCodeHash('ABCDEFGHJKMN')),
+      bytesToHex(rfc.enrollmentCodeHash('ABCDEFGHJKMN')),
+    );
+    // Neither the code-hash key nor the seed is reachable from the object.
+    const key = deriveTierSubkey(RFC_SECRET, KEY_TAGS.enrollmentCodeHash, 'pine');
+    assert.equal(
+      bytesToHex(key),
+      'd9e5f107910d9b14825052b6ec1823d9a2618e20d09777c3a3bf2f7239995793',
+    );
+    const json = JSON.stringify(rfc);
+    for (const hidden of [bytesToHex(key), bytesToB64u(key), bytesToB64u(RFC_SECRET)]) {
+      assert.ok(!json.includes(hidden));
+    }
+    assert.ok(!Object.keys(rfc).some((k) => /key$/i.test(k) && k !== 'publicKey'));
+    assert.throws(() => rfc.enrollmentCodeHash('ABCDEFGHJKMNP'), RangeError);
+    // loadTierIdentity derives the key before it zeroes the seed it read.
+    const loaded = await load();
+    const direct = identityFromSecretKey('pine', 'county', pine.secretKey);
+    assert.equal(
+      bytesToHex(loaded.enrollmentCodeHash('ABCDEFGHJKMN')),
+      bytesToHex(direct.enrollmentCodeHash('ABCDEFGHJKMN')),
+    );
+    assert.notEqual(
+      bytesToHex(loaded.enrollmentCodeHash('ABCDEFGHJKMN')),
+      bytesToHex(
+        identityFromSecretKey('pine', 'county', new Uint8Array(32)).enrollmentCodeHash(
+          'ABCDEFGHJKMN',
+        ),
+      ),
+    );
   });
 });

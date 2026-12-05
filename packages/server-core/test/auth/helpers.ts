@@ -3,9 +3,14 @@
 // helpers that drive the HTTP ceremonies with the virtual authenticator.
 import assert from 'node:assert/strict';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
+import { b64uToBytes, bytesToB64u, ed25519PublicKey, randomBytes } from '@vs/crypto/ledger';
+import { signEnrollProof } from '@vs/crypto/passphrase';
 import {
   getTier,
   LoginVerifyResponseSchema,
+  parseEnrollmentCode,
+  PASSPHRASE_KDF,
+  PassphraseChallengeResponseSchema,
   PasskeyRegisterOptionsResponseSchema,
   PasskeyRegisterVerifyResponseSchema,
   type EnrollmentPurpose,
@@ -13,6 +18,9 @@ import {
   type LoginVerifyResponse,
   type PasskeyRegisterOptionsResponse,
   type PasskeyRegisterVerifyResponse,
+  type PassphraseChallengeRequired,
+  type PassphraseChallengeResponse,
+  type PassphraseProof,
   type PrincipalRole,
 } from '@vs/shared';
 import { testDb } from '@vs/test-harness/env';
@@ -23,16 +31,19 @@ import type {
   PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
-import { createAuthService } from '../../src/auth/index.js';
+import { createAuthService, insertPassphraseKey } from '../../src/auth/index.js';
 import {
   buildTierApp,
   createBoardStore,
   createTierContext,
+  identityFromSecretKey,
   parseServerEnv,
   withTransaction,
+  type AuthHooks,
   type AuthService,
   type BoardStore,
   type Pool,
+  type ExtensionLogLevel,
   type TierContext,
   type TierIdentity,
 } from '../../src/index.js';
@@ -57,7 +68,15 @@ export interface AuthApp {
   app: FastifyInstance;
 }
 
+export interface LogLine {
+  level: ExtensionLogLevel;
+  message: string;
+  data: Record<string, unknown> | undefined;
+}
+
 export interface AuthHarness extends AuthApp {
+  /** Every ctx.log line of every app of this harness, in order. */
+  logs: LogLine[];
   cfg: JurisdictionsConfig;
   pool: Pool;
   identity: TierIdentity;
@@ -80,17 +99,28 @@ const DEFAULT_ENV = { RATE_LIMIT_MULTIPLIER: '1000' };
  * replaces the migration directories (e.g. FEDERAL_MIGRATION_DIRS).
  */
 export async function setupAuth(
-  options: { tierId?: 'pine' | 'federal'; dirs?: readonly string[] } = {},
+  options: {
+    tierId?: 'pine' | 'federal';
+    dirs?: readonly string[];
+    /** The tier's signing seed (default: random), e.g. to share the identity with the CLI. */
+    secretKey?: Uint8Array;
+    /** The tier's AuthHooks (e.g. a spy for onEnrollmentCodeCancelled). */
+    hooks?: AuthHooks;
+  } = {},
 ): Promise<AuthHarness> {
   const cfg = repoConfig();
   const mainTierId = options.tierId ?? 'pine';
   const kind = getTier(cfg, mainTierId).kind;
   const dbKind = kind === 'federal' ? 'federal' : 'county';
   const pool = await resetTestDatabase(dbKind, options.dirs);
-  const identity = randomIdentity(mainTierId, kind);
+  const identity =
+    options.secretKey !== undefined
+      ? identityFromSecretKey(mainTierId, kind, options.secretKey)
+      : randomIdentity(mainTierId, kind);
   const board = createBoardStore(identity);
   const clock = new TestClock();
   const apps: FastifyInstance[] = [];
+  const logs: LogLine[] = [];
 
   const makeApp = async (
     env: Record<string, string> = {},
@@ -110,8 +140,9 @@ export async function setupAuth(
         ...env,
       }),
       now: clock.now,
+      log: (level, message, data) => logs.push({ level, message, data }),
     });
-    const auth = createAuthService(ctx);
+    const auth = createAuthService(ctx, options.hooks);
     const app = buildTierApp({
       tier: ctx.tier,
       jurisdictions: cfg,
@@ -131,6 +162,7 @@ export async function setupAuth(
   const main = await makeApp();
   return {
     ...main,
+    logs,
     cfg,
     pool,
     identity,
@@ -311,4 +343,126 @@ export async function boardBodies(
     [entryType],
   );
   return rows.map((r) => ({ seq: Number(r.seq), body: r.body }));
+}
+
+// ---- the enrollment passphrase ----
+
+/**
+ * A passphrase key row for a random seed (no KDF: the simulator's shortcut; the county cannot tell
+ * the difference) with the website's parameters and a random salt.
+ */
+export async function newPassphraseKey(
+  h: AuthApp,
+  seed: Uint8Array = randomBytes(32),
+): Promise<{ keyId: string; seed: Uint8Array; salt: string }> {
+  const salt = bytesToB64u(randomBytes(16));
+  const keyId = await withTransaction(h.ctx.pool, (client) =>
+    insertPassphraseKey(client, {
+      publicKey: ed25519PublicKey(seed),
+      kdf: { ...PASSPHRASE_KDF, salt },
+      now: h.ctx.now(),
+    }),
+  );
+  return { keyId, seed, salt };
+}
+
+/** A voter with a code bound to a fresh passphrase key (16 characters, 14 days). */
+export async function newPrincipalWithPassphraseCode(
+  h: AuthApp,
+  purpose: 'initial' | 'recovery' = 'initial',
+): Promise<{
+  principalId: string;
+  code: string;
+  expiresAt: Date;
+  keyId: string;
+  seed: Uint8Array;
+  salt: string;
+}> {
+  const key = await newPassphraseKey(h);
+  return withTransaction(h.ctx.pool, async (client) => {
+    const { principalId } = await h.auth.createPrincipal(client, { role: 'voter' });
+    const issued = await h.auth.issueEnrollmentCode(client, {
+      principalId,
+      purpose,
+      passphraseKeyId: key.keyId,
+    });
+    return { principalId, code: issued.code, expiresAt: issued.expiresAt, ...key };
+  });
+}
+
+export function passphraseChallengeRequest(
+  app: FastifyInstance,
+  enrollmentCode: string,
+): Promise<LightMyRequestResponse> {
+  return post(app, '/passkeys/register/passphrase-challenge', { enrollmentCode });
+}
+
+/** The challenge answer; asserts 200 and the schema. */
+export async function passphraseChallenge(
+  app: FastifyInstance,
+  enrollmentCode: string,
+): Promise<PassphraseChallengeResponse> {
+  const res = await passphraseChallengeRequest(app, enrollmentCode);
+  assert.equal(res.statusCode, 200, res.body);
+  return PassphraseChallengeResponseSchema.parse(res.json());
+}
+
+/** A required challenge (asserts passphraseRequired). */
+export async function requiredChallenge(
+  app: FastifyInstance,
+  enrollmentCode: string,
+): Promise<PassphraseChallengeRequired> {
+  const answer = await passphraseChallenge(app, enrollmentCode);
+  assert.equal(answer.passphraseRequired, true);
+  if (!answer.passphraseRequired) throw new Error('unreachable');
+  return answer;
+}
+
+/** The browser's proof: the passphrase key signs the county's challenge for this code. */
+export function proveWith(
+  seed: Uint8Array,
+  challenge: PassphraseChallengeRequired,
+  enrollmentCode: string,
+): PassphraseProof {
+  const canonicalCode = parseEnrollmentCode(enrollmentCode);
+  if (canonicalCode === null) throw new Error('not a code');
+  const signature = signEnrollProof(seed, {
+    countyId: challenge.countyId,
+    challengeId: challenge.challengeId,
+    challenge: b64uToBytes(challenge.challenge, 32),
+    expiresAtMs: Date.parse(challenge.expiresAt),
+    canonicalCode,
+  });
+  return {
+    challengeId: challenge.challengeId,
+    challenge: challenge.challenge,
+    signature: bytesToB64u(signature),
+  };
+}
+
+export function optionsWithProof(
+  app: FastifyInstance,
+  enrollmentCode: string,
+  passphraseProof?: PassphraseProof,
+): Promise<LightMyRequestResponse> {
+  return post(app, '/passkeys/register/options', {
+    enrollmentCode,
+    ...(passphraseProof !== undefined ? { passphraseProof } : {}),
+  });
+}
+
+/** Full enrollment of a passphrase code: challenge, proof, options, verify; asserts success. */
+export async function enrollWithPassphrase(
+  app: FastifyInstance,
+  va: VirtualAuthenticator,
+  code: string,
+  seed: Uint8Array,
+): Promise<PasskeyRegisterVerifyResponse> {
+  const challenge = await requiredChallenge(app, code);
+  const res = await optionsWithProof(app, code, proveWith(seed, challenge, code));
+  assert.equal(res.statusCode, 200, res.body);
+  const options = PasskeyRegisterOptionsResponseSchema.parse(res.json());
+  const verified = await registerVerify(app, options.challengeId, createWith(va, options));
+  assert.equal(verified.statusCode, 200, verified.body);
+  return PasskeyRegisterVerifyResponseSchema.parse(verified.json());
 }

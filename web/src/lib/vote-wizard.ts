@@ -10,19 +10,23 @@
 // and is dropped as soon as the application is created. An enrollment or recovery code lives only
 // in the passkey states (register-flow's 'passkey', and 'recovery_passkey'), never anywhere else,
 // and is never stored. A recovery application's status token is never kept in any state.
+// The enrollment passphrase: the details step turns it into a key in this browser and the wizard
+// receives only the key's public half (with its salt and parameters), held next to the identity in
+// the check_in state for the application; the passphrase itself is never in any wizard state.
 import type {
   ApplicationCreated,
   IdentityInput,
+  PassphraseKey,
   RecoverAccountOutcome,
   SimCheckInResponse,
   SimRecoveryResponse,
   VoterRegistrationsView,
 } from '@vs/shared';
 import { ApiError } from './api.js';
-import { EnrollmentCodeFormatError } from './enroll.js';
 import { describeError, waitText } from './messages.js';
 import {
   flowReducer,
+  enrollProblemOf,
   initialFlowState,
   markerEffect,
   type FlowApp,
@@ -66,6 +70,8 @@ export type WizardStepState =
       step: 'check_in';
       mode: WizardMode;
       identity: IdentityInput; // memory only, dropped once the application exists
+      /** The passphrase key's public half for the application (public data); null: none made. */
+      passphraseKey: PassphraseKey | null;
       busy: boolean;
       problem: string | null;
       /** 503 year_not_current answers so far; the page retries after retryDelayMs. */
@@ -98,7 +104,7 @@ export type WizardEvent =
   | { type: 'register'; year?: number }
   | { type: 'already_registered' }
   | { type: 'continued'; app: FlowApp; nowMs: number } // a pasted status code
-  | { type: 'details_done'; identity: IdentityInput }
+  | { type: 'details_done'; identity: IdentityInput; passphraseKey?: PassphraseKey | null }
   | { type: 'check_in_started' }
   | { type: 'apply_failed'; error: unknown }
   | { type: 'created'; created: ApplicationCreated; nowMs: number }
@@ -236,9 +242,7 @@ function applyFailure(
 }
 
 function enrollProblem(err: unknown): FlowProblem {
-  if (err instanceof ApiError && err.code === 'invalid_code') return { kind: 'invalid_code' };
-  if (err instanceof EnrollmentCodeFormatError) return { kind: 'other', message: err.message };
-  return { kind: 'other', message: describeError(err) };
+  return enrollProblemOf(err);
 }
 
 export function wizardReducer(s: VoteWizardState, e: WizardEvent): VoteWizardState {
@@ -282,6 +286,7 @@ export function wizardReducer(s: VoteWizardState, e: WizardEvent): VoteWizardSta
           step: 'check_in',
           mode: s.mode,
           identity: e.identity,
+          passphraseKey: e.passphraseKey ?? null,
           busy: false,
           problem: null,
           retries: 0,

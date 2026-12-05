@@ -95,7 +95,10 @@ export type {
   PeerResult,
 } from './peer-client.js';
 export type {
+  AuthHooks,
   AuthService,
+  EnrollmentCodeCancelled,
+  EnrollmentCodeHasher,
   IssuedEnrollmentCode,
   PrincipalSummary,
   SessionInfo,

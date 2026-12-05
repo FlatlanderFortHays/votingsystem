@@ -11,8 +11,18 @@ const API_MESSAGES: Record<string, string> = {
   bad_request: 'The server did not accept the request. Check the form and try again.',
   wrong_county: 'This application was sent to the wrong county.',
   invalid_code:
-    'This enrollment code is not valid. It may be mistyped, expired (codes last 15 minutes), ' +
-    'already used, or locked after too many attempts. Ask your county registrar for a new one.',
+    'This enrollment code is not valid. It may be mistyped, already used, replaced by a newer ' +
+    'code, expired (a code from a letter lasts 14 days, one from the office 15 minutes) or ' +
+    'cancelled after 5 wrong passphrases. Ask your county registrar for a new one.',
+  // the enrollment passphrase (DESIGN 6)
+  passphrase_mismatch: 'That passphrase does not match this code.',
+  passphrase_required: 'This code needs the passphrase chosen when registering.',
+  passphrase_challenge_invalid:
+    "The county's one-time challenge expired or was already used. Please try again.",
+  long_code_not_accepted:
+    'This page is out of date for this registration. Reload the page and try again.',
+  invalid_passphrase_key:
+    'The county could not use the passphrase key this page made. Reload the page and try again.',
   unauthenticated: 'You are not signed in, or your session has ended. Please sign in again.',
   session_expired: 'Your session has expired. Please sign in again.',
   forbidden: 'This account is not allowed to do that.',

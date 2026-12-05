@@ -1,8 +1,9 @@
 # VotingSystem: design
 
 Status, 2026-12-04: §18 Must items 1–4, Phase 4a, the hosting phase, the site restructure,
-Phase 4b (voting), Phase 5a (two wizards, per-year registration, editable elections) and Phase 5b
-(the count, totals, Simulate cheating and the cheating flags) are built.
+Phase 4b (voting), Phase 5a (two wizards, per-year registration, editable elections), Phase 5b
+(the count, totals, Simulate cheating and the cheating flags) and the enrollment passphrase are
+built.
 - Built in Phase 1: the workspace skeleton, config and keys, bootstrap SQL, server-core, the signed
   board, the reconciler, and the ballot cryptography package.
 - Built in Phase 2: registration (§5), passkeys and sessions (§6), passkey recovery, and the
@@ -78,6 +79,22 @@ Phase 4b (voting), Phase 5a (two wizards, per-year registration, editable electi
   wizard**, one step at a time like the voting wizard, with eight steps: Create, Setup, Register
   voters, Vote, Cheat (optional), Close voting, Count and Results. Each step's mark comes from what
   the browser verified (§15).
+- Built 2026-12-04, the **enrollment passphrase** (branch `passphrase`, server first, §17). In a
+  real election the enrollment code arrives by mail, and before this the code alone created the
+  registration's first passkey, so whoever took the letter could vote as the voter:
+  - the voter chooses a **passphrase** when registering. The browser turns it into an Ed25519 key
+    with Argon2id and sends the county only the public half, the salt and the parameters; the
+    passphrase never leaves the device (§5, §6, §15);
+  - a code issued for such a registration is a **mailed letter**: 16 characters, 14 days, and it
+    enrolls only with a signature from that key over a one-time challenge from the county. Five
+    wrong passphrases cancel the code, recorded in the application's events (§6);
+  - every tier stores enrollment codes under a **keyed hash** (HMAC-SHA256 under a key derived
+    from its own signing key), so a copy of a database can't be used to guess codes. No new key
+    file or environment variable (§9);
+  - registrations without a passphrase (made by older sites) keep 12-character, 15-minute codes
+    that enroll with the code alone; the deployed site keeps working (§14, Compatibility);
+  - the simulator's voters register a random key's public half in place of a passphrase key, a
+    documented simulation shortcut (§20). The simulator status format is unchanged.
 - Not built yet (after Phase 5b): the attack scenarios marked Must in THREAT_MODEL as one
   `npm run scorecard`, the scorecard against mail-in, and the How it's secured page.
 
@@ -148,6 +165,7 @@ All voter identities are generated fakes. No real personal data ever enters the 
 | Site structure (2026-12-02) | Two choices: **Vote** (register, sign in, the open elections) and **Manage Election** (dev options, election admin, county registrar, election status). The county map stays on the home page (§15). Replaced in Phase 5a (next row). |
 | Site structure (2026-12-03) | Two wizards in the top menu: **Vote** (one guided flow from registration to the receipt) and **Simulated elections** (the list, New election, a page per election). The staff pages (Election status, Election admin, County registrar, Staff roles) sit under **Behind the scenes**, linked from each election's page. The turnout map moved from the home page to each election's page (§15). |
 | Count basis: two of three (2026-12-04) | A county whose three databases differ no longer blocks the count. Start the count compares each county's snapshot at the county, its state and federal: all three equal is **agreed**, exactly two equal is **two of three** (the third, different or not answering, is the odd tier and is ignored), anything else is **withheld** (not counted, and the page says why). Federal signs the outcome per county with the agreed sealed totals; every state and county re-checks it for its own counties (§12). |
+| Enrollment passphrase (2026-12-04) | A mailed enrollment code alone no longer creates a voter's first passkey. The voter chooses a passphrase when registering; the browser derives an Ed25519 key from it (Argon2id) and sends only the public half with the application. A code issued for that registration has 16 characters, lives 14 days and enrolls only with a signature by that key over a one-time county challenge; 5 wrong passphrases cancel the code. Whether a passphrase is needed is decided by what the county stored, never by what the client sends. Codes are stored under a keyed hash at every tier. A forgotten passphrase is fixed by in-person recovery ("Lost your passkey?") with a new one. Scope: the passphrase, keyed code hashes and the longer mailed codes only (§5, §6, §9) |
 | Automatic approval (2026-12-02) | In both demos a simulated registrar approves applications from the website within seconds and delivers the code to the applicant's own tab. Held registrations (`pending_review`) are left for a human (§20, THREAT_MODEL R-21). Since Phase 5a it approves at once after the applicant's simulated DMV check-in, and any other application after 20 s (§20). |
 | Team | Solo (Patrick). |
 
@@ -255,7 +273,7 @@ keys, and federal handling every county's ballots.
 | Demo-year records (Phase 5a, §7), `demo_year_records` | verified copies of federal's | same | the ones it signs, plus `demo_year_actions` (who started each year) |
 | Election names and team names (Phase 5a, §7) | in the stored signed manifest | same | `election_ballot_labels`, and the signed manifest |
 | Simulated DMV records | – | yes (seeded) | – |
-| Passkeys, sessions, enrollment codes (§6) | own voters and registrars | – (tables exist, unused) | election admins only |
+| Passkeys, sessions, enrollment codes (keyed hashes), and since 2026-12-04 passphrase public keys and proof challenges (§6) | own voters and registrars | – (tables exist, unused) | election admins only |
 | Election lifecycle (§7) | federal's signed records and manifest, verified and applied | same | the records and manifest it signs, trustee public keys, admin actions |
 | Alias roster (alias + voting passkey public key), `roster_keys` | own county (and the private alias→voter link `alias_links`, **deleted when polls close**, and `roster_pushes`, which records the state's and federal's acknowledgements, §10.1) | its counties | all counties |
 | Ballots (full encrypted ballot, every contest), `ballots`; audited tracking codes, `spoiled_ballots` | own county | its counties | all counties |
@@ -288,7 +306,15 @@ retried by the same loops.
    `Authorization` header so it never appears in a URL. Since Phase 5a the request also names the
    `registrationYear` it applies for (below); without it (sites built before 5a) the county uses
    its current year. The voting wizard follows the application with
-   `GET /applications/:id/registration` instead (below).
+   `GET /applications/:id/registration` instead (below). Since 2026-12-04 the request may also
+   carry a **`passphraseKey`** `{publicKey, kdf}`: the public half of a key the voter's browser
+   derived from the passphrase they chose, with its salt and Argon2id parameters (§6). The request
+   schema bounds the parameters and the salt (400 `bad_request`); the county then checks that the
+   public key is a canonical Ed25519 point not of small order (400 `invalid_passphrase_key`,
+   nothing written) and stores it in `passphrase_keys` in the apply transaction, linked from
+   `applications.passphrase_key_id`. It never sees the passphrase
+   or the key's secret half. The answer is unchanged. An application without one (sites built
+   before 2026-12-04, API clients) is a **legacy** registration: its codes enroll alone.
 2. **Registrar approval.** A registrar reviews the queue in the registrar portal. This stands in
    for an in-person ID check. In both demos a simulated registrar approves every application from
    the website automatically within seconds (§20), so the demo checks no identity at this step
@@ -342,11 +368,18 @@ retried by the same loops.
      gets an alias or a voting passkey (§10.1; 403 `not_registered` otherwise). A voter held after
      making a voting passkey keeps it for that election; revoking it then is not built.
 6. **Enrollment code.** Once the registration is `registered`, the registrar screen shows a
-   one-time enrollment code (15-minute expiry, §6). The voter uses it to enroll their first passkey,
-   which simulates doing it at the office. If federal later flags the voter, the county supersedes
-   any unused code in the same transaction that moves the application to `pending_review`. In the
-   demo the code reaches the applicant's own browser tab instead of arriving by mail (§15, §20).
-   A renewal that kept its passkeys gets no code (below).
+   one-time enrollment code (§6). The voter uses it to enroll their first passkey. In a real
+   election the code is **mailed** to the registered address. Since 2026-12-04:
+   - a registration with a passphrase key gets a **16-character code that lives 14 days** (a
+     mailed letter) and enrolls only together with a proof of that passphrase (§6). The registrar
+     never handles the passphrase;
+   - a legacy registration (no key) keeps the **12-character, 15-minute** code that enrolls with
+     the code alone, which simulates doing it at the office.
+
+   If federal later flags the voter, the county supersedes any unused code (long codes included)
+   in the same transaction that moves the application to `pending_review`. In the demo the code
+   reaches the applicant's own browser tab instead of arriving by mail (§15, §20). A renewal that
+   kept its passkeys gets no code (below).
 
 **Registration per year** (Phase 5a, 2026-12-03). Registration expires every January 1st at
 midnight US Central time (America/Chicago, 06:00 UTC, since January is always CST; all 15 counties
@@ -391,6 +424,16 @@ same licence number. The cases:
 - another county's account is never linked: the match runs in this county's database only. A
   person who moved counties starts a new account there.
 
+**Which passphrase a code needs** (2026-12-04). A voter code is bound to the passphrase key of the
+account's **newest `registered` application** (newest year, then newest submission); only when
+none is `registered`, the newest application of any status. With no account yet, the
+application's own key. So a renewed account without a passkey gets a code that needs the renewal's
+passphrase once the renewal is registered, while a renewal held for review (`pending_review`:
+federal flagged it, perhaps an impostor's) never decides which passphrase the voter's letters
+need. If the deciding application has no key, the code is a legacy one and enrolls alone, even if
+an older application had a key (THREAT_MODEL R-31). "Lost your passkey?" is the exception: its
+code needs the new passphrase chosen for that recovery (§6).
+
 An account can hold at most one application per year (`UNIQUE (principal_id, registration_year)`).
 If the account somehow already holds the year (the state's per-year licence check makes that
 impossible), the county doesn't link it and logs an error.
@@ -433,10 +476,122 @@ passed year + 1, so it never offers to register again for the year that just end
   challenge: asking for a new one drops the old one. A response made inside a cross-origin iframe
   (`crossOrigin: true` or a `topOrigin` in the client data) is refused, and the website sends
   `frame-ancestors 'none'` (§15), so the registrar console can't be framed and clicked through.
-- **Enrollment codes:** 12 Crockford base32 characters (60 bits), shown as `XXXX-XXXX-XXXX`, stored
-  only as a tagged hash. A code works once, expires after 15 minutes, and allows 5 ceremonies.
-  Issuing a new code supersedes any unused one, and the registrar can re-issue an expired code.
-  Enrolling doesn't log the voter in.
+- **Enrollment codes:** Crockford base32, stored only as a hash. A code works once, allows 5
+  WebAuthn ceremonies (`attempts`, which counts ceremonies started and failed verifications, as
+  before), and is superseded when a new one is issued; the registrar can re-issue an expired code.
+  Enrolling doesn't log the voter in. Two kinds since 2026-12-04:
+  - **12 characters** (60 bits, `XXXX-XXXX-XXXX`), 15 minutes: staff codes (registrar, admin,
+    bootstrap) and voter codes of a legacy registration (no passphrase key), which enroll with the
+    code alone;
+  - **16 characters** (80 bits, `XXXX-XXXX-XXXX-XXXX`), 14 days (`MAILED_CODE_TTL_MS`, fixed, not
+    an environment variable): voter codes (`initial` or `recovery`) bound to a passphrase key
+    (`enrollment_codes.passphrase_key_id`), a mailed letter. Such a code enrolls only with a
+    passphrase proof (below).
+
+  Parsers accept both lengths (13–15 and 17 or more characters are refused). Whether a code needs
+  a passphrase is decided only by its stored row, never by the client.
+
+  **Keyed code hashes.** A code's stored hash has a version (`code_hash_version`):
+  - **v1**, every code issued before 2026-12-04: `SHA-256(lp("vs/enrollment-code/v1") ‖ code)`,
+    12 characters only;
+  - **v2**, every code issued since, at every tier, staff and bootstrap codes included:
+    `HMAC-SHA256(K_code, lp("vs/enrollment-code/v2") ‖ code)`, where `K_code` is derived from the
+    tier's own signing key (§9) and is never in the database.
+
+  The column defaults to 1, so a row that doesn't say is the legacy hash; the app always writes 2.
+  A typed code is looked up as v2, or as v1 only when it has 12 characters (a 16-character code is
+  never looked up as v1). So codes in flight at the deploy keep working until used or expired, and
+  a copy of a database alone can't be used to test guesses against the stored hashes
+  (THREAT_MODEL S53).
+- **The enrollment passphrase** (2026-12-04). A registration made with a passphrase key needs **the
+  code plus a proof of the passphrase** to create its first login passkey. The passphrase never
+  leaves the voter's device: it only unlocks a key that signs a one-time challenge.
+  - **Rules** (`@vs/shared` `passphrase.ts`), on the normalized form: NFKC, trimmed, inner
+    whitespace collapsed to one space, case kept. In order, the first hit wins: empty ("Choose a
+    passphrase."); more than 200 code points ("Use at most 200 characters."); fewer than 12 code
+    points **and** fewer than 3 words of 3 or more code points ("Use at least 12 characters, or at
+    least 3 words of 3 or more letters each."); equal to the given name, the family name or either
+    order of both, compared lower-cased without spaces, hyphens, apostrophes, dots or commas
+    ("Don't use your name as your passphrase."). A confirm field compares the normalized forms. A
+    strength line (too short, okay, good, strong) is a hint and never blocks.
+  - **The key.** `seed = Argon2id(lp("vs/passphrase-kdf/v1") ‖ lp(normalized passphrase), salt,
+    m = 32 MiB, t = 3, p = 1, 32 bytes, version 0x13)` (RFC 9106), with a random 16-byte salt; the
+    seed is used directly as an Ed25519 secret key (RFC 8032) and zeroed after use. The website
+    always uses exactly these parameters (`PASSPHRASE_KDF`); it took about 0.6 s in desktop Edge.
+    The county can't check that a client ran them, so it accepts parameters only within bounds
+    (`PASSPHRASE_KDF_BOUNDS`): `argon2id` version 19, memory 19 456–65 536 KiB, 2–8 iterations,
+    parallelism 1. The lower bounds are the OWASP minimum, so a client can't register a trivially
+    cheap key; the upper bounds stop a county, or a forged answer, from making a browser allocate
+    or spin for long. Only `@noble/hashes` and `@noble/curves` are used (`@vs/crypto/passphrase`).
+  - **The challenge.** `POST /passkeys/register/passphrase-challenge {enrollmentCode}` (every tier
+    with auth). Under the same locks and checks as the code options (principal, then the code: an
+    unknown, used, superseded, cancelled or expired code, or one out of attempts, is 400
+    `invalid_code`):
+    - a code with no key answers `{format: "vs-passphrase-challenge/v1", countyId,
+      passphraseRequired: false}` and writes nothing;
+    - a code with a key answers `passphraseRequired: true` with a `challengeId` (a UUID), 32 random
+      bytes `challenge`, `expiresAt` (120 s) and the key's `kdf` with its salt. The challenge is
+      stored only as `SHA-256(lp("vs/enroll-proof-challenge/v1") ‖ challenge)`, single use, bound
+      to that code, at most one open per code (asking again drops the open one), and challenges
+      expired over an hour ago are deleted. The salt leaves the county only here, only to the
+      holder of a valid, usable code.
+  - **The proof.** The browser re-derives the seed from the passphrase and the county's salt and
+    parameters, and signs with the tag `vs/sig/enroll-proof/v1` (§9):
+
+    ```
+    codeBinding = SHA-256(lp("vs/enroll-proof-code/v1") ‖ canonicalCode)
+    payload     = lp(countyId) ‖ lp("passkey-enrollment") ‖ lp(challengeId) ‖ challenge (32 bytes)
+                  ‖ u64be(expiresAt in ms) ‖ codeBinding (32 bytes)
+    signature   = Ed25519(seed, lp("vs/sig/enroll-proof/v1") ‖ payload)
+    ```
+
+    `canonicalCode` is the code's 12 or 16 characters without hyphens; `countyId` is the tier that
+    issued the challenge. It then sends `POST /passkeys/register/options {enrollmentCode,
+    passphraseProof: {challengeId, challenge, signature}}`.
+  - **Where it is verified.** In the options route's one transaction, under the code row lock,
+    before any WebAuthn challenge exists for the code. In order: 400 `invalid_code`; 400
+    `passphrase_required` if the stored code has a key and the body has no proof (nothing
+    written); 409 `too_many_passkeys`; the proof challenge is spent (marked used whatever happens
+    next): unknown, of another code (that row is not touched), used, expired or with other bytes →
+    400 `passphrase_challenge_invalid`, committed, **not** counted as a wrong passphrase; then the
+    signature is verified (strict RFC 8032) against the stored public key with the county's own id,
+    the stored expiry and the code. A wrong signature → `proof_failures + 1` (one statement, under
+    the lock), committed, then 400 `passphrase_mismatch` with exactly "That passphrase does not
+    match this code", the same answer every time, the fifth included, never saying what failed. A
+    right one → the WebAuthn options as before. The transaction returns its outcome and the route
+    answers only after the commit, because a throw would roll back the spent challenge and the
+    count. `POST /passkeys/register/verify` is unchanged: a WebAuthn challenge bound to a passphrase
+    code can exist only after a verified proof (a test pins it). A code without a key ignores any
+    proof it is sent.
+  - **Wrong passphrases and cancellation.** `proof_failures` counts wrong proofs only (`attempts` is
+    untouched by them, so a typo doesn't spend ceremonies). The fifth wrong proof sets
+    `superseded_at` in the same statement: the code is **cancelled**, and the next request with it
+    is `invalid_code`. A cancelled code needs a new one from the registrar (in the demo the
+    simulated registrar issues one on the next code request, §20). The county records the
+    cancellation as an `application_events` row `enrollment_code_cancelled`, actor `county`, reason
+    `passphrase_failures`, no registrar and no secret, on the application that owns the key (for a
+    "Lost your passkey?" code, the recovery application). The auth layer calls this county hook
+    (`AuthHooks.onEnrollmentCodeCancelled`) inside a **savepoint**: if it fails, the count and the
+    cancellation still commit, the answer is still `passphrase_mismatch`, and an error line without
+    secrets is logged; the county's own "cancelled" log line is written only after the commit.
+    Federal passes no hook. Logs carry counts and roles only, never a code, challenge, signature,
+    salt or key.
+  - **Concurrency.** The lock order everywhere is: principal, then its code, then the code's proof
+    challenge, then the WebAuthn challenges and the board. The code row lock serializes every proof
+    of one code, so `proof_failures` is incremented under it and capped at 5 by its CHECK; two
+    requests with the same proof find the challenge used the second time. A registrar issuing a
+    new code takes the principal lock first, so it never interleaves. The county's application
+    locks are `FOR NO KEY UPDATE` (the registrar actions, the sync loop and recover-account's
+    match), so the cancellation event's foreign-key check (`KEY SHARE`) never waits on them.
+  - **Forward only.** A trigger on `enrollment_codes` (`VS007`, for the app and the owner role
+    alike) refuses any update that lowers `attempts` or `proof_failures`, or changes `used_at` or
+    `superseded_at` once set, so a compromised app can't reset a count or revive a used, superseded
+    or cancelled code (§13.1).
+  - **Old pages.** The deployed site can't show a 16-character code, so the county answers one
+    only to a request that says `acceptLongCodes: true` (§14). Without it, approve issues no code
+    and creates no account for a registration with a key (a later code request does), and
+    enrollment-code, recovery and recover-account answer 409 `long_code_not_accepted` before
+    writing anything.
 - **Login** is discoverable: no username. The WebAuthn `user.name` is a random non-PII label such as
   `dallas-voter-7kq2m9xd`, and the user handle is 32 random bytes, checked again at login.
 - **Sessions** are opaque 32-byte bearer tokens. The browser keeps them in `sessionStorage`, never
@@ -475,12 +630,31 @@ passed year + 1, so it never offers to register again for the year that just end
     under the registrar who ran it (here the simulator's registrar account). The answer has no PII
     and never the matched application's id. A voter registered only for an earlier year renews
     first. The code goes only into the simulator's answer to the holder of that status token
-    (§20). The existing registrar route `/registrar/applications/:id/recovery` is unchanged.
+    (§20). The existing registrar route `/registrar/applications/:id/recovery` is unchanged
+    except for the passphrase (below).
+  - **Recovery and the passphrase** (2026-12-04). A forgotten passphrase is fixed by recovery,
+    which is in person with an ID re-check:
+    - `recover-account` ("Lost your passkey?"): the fresh application carries a **new**
+      passphrase key, and the code it issues (`recovered` or `code_issued`) is bound to that new
+      key, so the old passphrase is refused and the new one works. A fresh application without a
+      key (the old site, an API client) gets a 12-character, 15-minute code that enrolls alone:
+      recovery is the in-person path, and that code is handed over at the counter, not mailed;
+    - the older registrar route `/recovery` and a code the registrar issues by hand
+      (`/enrollment-code`) are mailed letters: bound to the registration's passphrase (the key
+      that decides above, §5 "Which passphrase a code needs"). The registrar's browser never
+      handles a voter's passphrase. `/recovery` checks this before it revokes anything;
+    - a passphrase chosen in a recovery is **not remembered** for later letters: a code issued
+      afterwards by `/enrollment-code` or `/recovery` again needs the registration's passphrase,
+      not the recovery's. The registrar page's note and the `/vote/enroll` hint say so (§15).
 - **Registrars and election admins** also use passkeys. A county's first registrar enrolls with a
   one-time code printed by a CLI (`npm run admin:bootstrap -- --tier dallas`). An election admin
   enrolls at federal the same way (`npm run admin:bootstrap -- --tier federal`), choosing "Federal
   election office" on `/manage/enroll`. The tier must have started once, and running the CLI again adds
-  another registrar or admin. State tiers have neither. Each tier's database fixes the roles it
+  another registrar or admin. Since 2026-12-04 the CLI also loads the tier's signing key the way
+  the launcher does (`TIER_SIGNING_KEY_<ID>`, else `keys/<tier>.key` in `VS_KEYS_DIR` or the
+  default keys folder) and refuses a key that doesn't match the config's public key, because the
+  code is stored under the tier's keyed hash (above); it never prints the key. Bootstrap codes stay
+  12 characters and 15 minutes. State tiers have neither. Each tier's database fixes the roles it
   accepts: county migration 0101 allows voters and registrars only, and federal migration 0302
   allows admins only, with admin bootstrap codes as the only enrollment codes.
 - **Rate limits** (in memory, per process, fixed windows): apply 5 per 10 minutes, application
@@ -503,8 +677,12 @@ passed year + 1, so it never offers to register again for the year that just end
   `GET /results` 120 and `GET /totals` 60 per minute (these reads exempt tier-signed requests, like
   `GET /demo-year`); and, for visitors of the public site only, `GET /reconcile` with
   `/reconcile/tcs` 120, `GET /alerts` with `/reconcile/status` 60 and `GET /reconcile/summary` 60
-  per minute (§11.2). A refused request gets 429 `rate_limited` with `retry-after`. `RATE_LIMIT_MULTIPLIER`
-  raises every limit for simulator and e2e runs.
+  per minute (§11.2). Since 2026-12-04 `POST /passkeys/register/passphrase-challenge` shares the
+  enrollment-code budget with the options route (one limiter, 10 per 10 minutes per client, times
+  the multiplier), so one passphrase enrollment costs 2 hits (challenge and options): about 5
+  enrollments, or 5 passphrase guesses, per window per client per county. This is intended: a
+  separate limiter would double online guessing. A refused request gets 429 `rate_limited` with
+  `retry-after`. `RATE_LIMIT_MULTIPLIER` raises every limit for simulator and e2e runs.
   - **Client classes** (2026-12-02). In dev web mode every request is keyed on its socket address.
     In production web mode a request is one of two classes, each with its own budget:
     - a **visitor**: any request that carries a `cf-connecting-ip` header. One valid address is
@@ -969,10 +1147,12 @@ at most 512 targets (start-count answers 409 `count_too_large` beyond that).
 | Key | Who holds it | Where | Used for |
 |---|---|---|---|
 | Tier signing key (Ed25519), one per tier instance | that tier | `keys/<tier>.key` (gitignored). The hosted demo's server holds a copy of the PC's `keys/` in its checkout (folder 0700, files 0600, owned by the service user), copied over SSH; `npm run host` never creates or changes a key (§17) | board entries, confirmations, registry records, manifests (federal) |
+| Code-hash key `K_code` (HMAC, 32 bytes), one per tier instance (2026-12-04) | that tier | nowhere on disk: derived when the tier identity is loaded (`loadTierIdentity`, before the seed is zeroed), `HKDF-SHA256(ikm = signing seed, no salt, info = lp("vs/key/enrollment-code-hash/v1") ‖ lp(tierId), 32 bytes)` (RFC 5869), kept inside the identity's closure, never a property. `admin:bootstrap` and the demo's bootstrap and access grants derive it the same way from the same key. No new key file, environment variable or deploy step | the v2 keyed hash of enrollment codes, `HMAC-SHA256(K_code, lp("vs/enrollment-code/v2") ‖ code)` (RFC 2104, §6) |
+| Passphrase key (Ed25519), at most one per application (2026-12-04) | the voter, in their head: the secret half is re-derived from the passphrase each time and zeroed after use | the browser only, in memory (a Web Worker); the county stores the public half, the salt and the Argon2id parameters in `passphrase_keys`, never the passphrase or the seed | the proof that enrolls a code bound to it (§6) |
 | Tier public keys | everyone | `config/jurisdictions.json` → pinned in the SPA build | verifying all of the above |
 | Trustee share `s_i` | trustee (the simulator, in test mode) | `trustees/<electionId>/<trustee>.share.json` (gitignored); in the hosted demo `host-data/trustees/` on its server, a demonstration only (THREAT_MODEL R-19). A real trustee's share is **never on a server** | key ceremony, `trustee:check`, partial decryption |
 | Voting passkey, one per voter per election | the voter's authenticator | discoverable, created with a fresh random user handle that is never stored and the `user.name` `Vote key · <year> election` (a version 2 manifest, Phase 5a: never the visitor-chosen name) or `Vote key · <first 48 code points of the title>` (version 1); its public key is stored only in `roster_keys` under the alias, at all three tiers; **never stored with the login passkeys** | signs ballots and spoils (§10.2) |
-| Simulator state: simulated voters' software passkeys (exported from the virtual authenticator, secret keys included) and status tokens, the simulator's registrar and admin passkeys, popularity settings, and since Phase 4b `votes/<electionId>/<county>.json`: each selected voter's voting passkey (secret key included), progress, `seq` and tracking code, the county's turnout, and the ground-truth tally as counts plus `untallied`, with sum(tally) + untallied = voted | the simulator | `sim-data/` (local demo) or `host-data/sim-data/` (hosted demo), gitignored, files mode 0600, written atomically, never printed or logged | test controls (§20) |
+| Simulator state: simulated voters' software passkeys (exported from the virtual authenticator, secret keys included), status tokens and since 2026-12-04 their passphrase seeds (a random 32-byte Ed25519 seed per voter, the simulation's stand-in for a passphrase, §20), the simulator's registrar and admin passkeys, popularity settings, and since Phase 4b `votes/<electionId>/<county>.json`: each selected voter's voting passkey (secret key included), progress, `seq` and tracking code, the county's turnout, and the ground-truth tally as counts plus `untallied`, with sum(tally) + untallied = voted | the simulator | `sim-data/` (local demo) or `host-data/sim-data/` (hosted demo), gitignored, files mode 0600, written atomically, never printed or logged | test controls (§20) |
 | Simulator counters (no secrets): `grants.json` (how many registrar and admin accounts visitors were given, counts only) and `issued-codes.json` (which applications got an enrollment code from the simulated registrar, by id and expiry only, never the code); since Phase 5b `cheats/<electionId>.json` and `counts/<electionId>.json` (what Simulate cheating did and the Count job's summary) | the simulator | the same `sim-data/` folder | the grant cap, replacing codes lost in a restart, the cheat cap and the election page's lists (§20) |
 | `K_states` (HMAC, 32 bytes) | state tiers only | `keys/states_fp.key` (gitignored), or `STATES_FP_KEY`, which wins | cross-state fingerprints (§5) |
 | DB passwords | each tier | `.env` (dev against a database host), `demo-data/secrets.json` (local demo) or `host-data/secrets.json` (hosted demo): generated, gitignored, mode 0600 | Postgres |
@@ -1000,6 +1180,7 @@ one purpose can never be replayed as another.
 | `vs/sig/demo-year/v1` | `JCS(record)`: federal's demo-year records (Phase 5a, §7) |
 | `vs/sig/count-basis/v1` | `JCS(basis)`: federal's count basis (Phase 5b, §12) |
 | `vs/sig/request/v1` | tier-to-tier requests: `lp(method) ‖ lp(path) ‖ lp(sender) ‖ lp(audience) ‖ u64(timestampMs) ‖ SHA-256(body)` |
+| `vs/sig/enroll-proof/v1` | not a tier key: the voter's **passphrase key** signs the enrollment proof payload (2026-12-04, §6) |
 
 Election hashes are tagged the same way: `SHA-256(lp(tag) ‖ JCS(value))`, with
 `vs/manifest-hash/v1` for the manifest hash that records carry from OPEN on,
@@ -1015,6 +1196,17 @@ input tags: `vs/fp/v1` (2026 registrations) and `vs/fp/v2` (every other year, wi
 The voter's voting passkey signs two tagged challenges (§10.2): `vs/cast/v1` to cast a ballot and
 `vs/spoil/v1` to spoil an audited one, so a spoil signature can never cast a ballot, and the
 reverse.
+
+The enrollment passphrase (2026-12-04, §6) adds its own tags. `vs/sig/enroll-proof/v1` is in
+`SIG_TAGS` beside the tier tags, so a proof signature never verifies under any other tag, nor
+untagged (a test checks every tag). Derived tier keys have their own registry, `KEY_TAGS` in
+`@vs/crypto/ledger` (`keyed.ts`), whose tags are HKDF `info` together with the tier id, so a derived
+key is useless for any other purpose or tier: `vs/key/enrollment-code-hash/v1` (`K_code`, above).
+Input tags: `vs/passphrase-kdf/v1` (the Argon2id password input), `vs/enroll-proof-code/v1` (the
+code binding inside the proof payload), the purpose string `passkey-enrollment`,
+`vs/enroll-proof-challenge/v1` (the stored hash of a proof challenge) and `vs/enrollment-code/v2`
+(the HMAC input of a v2 code hash; v1 stays `vs/enrollment-code/v1`). Known-answer vectors pin
+every one of them (§19).
 
 Tier-to-tier requests carry their signature in the `x-vs-tier`, `x-vs-timestamp` and
 `x-vs-signature` headers. Receivers keep a replay cache. A request that has a body but no raw body
@@ -1657,7 +1849,7 @@ Phase 2 tables (column lists are the only columns the app role may `UPDATE`):
 |---|---|---|
 | every tier (0004) | `principals` | `SELECT, INSERT`; `UPDATE (status)` |
 | every tier | `passkeys` (public keys only) | `SELECT, INSERT`; `UPDATE (sign_count, last_used_at, status, revoked_at, revoke_reason, revoke_board_seq)` |
-| every tier | `enrollment_codes` (hashes only) | `SELECT, INSERT`; `UPDATE (attempts, used_at, superseded_at)` |
+| every tier | `enrollment_codes` (hashes only) | `SELECT, INSERT`; `UPDATE (attempts, used_at, superseded_at)`, and since common 0010 `proof_failures` |
 | every tier | `sessions` (hashes only) | `SELECT, INSERT`; `UPDATE (last_seen_at, revoked_at)` |
 | every tier | `webauthn_challenges` | `SELECT, INSERT, DELETE`; `UPDATE (used_at)` |
 | county (0100) | `applications` | `SELECT, INSERT`; `UPDATE (status, reason, updated_at, decided_at, decided_by, statewide_id, principal_id)` |
@@ -1759,6 +1951,36 @@ a basis is. Common 0009 also widens the board's entry-type CHECK to a thirteenth
 `count_basis` (dropped and re-added, as 0008 did). Federal 0305 widens `election_admin_actions`'
 action CHECK to `start_count`, `shares`, `shares_refused` and `certify`. A `shares_refused` row is
 the only thing a refused (false) share upload leaves (THREAT_MODEL S16).
+
+The enrollment passphrase (2026-12-04: common migration 0010, county 0105; §6). Common 0010 runs
+at every tier, so state and federal get the tables unused, as with the other auth tables:
+
+| Where | Table | Privileges |
+|---|---|---|
+| every tier (0010) | `passphrase_keys (id, public_key, salt, kdf, kdf_version, memory_kib, iterations, parallelism, created_at)`: the public half of a passphrase key (32 bytes), its 16-byte salt and Argon2id parameters, one per application; never the passphrase or the secret half. CHECKs pin the lengths, `argon2id`, version 19 and the bounds (memory 19 456–65 536 KiB, 2–8 iterations, parallelism 1). Append-only (`VS001`) | `SELECT, INSERT` |
+| every tier (0010) | `enrollment_proof_challenges (id, enrollment_code_id, challenge_hash, created_at, expires_at, used_at)`: one-time proof challenges, stored as a tagged hash (unique, 32 bytes), bound to one code; a CHECK keeps the expiry within 10 minutes of creation (the app uses 120 s). One of the few tables with `DELETE`: an open challenge is dropped when a new one is asked for, and expired ones after an hour | `SELECT, INSERT, DELETE`; `UPDATE (used_at)` |
+
+Changed tables:
+- `enrollment_codes` (0010) gains `code_hash_version` (`smallint NOT NULL DEFAULT 1`, 1 or 2),
+  `passphrase_key_id` (references `passphrase_keys`) and `proof_failures` (0–5, default 0), with
+  two CHECKs: a key only on voter codes (`purpose` `initial` or `recovery`), and a key only with a
+  v2 hash. The app role may update `proof_failures`, never `code_hash_version` or
+  `passphrase_key_id`. The trigger `enrollment_codes_forward_only` (function
+  `vs_enrollment_code_forward_only`, SQLSTATE `VS007`, for the app and the owner role alike)
+  refuses lowering `attempts` or `proof_failures` and changing `used_at` or `superseded_at` once
+  set;
+- county `applications` (0105) gains `passphrase_key_id` (unique, references `passphrase_keys`),
+  set at insert only: the column-list `UPDATE` grant is unchanged, so the app role can never change
+  it;
+- county `application_events` (0105) gains the action `enrollment_code_cancelled` and the actor
+  `county`. A CHECK ties them: `enrollment_code_issued` and `passkey_recovery` stay
+  `actor = 'registrar'` with no reason, and `enrollment_code_cancelled` must be `actor = 'county'`,
+  no registrar and reason `passphrase_failures` (written with `IS NOT DISTINCT FROM`, so a NULL
+  reason fails the CHECK instead of passing it).
+
+The county's application row locks are `FOR NO KEY UPDATE` (§6, concurrency): they serialize the
+registrar actions and the sync loop on one application exactly as `FOR UPDATE` did, but never block
+the `KEY SHARE` that inserting a code-cancellation event takes on its application.
 
 **Append-only.** `BEFORE UPDATE OR DELETE` row triggers and a `BEFORE TRUNCATE` statement trigger
 on `ballots`, `board_entries`, `spoiled_ballots` and the append-only tables above raise SQLSTATE
@@ -1868,7 +2090,11 @@ template options an election includes). State and federal got no voting migratio
 Phase 5a added common 0008 (`demo_year_records`, the twelfth entry type), county 0104, state 0201
 and federal 0304 (the registration year; `election_ballot_labels` and `demo_year_actions`), §13.1.
 Phase 5b added common 0009 (`count_basis`, `decryption_shares`, `results` and the thirteenth entry
-type) and federal 0305 (the count's admin actions), §13.1; county and state got none.
+type) and federal 0305 (the count's admin actions), §13.1; county and state got none. The
+enrollment passphrase (2026-12-04) added common 0010 (`passphrase_keys`,
+`enrollment_proof_challenges`, the `enrollment_codes` columns and `VS007`) and county 0105
+(`applications.passphrase_key_id` and the `application_events` action and actor), §13.1; state and
+federal got none of their own.
 
 **The full schema is published** (added 2026-12-02), because nobody outside can look inside the
 databases. `npm run schema:generate` builds one database of each tier type from the bootstrap plan
@@ -1890,17 +2116,18 @@ signature (T). The rest are public.
 
 | Tier | Method + path | Auth | Purpose |
 |---|---|---|---|
-| county | `POST /applications` | – (rate-limited) | `{countyId, identity, registrationYear?}` (the year since Phase 5a; absent: the county's current year) → apply to register; returns the application id and a status token. 429 `rate_limited` (§6: per client, and per county for all visitors together); 400 `wrong_county`; 503 `year_not_current` for a year the county hasn't reached, 409 `registration_year_passed` for a passed one (§5); 409 `application_limit` once the county holds `APPLICATION_LIMIT` applications **of that registration year** (Phase 5a; before, of all years), or for a visitor of the public site `VISITOR_APPLICATION_LIMIT` (the message then says "from the website"), nothing written (built) |
+| county | `POST /applications` | – (rate-limited) | `{countyId, identity, registrationYear?, passphraseKey?}` (the year since Phase 5a; absent: the county's current year; the optional passphrase key `{publicKey, kdf: {algorithm, version, memoryKiB, iterations, parallelism, salt}}` since 2026-12-04, §5, §6) → apply to register; returns the application id and a status token (unchanged). 429 `rate_limited` (§6: per client, and per county for all visitors together); 400 `wrong_county`; 400 `invalid_passphrase_key` (not a canonical Ed25519 point, or of small order; nothing written); 503 `year_not_current` for a year the county hasn't reached, 409 `registration_year_passed` for a passed one (§5); 409 `application_limit` once the county holds `APPLICATION_LIMIT` applications **of that registration year** (Phase 5a; before, of all years), or for a visitor of the public site `VISITOR_APPLICATION_LIMIT` (the message then says "from the website"), nothing written (built) |
 | county | `GET /applications/:id/status` | status token as Bearer | application status (built) |
 | county | `GET /applications/:id/registration` | status token as Bearer | Phase 5a: `vs-application-registration/v1`, the year, status and reason, and for a `registered` or `pending_review` application whether its account is `new` or a `renewal` and has a passkey (§5); no PII. 401 `unauthenticated`; 404 `not_found` (an unknown id and a wrong token look the same); 429 sharing `/status`'s budget (built) |
 | county | `GET /registrar/queue` | R | submitted and recently decided applications (built). Its shape is frozen for older sites, so it doesn't show the year |
-| county | `POST /registrar/applications/:id/{approve,reject}` | R | registrar decision; approve runs the DMV check and the registry submission (built). Since Phase 5a approve answers 503 `year_not_current` for an application of a year the county hasn't reached, and rejects one of a passed year as `registration_year_passed` (200, no state call) |
-| county | `POST /registrar/applications/:id/enrollment-code` | R | issue or re-issue a voter's code; 409 if not `registered` or already enrolled; 429 `rate_limited` per client (before the session check), per registrar account and for all visitors together, a budget shared with recovery (§6) (built) |
-| county | `POST /registrar/applications/:id/recovery` | R | revoke all passkeys and sessions; a code only if `registered`; 429 as for enrollment-code (built) |
-| county | `POST /registrar/applications/:id/recover-account` | R | Phase 5a, "Lost your passkey?" (§6): `{identityReverified: true}`; `:id` is a fresh `submitted` application of the current year whose details match a `registered` or `pending_review` application of this county and year → `vs-recover-account/v1` `{applicationId, countyId, registrationYear, outcome: recovered / code_issued / revoked_held, enrollmentCode}`, no PII, never the matched id; `:id` is rejected as `duplicate_application`. 404 `not_found`; 409 `invalid_status`, `registration_year_passed`, `no_registration` or `held_for_review`; 503 `year_not_current`; 429 as for enrollment-code (built) |
+| county | `POST /registrar/applications/:id/{approve,reject}` | R | registrar decision; approve runs the DMV check and the registry submission (built). Since Phase 5a approve answers 503 `year_not_current` for an application of a year the county hasn't reached, and rejects one of a passed year as `registration_year_passed` (200, no state call). Since 2026-12-04 approve takes `{}` or `{acceptLongCodes: true}`: for an application with a passphrase key and no opt-in, a registration at once creates no account and no code (`enrollmentCode: null`, a valid value; a later code request issues it) |
+| county | `POST /registrar/applications/:id/enrollment-code` | R | `{}` or (2026-12-04) `{acceptLongCodes: true}`: issue or re-issue a voter's code, bound to the account's deciding passphrase key (§5); 409 if not `registered` or already enrolled; 409 `long_code_not_accepted` for a key without the opt-in, nothing written; 429 `rate_limited` per client (before the session check), per registrar account and for all visitors together, a budget shared with recovery (§6) (built) |
+| county | `POST /registrar/applications/:id/recovery` | R | `{identityReverified: true, acceptLongCodes?: true}`: revoke all passkeys and sessions; a code only if `registered`, bound to the registration's passphrase key; 409 `long_code_not_accepted` before anything is revoked for a key without the opt-in; 429 as for enrollment-code (built) |
+| county | `POST /registrar/applications/:id/recover-account` | R | Phase 5a, "Lost your passkey?" (§6): `{identityReverified: true}` (since 2026-12-04 also `acceptLongCodes?: true`; the code is bound to the fresh application's own new passphrase key, and with a key but no opt-in 409 `long_code_not_accepted` right after the year checks, nothing written); `:id` is a fresh `submitted` application of the current year whose details match a `registered` or `pending_review` application of this county and year → `vs-recover-account/v1` `{applicationId, countyId, registrationYear, outcome: recovered / code_issued / revoked_held, enrollmentCode}`, no PII, never the matched id; `:id` is rejected as `duplicate_application`. 404 `not_found`; 409 `invalid_status`, `registration_year_passed`, `no_registration` or `held_for_review`; 503 `year_not_current`; 429 as for enrollment-code (built) |
 | county | `GET /voter/registration` | V | the voter's own registration status, the newest application (built) |
 | county | `GET /voter/registrations` | V | Phase 5a: `vs-voter-registrations/v1`, the county's current year and every application of this account, newest year first, at most 20 (built) |
-| county | `POST /passkeys/register/{options,verify}` | enrollment code or V | enroll a passkey (built) |
+| county | `POST /passkeys/register/passphrase-challenge` | enrollment code | 2026-12-04 (§6): `{enrollmentCode}` → `vs-passphrase-challenge/v1` `{format, countyId, passphraseRequired: false}` for a code with no passphrase key (nothing written), or `{format, countyId, passphraseRequired: true, challengeId, challenge, expiresAt, kdf}` (a one-time challenge, 120 s, and the key's salt and parameters). 429 `rate_limited` (the enrollment-code budget, shared with options); 400 `bad_request`; 400 `invalid_code` for any code that can't enroll (built) |
+| county | `POST /passkeys/register/{options,verify}` | enrollment code or V | enroll a passkey (built). Since 2026-12-04 the options body with a code is `{enrollmentCode, passphraseProof?: {challengeId, challenge, signature}}`; for a code with a passphrase key: 400 `passphrase_required` (no proof, nothing written), `passphrase_challenge_invalid` (the challenge unknown, of another code, used, expired or with other bytes; it is spent) or `passphrase_mismatch` ("That passphrase does not match this code"; counted, and the fifth cancels the code), §6. The answers and verify are unchanged |
 | county | `POST /login/{options,verify}` | – (rate-limited) | discoverable passkey login → session token (built) |
 | county | `GET /session`, `POST /logout`, `GET /passkeys` | V or R | session view, logout, own passkeys (built) |
 | county | `GET /me/ballot?election=` | V | `vs-my-ballot/v1`: the voter's alias (issued on the first call, §10.1), the next `seq`, the newest ballot the county holds for the alias, the active voting key with `ready`, voting keys left, `seqLimit`, and the county's signed manifest. 503 `election_not_open_yet`; 409 `election_closed` or `outside_window`; then (since Phase 5a, after the election checks) 403 `not_registered` unless registered for the election's year (§10.1); 429 per client and per voter account (built) |
@@ -1911,7 +2138,7 @@ signature (T). The rest are public.
 | state | `GET /registry/events?after=&limit=` | T (county) | status changes for that county's applications, by cursor (built) |
 | federal | `POST /fingerprints` | T (state) | cross-state duplicate check, per year since Phase 5a (`registrationYear`); 503 `year_not_current` for a future year; 409 `fingerprint_conflict` for a re-send with another `fp` or year (built) |
 | federal | `GET /fingerprints/flags?after=&limit=` | T (state) | duplicate flags for that state, by cursor (built) |
-| federal | `POST /passkeys/register/{options,verify}`, `POST /login/{options,verify}`, `GET /session`, `POST /logout`, `GET /passkeys` | admin bootstrap code or A | election admin passkeys and sessions, the same routes as a county's (built) |
+| federal | `POST /passkeys/register/{options,verify}`, `POST /login/{options,verify}`, `GET /session`, `POST /logout`, `GET /passkeys` | admin bootstrap code or A | election admin passkeys and sessions, the same routes as a county's (built). `POST /passkeys/register/passphrase-challenge` exists too (2026-12-04), but admin codes never carry a key, so it answers `passphraseRequired: false` |
 | federal | `GET /elections`, `GET /elections/:id` | – | the 100 newest elections; one election with its trustee slots, signed manifest and signed lifecycle records. Followers, the website and `trustee:check` verify everything in it (built) |
 | federal | `POST /elections` | A | `{electionId, includeOptional, title?, optionLabels?}` (the names since Phase 5a, §7) → create (DRAFT); 409 `election_exists`, 400 `unknown_optional_option`, `unknown_option_label` or `duplicate_label`. 429 `rate_limited` (10 per hour per visitor plus 20 per hour for all visitors, checked before the session, §6); 409 `election_limit` once federal holds `ELECTION_LIMIT` elections, or for a visitor of the public site once `VISITOR_ELECTION_LIMIT` elections exist whose ids don't start with `sim-`; 400 `reserved_election_id` for a visitor using a `sim-` id (reserved for the simulator). Nothing is written on a refusal (built) |
 | federal | `POST /elections/:id/start-ceremony` | A | DRAFT → KEY_CEREMONY (built) |
@@ -1970,6 +2197,21 @@ detail (also every admin action's answer that existed), `/counts`, `/election-st
 Records 5 and 6 keep the version 1 record shape, which the deployed site's chain check already
 accepts (§17).
 
+**Compatibility** (the enrollment passphrase, 2026-12-04). Nothing the deployed site (2024e92)
+parses changed shape, and its request bodies are all still accepted: the passphrase key, the proof
+and `acceptLongCodes` are new optional fields, the challenge is a new route, and the simulator's
+opt-ins are optional fields too (§20). A 16-character code is never put in an answer unless the
+request said `acceptLongCodes: true`, which the old site never sends; its bundled schemas know only
+12-character codes. Its applications carry no key, so they are legacy registrations that get
+12-character, 15-minute codes and enroll with the code alone, end to end. The only visible
+differences for it: its registrar page can't issue a code or run the older recovery for a
+registration that has a passphrase (409 `long_code_not_accepted` with a message), and its approve
+of such an application shows no code. A test (`tools/e2e/test/old-site-contract.e2e.test.ts`)
+sends the 2024e92 bodies and compares every answer's keys with the 2024e92 key sets. New error
+codes: `invalid_passphrase_key`, `passphrase_required`, `passphrase_challenge_invalid`,
+`passphrase_mismatch` (400) and `long_code_not_accepted` (409). The new site against an old server
+is not supported (server first, §17); its challenge call treats a 404 as "no passphrase needed".
+
 ## 15. Website (Vite + React SPA)
 
 Every page carries a fixed **"SIMULATION – not a real election"** banner (built). The counties
@@ -1980,7 +2222,7 @@ are real places, so the site must never look like official election infrastructu
 |---|---|---|
 | `/` | anyone | home page (Phase 5a): two cards, **Vote** ("Register for this year or sign in, then vote in an open election") and **Simulated elections** ("Create an election, simulate voters, watch the turnout"), then a short **How it works** list: registration once a year (county, state DMV, federal fingerprint), a passkey instead of a password, encrypted in your browser, three databases record every vote, the county forgets who you were. No map and no tier request: each election's turnout map is on its own page. (Before 5a the home page held the county map and the choices Vote and Manage Election.) |
 | `/vote?county=&election=&notice=` | voter | the **voting wizard** (Phase 5a, below): register for this year or sign in, then vote. The query is optional and validated: a county in config, an election id, and only the fixed flag `already-registered`; anything else is ignored (built) |
-| `/vote/enroll` | voter | a code a registrar gave you (an enrollment or a recovery code) → passkey, then sign in (built) |
+| `/vote/enroll` | voter | a code a registrar gave you (an enrollment or a recovery code) → passkey, then sign in (built). Since 2026-12-04 a 16-character code from a letter also asks for the passphrase (below) |
 | `/vote/check?county=` | anyone with a receipt or a tracking code | Check my vote: the 3-line status from `tc`, no sign-in (§10.5; built in Phase 4b, below) |
 | `/elections` | anyone | the **election wizard's list** (Phase 5a, below): the demo year with Start next year, New election, and the simulator's elections (built) |
 | `/elections/new` | anyone | the **New election** form (Phase 5a, below); since 2026-12-04 step 1 (Create) of the election wizard, with the same step bar (built) |
@@ -2012,13 +2254,18 @@ Choose election · Ballot · Receipt. Focus moves to each new step's heading.
    to Choose election; `notice=already-registered` opens Sign in with that notice; and a tab with
    an application still in progress resumes its checks.
 2. **Your details.** The county and `ApplicationForm`, as in the register flow's form step below.
+   Since 2026-12-04 the same form also asks the voter to **choose a passphrase** (below, "The
+   enrollment passphrase on the website").
 3. **DMV check-in (simulated).** "In a real election you would now show your ID at the county office
    (or the DMV), and a registrar would compare it with what you entered. In this simulation,
    pressing Check in is that visit." Check in files `POST /applications` with this year's
    `registrationYear`, saves the resume marker, then posts `POST /sim/check-in` with the status token
    (§20), so the simulated registrar approves at once. A failed check-in is a note, not a stop: the
    20-second fallback approves the application anyway. A 503 `year_not_current` is retried after 2,
-   3 and 5 s; a 409 `registration_year_passed` re-reads the year and goes back to Start.
+   3 and 5 s; a 409 `registration_year_passed` re-reads the year and goes back to Start. Since
+   2026-12-04 the application carries the passphrase key's public half, and a line says so: "Your
+   application carries your passphrase key's public half; the county stores it with your
+   application."
 4. **Registration.** The register flow's live checks, followed with
    `GET /applications/:id/registration`, then one of:
    - **already registered** (`already_registered` from the state): "You are already registered for
@@ -2052,11 +2299,78 @@ county's `recover-account` (§6). Then "Create a new passkey" with the recovery 
 (never stored), and back to Sign in. `no_registration` returns to the details with "No
 registration for <year> at <county> matches these details"; `revoked_held` says the registration is
 held for review and gives no code. Without a simulator, the page sends the voter to a county
-registrar and `/vote/enroll`.
+registrar and `/vote/enroll`. Since 2026-12-04 the recovery details ask for a **new** passphrase
+(legend "Choose a new passphrase", note "Your recovery code will need this new passphrase."), and
+the recovery code's passphrase field says "Use the new passphrase you chose for this recovery, not
+the old one." (`PASSPHRASE_RECOVERY_CODE_HINT`).
 
 **Storage.** Unchanged rules: only the existing `vs.applications` status tokens, the
 `vs.registerFlow` marker and the voter session. The identity, every code, the recovery
-application's token, the choice and ballot randomness are never stored.
+application's token, the choice and ballot randomness are never stored. The enrollment passphrase
+adds nothing stored: the passphrase and the seed live only in memory (below).
+
+**The enrollment passphrase on the website** (2026-12-04, §6). Every check is named as it
+happens:
+- **Your details** (register mode). Inside the same form, before its buttons (`ApplicationForm`'s
+  `extraFields`, checked by `beforeSubmit` together with the identity fields, so a refusal keeps
+  the details), `PassphraseFields`: a fieldset "Choose a passphrase" with "Passphrase" and "Type it
+  again" (`type="password"`, `autocomplete="new-password"`) and a "Show passphrase" checkbox; the
+  rule hint ("At least 12 characters, or 3 or more words (for example four random words). Not your
+  name. Capitals count; extra spaces don't.") and the strength line, both referenced by
+  `aria-describedby`; the note "You'll need it together with the code from your letter. Nobody can
+  look it up for you: if you forget it, re-register in person (Lost your passkey?)."; and the
+  measure "Your passphrase never leaves this device. This browser turns it into a key (Argon2id,
+  32 MiB, about a second) and sends the county only the key's public half." Each rule's error
+  stands next to its field (`aria-invalid`), with focus on it; the name check uses the typed
+  identity. On submit a `role="status"` line "Preparing your passphrase key… (Argon2id in this
+  browser)" with a progress bar runs the key off the main thread (a random 16-byte salt), then the
+  passphrase fields are cleared and the wizard holds only `{identity, passphraseKey}` (public
+  data). A failure says "Your passphrase key could not be made in this browser. Try again." and
+  keeps everything typed. In recover mode the legend and note change (above).
+- **Create your passkey** (the register flow's passkey step, the recovery step and `/vote/enroll`,
+  through `PassphraseEntry`). A "Your passphrase" field (`autocomplete="current-password"`, show
+  checkbox) appears for a 16-character code or once the county answered that the code needs one,
+  never for a code the county said needs none, with the note "In a real election the code arrives
+  by mail. Your passphrase never leaves this device: it unlocks a key that signs a one-time
+  challenge from the county." On submit, progress lines marked with a glyph and a word: "Asked
+  <county> for a one-time challenge" · "Checked your passphrase in this browser (Argon2id)" ·
+  "Signed the challenge with your passphrase key" · "<county> verified the signature against the
+  key stored with your application" · "Passkey created". An empty field shows "Type your
+  passphrase." at the field, which takes focus once it is enabled again; nothing is sent beyond the
+  challenge request. A wrong passphrase shows "That passphrase does not match this code." with
+  "After 5 wrong passphrases the code is cancelled and you need a new code.", the field cleared and
+  focused, and the county-verify line failed. `invalid_code` now reads "This enrollment code is not
+  valid. It may be mistyped, already used, replaced by a newer code, expired (a code from a letter
+  lasts 14 days, one from the office 15 minutes) or cancelled after 5 wrong passphrases. Ask your
+  county registrar for a new one." with Get a new code. The register flow remembers the code that
+  just failed (memory only) and tells `POST /sim/my-code` about it (`failedCode`, §20), so a dead
+  code is never offered again. The typed-code input takes 16 characters (`XXXX-XXXX-XXXX-XXXX`).
+- **The passphrase in memory.** React state only while typed. It is cleared once an attempt
+  signed a proof with it, whatever failed next, and kept only when the attempt failed before it was
+  used (for example a network error on the challenge). It is never stored, logged or sent; the
+  seed is zeroed inside the crypto functions. A JavaScript string can't be wiped
+  (THREAT_MODEL R-31).
+- **Off the main thread.** `lib/passphrase-runner.ts` runs the pure `lib/passphrase.ts` task in a
+  module Web Worker (`lib/passphrase.worker.ts`, built as its own same-origin
+  `/assets/passphrase.worker-*.js` with Vite's `worker.format: 'es'`, so `script-src 'self'`
+  allows it and `_headers` is unchanged; never a blob worker) and terminates the worker after every
+  task, with a 60 s timeout. If the browser has no `Worker`, it can't be created or it fails before
+  answering, the task runs on the main thread with `argon2idAsync`, which yields every 10 ms after
+  one first yield, so the status renders and the page stays responsive. Measured on the 2026-12-04
+  walkthrough: about 0.6 s in desktop Edge, about the same with a 4× CPU throttle (the worker runs
+  off the throttled main thread).
+- **`/vote/enroll`.** The lead says a code from a letter has 16 characters, needs the passphrase
+  chosen when registering and expires 14 days after it is issued, and one from the office has 12
+  characters and expires after 15 minutes. The passphrase field appears as above, with
+  `PASSPHRASE_ENROLL_HINT`: "Use the passphrase you chose when you registered. Only a code from
+  Lost your passkey? needs the new one you chose there. Forgot it? Nobody can look it up: use Lost
+  your passkey? to choose a new one." The staff page (`/manage/enroll`) is unchanged: no
+  passphrase and no challenge call.
+- **Registrar page.** It sends `acceptLongCodes: true` with approve, enrollment-code and
+  recovery, and shows under a 16-character code: "This code needs the passphrase the voter chose
+  when registering, not one set later in Lost your passkey?. In a real election it is mailed to the
+  registered address; it expires in 14 days. The voter can't recover a forgotten passphrase here:
+  they use Lost your passkey?, which sets a new one for its own code."
 
 **The registration step** (the register flow, site restructure 2026-12-02, first a page at
 `/vote/register`, since Phase 5a steps 2–4 of the voting wizard). The flow logic is a pure
@@ -2087,7 +2401,9 @@ county's real answer, never a simulated one.
    - follow "Already created your passkey? Sign in". No new code is issued once a passkey exists.
 4. **Create your passkey.** The page shows the code and how long it has left, and notes that in a real
    election it would arrive by mail at the registered address. The code is already filled in for
-   creating the passkey. A code that no longer works offers "Get a new code".
+   creating the passkey. A code that no longer works offers "Get a new code". Since 2026-12-04 a
+   16-character code also needs the passphrase, typed again here (above, "The enrollment
+   passphrase on the website").
 5. **You're registered.** This step gives the passkey's entry number on the county's public board,
    which holds no personal details. It then offers "Sign in and vote".
 
@@ -2549,7 +2865,12 @@ config/jurisdictions.json        states, counties (FIPS, population), ports, ori
                                  trustees, ballot template; the six-tier test fixture lives beside it
 packages/crypto/                 pure TS, no I/O, browser + Node; tsconfig forbids Buffer/TextEncoder/WebCrypto
   src/ledger/                    JCS, hashes, tagged Ed25519, board chain, tracking code, reconcile hashes,
-                                 the cast and spoil challenges and confirmation signatures (cast.ts)
+                                 the cast and spoil challenges and confirmation signatures (cast.ts);
+                                 keyed.ts (2026-12-04): KEY_TAGS, HKDF tier subkeys, HMAC, the
+                                 keyed enrollment-code hash
+  src/passphrase/                @vs/crypto/passphrase (2026-12-04): the Argon2id passphrase seed
+                                 (sync and async), the passphrase public key and its check, the
+                                 enrollment proof payload, sign and verify (§6)
   src/ballot/                    ElGamal, proofs, ballot encrypt/verify/audit, tally and decryption
   src/election/                  manifest build/sign/verify (versions 1 and 2), lifecycle records and
                                  chain checks, the demo-year record (demo-year.ts: sign, verify,
@@ -2566,7 +2887,9 @@ packages/shared/                 zod schemas: config, API bodies, manifest, ball
                                  form, its validation and the Randomize draw); Phase 5b: count.ts
                                  (the count's formats, the two-of-three rule decideCountyOutcome,
                                  totalsFitStyle, resolveCountyResult, compareWithSimulated);
-                                 Node-only helpers under @vs/shared/node
+                                 2026-12-04: passphrase.ts (the rules, texts, KDF constants and
+                                 bounds, the key and proof schemas) and 12- or 16-character codes
+                                 in codes.ts; Node-only helpers under @vs/shared/node
 packages/identities/             deterministic fake identities (regulars, cross-state movers, namesakes)
 packages/voting-client/          @vs/voting-client (Phase 4b): the one ballot library for the website,
                                  the simulator and the e2e tests; browser-safe, stores nothing. Loads
@@ -2578,7 +2901,8 @@ packages/voting-client/          @vs/voting-client (Phase 4b): the one ballot li
 packages/server-core/            Fastify app, env config, pg pool, migrations (+ common SQL), board store,
                                  tier identity/binding, tier request signing, signed peer client,
                                  CORS, rate limits, reconciler, BackgroundLoop; auth/ (passkeys,
-                                 sessions, codes); lifecycle/ (election store, follow loop,
+                                 sessions, codes; since 2026-12-04 passphrase-keys.ts,
+                                 proof-challenges.ts and the AuthHooks); lifecycle/ (election store, follow loop,
                                  per-tier status, the demo year: demo-year.ts, Phase 5a); voting/ (@vs/server-core/voting, Phase 4b: the
                                  shared intake, totals, confirmations, spoils, Check my vote, the
                                  alias lookup (alias-ballots.ts), mismatch reports, the roster, the
@@ -2589,7 +2913,8 @@ packages/server-core/            Fastify app, env config, pg pool, migrations (+
                                  GET /results in routes.ts); signed-tier.ts (tier-signed GETs exempt
                                  from per-client limits)
 services/county/                 applications (per year, renewal, recover-account), registrar routes,
-                                 sync with the state; voting/ (Phase 4b: aliases, GET /me/ballot,
+                                 sync with the state, code-events.ts (the code-cancelled hook,
+                                 2026-12-04); voting/ (Phase 4b: aliases, GET /me/ballot,
                                  the voting key, the roster push loop, and the close hook that
                                  deletes the alias links)
 services/state/                  DMV seed and check, registry (per year), fingerprints, sync with federal
@@ -2609,11 +2934,14 @@ web/                             the SPA (Phase 5a): Vote, the voting wizard (Vo
                                  election status, Staff roles, staff enrollment); the county map
                                  (generated SVG shapes); Phase 5b: lib/flags.ts, lib/count.ts,
                                  lib/totals.ts, lib/cheat.ts, lib/checks.ts and the CheatingChecks,
-                                 CheatPanel, CountPanel and TotalsPanel panels
+                                 CheatPanel, CountPanel and TotalsPanel panels; 2026-12-04: the
+                                 enrollment passphrase (lib/passphrase.ts, passphrase.worker.ts,
+                                 passphrase-runner.ts, PassphraseFields, PassphraseEntry)
 db/                              plan.ts + bootstrap.ts: emit bootstrap SQL (roles, databases, grants);
                                  schema/: the generated schema of each tier type (county, state, federal)
 tools/keys/                      keys:generate (tier keys and K_states)
-tools/admin/                     admin:bootstrap (first registrar's or election admin's code)
+tools/admin/                     admin:bootstrap (first registrar's or election admin's code; loads the
+                                 tier key to hash it, 2026-12-04)
 tools/e2e/                       cross-tier end-to-end tests (all six tiers in-process); exports its
                                  cluster harness as @vs/e2e/harness; votes through @vs/voting-client
 tools/test-harness/              npm test: embedded throwaway Postgres + every workspace's tests;
@@ -2935,6 +3263,31 @@ registrar and election admin.
   the count loops (federal's included) run on `ELECTION_SYNC_ENABLED` and
   `ELECTION_SYNC_INTERVAL_MS` (2 s in `npm run demo`, 5 s in `npm run host`), and the cheat
   callback is wired in code in both modes.
+
+  The enrollment passphrase (2026-12-04) is another, server first (branch `passphrase`, then
+  `main`), with no reset and **no new environment variable, key file or deploy step**: each tier
+  derives its code-hash key from the signing key it already loads (§9). The tiers run common
+  migration 0010 (all 19) and county 0105 (the 15 counties) when they start. Codes in flight (v1
+  hashes) keep working until used or expired, existing applications are legacy registrations, and
+  simulated voters get their seeds at their next application (§20). Then check `/healthz`,
+  `/sim/status`, `/sim/status/v4`, `/v5` and `/v6`, a legacy registration and code enrollment from
+  the deployed site, and that the new challenge route answers 400 `invalid_code` to a made-up code,
+  before pushing `main`. **The window**: against the new server the deployed site (2024e92) keeps
+  working for everything it did (§14, Compatibility); its applications carry no key, so their codes
+  stay 12 characters and enroll alone. Its registrar page can't issue a code or run the older
+  recovery for a registration that has a passphrase (409 `long_code_not_accepted`; only the new
+  site and the simulator make such registrations, and the simulator sends the opt-in itself), and
+  its approve of one shows no code. The new site against an old server is not supported.
+  - **Key loading outside the tiers.** `npm run admin:bootstrap` now loads the tier's signing key
+    (`TIER_SIGNING_KEY_<ID>`, else `keys/<tier>.key` in `VS_KEYS_DIR` or the default folder) and
+    refuses a key that doesn't match the config, and so do the demo's bootstrap codes and access
+    grants (`demoBootstrapCodes`, `demoAccessGrants` with the keys folder, one cached identity per
+    tier). Before the deploy, check that every tier's key loads where `admin:bootstrap` runs.
+  - **Rollback.** Once deployed, rolling back to d512388 is not supported: every code the new
+    server issued is stored as v2, which the old code can't find (`invalid_code`), and the old
+    routes would issue code-alone 12-character codes for registrations that have a passphrase key.
+    Roll back only together with the site, and reissue codes. This belongs on the deploy checklist
+    in `docs/OPS.local.md`.
 - **Runbook.** The operator's step-by-step setup (keys, service unit, tunnel, Pages variable,
   checks, updates) is in `docs/OPS.local.md`, which is gitignored: it names the server.
 
@@ -3033,6 +3386,10 @@ Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at th
        tosses ballots, a state edits stored ballots) and a trustee lying in the count, and the two
        cheating flags (§11.4), with the roster-size check as flag 1;
      - simulator status v6, with v5 frozen for the deployed site (§20);
+   - **The enrollment passphrase. Done (2026-12-04).** A mailed code needs the voter's
+     passphrase too: the Argon2id passphrase key, the signed one-time challenge, cancellation
+     after 5 wrong passphrases, 16-character 14-day mailed codes and keyed code hashes at every
+     tier (§5, §6, §9), with the deployed site kept working (§14);
    - **next:** the attack scenarios marked Must in THREAT_MODEL as `npm run scorecard`, the
      scorecard against mail-in with real sources, and the How it's secured page (§15).
 8. (Merged into 5–7: the simulator, the dashboard and the tally.)
@@ -3062,10 +3419,11 @@ Items 5–8 were re-planned on 2026-12-01 around the redesign (status line at th
 ## 19. Testing
 
 `npm test` runs every workspace's tests with `node --test`, plus `web/test` and `tools/e2e`. After
-the step-by-step election wizard (2026-12-04) there are 2528 tests, 2525 passing (2493 after
+the enrollment passphrase (2026-12-04) the full run had 2713 tests passing of 2716, 3 skipped on
+Windows (2525 passing of 2528 after the step-by-step election wizard, 2493 after
 Phase 5b, 2232 after Phase 5a, 1881 after Phase 4b,
-1557 after the site restructure, 1447 after the hosting phase, 1270 after Phase 4a); 3 are skipped
-on Windows (POSIX file-mode checks for key, share and sim-data files). Tests never depend on the real
+1557 after the site restructure, 1447 after the hosting phase, 1270 after Phase 4a). The tests
+skipped on Windows are POSIX file-mode checks for key, share and sim-data files. Tests never depend on the real
 calendar year: they pin the clock (the e2e harness's `startAt`) or derive the year from it. Every test runs against the six-tier fixture (§3); only a few config tests
 load the 19-tier default on purpose.
 
@@ -3407,6 +3765,65 @@ load the 19-tier default on purpose.
   TALLYING and CERTIFIED, the New election bar, and no inline style or HTML injection in the
   wizard pages); a routes assertion (`electionPagePath` with a step); and a styles test (the shown
   step is marked by a bar, not colour alone).
+- **The enrollment passphrase (2026-12-04):**
+  - crypto vectors (`packages/crypto/test/passphrase/passphrase.test.ts`,
+    `test/ledger/keyed.test.ts`), computed with the installed noble: normalization, the KDF input,
+    the seed and public key with the full and the minimum parameters, the proof payload (142
+    bytes) and signature, the code binding, the challenge hash, the HKDF code-hash keys of two
+    tiers and the v1 and v2 code hashes. Sync and async seeds agree; out-of-bounds parameters, a
+    15-byte salt and an empty passphrase are refused before any Argon2 work; changing any payload
+    field (county, challenge id, one challenge byte, the expiry by 1 ms, the code) fails
+    verification, as do an untagged signature and every other `SIG_TAGS` tag; the identity point,
+    a non-canonical encoding and a 31-byte key are invalid passphrase keys;
+  - shared contracts (`packages/shared/test/passphrase.test.ts`, `passphrase-schemas.test.ts`):
+    each rule at its boundary, the name forms, confirm, strength; 12- and 16-character codes (13–15
+    refused); the KDF bounds; every new request schema with and without its optional field, and
+    the old bodies still accepted;
+  - the server (`packages/server-core/test/auth/passphrase.test.ts`, `code-hash.test.ts`, real test
+    databases): the challenge route (no salt without a valid code; legacy answers `false` and
+    writes nothing; the challenge stored only as its hash, 120 s, one open per code);
+    `passphrase_required` writes nothing; the right proof enrolls; a replayed or cross-code proof
+    is `passphrase_challenge_invalid` and leaves the other code's row untouched; a signature for
+    one code on another's challenge is counted; 5 wrong proofs cancel the code with the hook called
+    once, then `invalid_code`; `attempts` untouched by wrong proofs; 8 parallel wrong proofs count
+    exactly the `passphrase_mismatch` answers and never more than 5; two parallel options with one
+    valid proof make one WebAuthn challenge; a failing hook still commits the count and the
+    cancellation; new codes are v2 and equal the identity's hash, a v1 row still enrolls until used
+    or expired and is never matched for 16 characters, and a stolen copy of the code table can't be
+    checked with the v1 hash or another tier's key; logs carry no code, challenge, salt, key or
+    signature. Plus the identity's code-hash key (vectors; not a property), the 0010 CHECKs and
+    `VS007` for the app and the owner (`auth-schema.test.ts`, `privileges.test.ts`), bootstrap with
+    a hasher, and `admin:bootstrap` with a temporary keys folder refusing a key that doesn't match
+    the config;
+  - the county (`services/county/test/passphrase.test.ts`): apply with a key stores both rows, an
+    invalid point is refused with nothing written, without a key it is legacy; approve, enrollment
+    code, renewal, recover-account (the fresh application's key; a key-less fresh application gets
+    a 12-character code) and the older recovery route (409 before revoking without the opt-in),
+    each with and without the opt-in; a renewal held for review never decides the key; the
+    cancellation event; the 0105 CHECKs (`schema.test.ts`);
+  - end to end (`tools/e2e/test/passphrase.e2e.test.ts`, six tiers in process with the real
+    `provePassphrase`): an intercepted code without the passphrase refused; the right passphrase
+    enrolls and signs in; 5 wrong cancel, with the event, and a new code works; replayed and
+    cross-code proofs refused; the salt never released without a valid code and in no other
+    answer; a legacy registration enrolls with the 12-character code alone; a stolen code table
+    can't be checked without the tier key; renewal without a passkey and "Lost your passkey?" with
+    a new key (the old passphrase refused); no passphrase, seed, code, challenge, signature or salt
+    in any tier log line. And `tools/e2e/test/old-site-contract.e2e.test.ts`: the 2024e92 request
+    bodies, every answer's keys equal to the 2024e92 key sets, every code 12 characters, and the
+    opt-in refusals for a registration with a key;
+  - the simulator (`tools/simulator/test/enroll-proof.test.ts`, `long-codes.test.ts`, stub tiers):
+    the registered key matches the saved seed, the proof verifies, a `false` challenge enrolls
+    without a proof, staff enrollment makes no challenge call; my-code withholds a long code
+    without the opt-in and drops a held code equal to `failedCode`; the 3-codes-a-day limit; the
+    recovery check-in forwards the opt-in only when sent and maps `long_code_not_accepted`; the
+    store round-trips the seed and loads an older v2 file; no seed, proof, code or salt in a log
+    line or the status;
+  - the website (`web/test/passphrase.test.ts`, `passphrase-source.test.ts`, and additions to the
+    enroll, codes, vote-wizard, register-flow, api and sim tests): the tasks reproduce the vectors,
+    an out-of-bounds county `kdf` is refused, legacy and required enrollment, a 404 treated as
+    legacy, the stale code, the opt-in bodies, and a source scan that the passphrase modules and
+    components use no browser storage, cookie or `console`, and create the worker only with
+    `new URL(..., import.meta.url)`.
 - **Still to come:** all attack scenarios produce their expected outcome in one
   `npm run scorecard`, which exits non-zero on any regression.
 - **Manual:**
@@ -3462,6 +3879,26 @@ load the 19-tier default on purpose.
     step, and `?step=create` became Results. Vote, Cheat, Count and Results were checked at 390 px
     in light and dark and at 1280 px in dark: the bar wraps and nothing scrolls sideways. It found
     the Simulate cheating panel's "checks above, count below" wording, fixed;
+  - the enrollment passphrase walkthrough (2026-12-04): a local demo driven in headless Edge with a
+    virtual WebAuthn authenticator. Simulate registration at scale 0.05 enrolled every simulated
+    voter through the signed challenge, and Simulate voting succeeded. Voter 1 registered with a
+    passphrase: `cat dog` was refused at the field (focus and `aria-invalid` on it, the details
+    kept), a mismatched confirm was refused, and the key took about 0.6 s (about the same with a
+    4× CPU throttle) with a progress bar. After the DMV check-in a 16-character code arrived
+    ("expires in 13 days 23 hours") with the passphrase field and the mail note. An empty submit
+    showed "Type your passphrase."; one wrong passphrase got the generic answer with the field
+    cleared and the proof lines ending in the county's verify failed; the right one created the
+    passkey, and the voter signed in and voted (confirmed across all 3 databases). Voter 2 took a
+    16-character code to `/vote/enroll` (typed lower case with spaces): five wrong passphrases each
+    got the same answer, a sixth try with the right one got `invalid_code` (cancelled) and created
+    no passkey; back in the wizard a new code arrived, and the new code with the passphrase created
+    the passkey. Voter 1's "Lost your passkey?" asked for a new passphrase; the 16-character
+    recovery code refused the old passphrase and accepted the new one, and sign-in reached Choose
+    an election. Checked at 1280 and 390 px, in light and dark, with no sideways scroll; the
+    console showed only the favicon 404 and the expected 400s, no CSP error. It found and fixed the
+    focus after an empty passphrase and the missing "use the new passphrase" hint on the recovery
+    code. Not driven live: my-code's `failedCode` outside the queue window and the 3-codes-a-day
+    limit (both covered by the simulator tests);
   - `npm run host` on the server, then the same sequence on the public site (runbook checks in
     `docs/OPS.local.md`);
   - real passkeys on a phone and a laptop, including QR cross-device sign-in;
@@ -3512,7 +3949,9 @@ folder 0700, files 0600, written atomically, never printed:
 - `voters/<county>.json`: each simulated voter's passkey and, since Phase 5a
   (`vs-sim-voters/v2`), their registrations, one per year (year, application id, status token,
   status, reason; at most 20, ascending). A v1 file is read as one 2026 registration and written
-  back as v2;
+  back as v2. Since 2026-12-04 each voter may also hold a `passphraseSeed` (a secret: below,
+  "Simulated voters' passphrases"); the format stays `vs-sim-voters/v2`, and an older v2 file
+  loads unchanged;
 - `elections/<id>.json`: each simulator election's popularity, and since Phase 5a
   (`vs-sim-election/v2`) its name, year and teams. A v1 file reads as the template's name and
   labels and year 2026;
@@ -3548,6 +3987,21 @@ folder 0700, files 0600, written atomically, never printed:
 
 Check-ins (below) live in memory only, never in `sim-data/`. Log lines carry only ids, counts,
 years and error codes; never an election or team name, which visitors type.
+
+**Simulated voters' passphrases** (2026-12-04, a **simulation shortcut**). Simulated voters have
+no passphrase and run no Argon2id. Each voter gets a random 32-byte `passphraseSeed`, kept in
+`voters/<county>.json` with its other secrets (never logged, never in the status), and every
+application it files sends that seed's Ed25519 public key as its `passphraseKey`, with a random
+salt and `PASSPHRASE_KDF` as the claimed parameters. To enroll, it asks for the same challenge and
+signs the same payload as the website (`signEnrollProof`), so the county can't tell the
+difference; that is the point of the county accepting parameters it can't check (§6). A voter saved
+before the change gets a seed at its next application; until then its registration is legacy.
+Staff enrollment (setup, become-registrar, become-admin) makes no challenge call. A spent proof
+challenge (`passphrase_challenge_invalid`) is retried once with a fresh one. One simulated
+enrollment spends 2 hits of the county's enrollment-code budget (§6), which the local multiplier
+covers. Approve, enrollment-code and the repair recovery send `acceptLongCodes: true`. The
+status format is unchanged (`vs-sim-status/v6` and the frozen v5, v4 and v3), and so are the
+register result counts.
 
 **Two modes** (2026-12-02). `npm run demo` runs it in **local** mode and `npm run host` in
 **public** mode. In both it listens on `127.0.0.1` only. Every request passes a gate before any
@@ -3600,8 +4054,8 @@ roles appear whenever `/sim/status/v6` answers (§15; `/sim/status/v5` before Ph
 | `POST /sim/count` | Phase 5b: `{electionId, lyingTrustee}` (`lyingTrustee` a trustee id or null) → starts a Count job (202, v6 job view). In order, nothing counted on a refusal: 400 `bad_request`; 400 `unknown_election` (not one of the simulator's); 400 `bad_request` for a `lyingTrustee` that isn't a configured trustee; 409 `shares_unavailable` when any of the four trustees' share files is missing (public mode: "This election is too old to count on the shared demo: its trustees' key files were deleted to save space (the newest 5 simulator elections keep theirs)."; local mode: "The trustees' key files of this election are missing from the trustees folder."); the limits (429); 409 `job_running` |
 | `POST /sim/cheat` | Phase 5b: `{electionId, method: stuff / toss / edit, countyId, optionId, count}` (`optionId` a team of the election for stuff and edit, null for toss; `count` 1–50) → starts a Simulate cheating job (202, v6 job view). In order, nothing counted on a refusal: 400 `bad_request`; 400 `unknown_election`; 400 `unknown_county`; 400 `unknown_option`; 503 `cheat_unavailable` without a cheat callback ("Simulated cheating runs only in npm run demo and npm run host"); 409 `cheat_limit` once the election has 10 cheats; the limits (429); 409 `job_running` |
 | `POST /sim/check-in` | Phase 5a: `{countyId, applicationId, statusToken}`, the voting wizard's DMV check-in (200 `vs-sim-check-in/v1`, below) |
-| `POST /sim/recovery-check-in` | Phase 5a: `{countyId, applicationId, statusToken}`, "Lost your passkey?" (200 `vs-sim-recovery/v1` with the code, below) |
-| `POST /sim/my-code` | `{countyId, applicationId, statusToken}`: the applicant's own enrollment code, if one is held (200, below) |
+| `POST /sim/recovery-check-in` | Phase 5a: `{countyId, applicationId, statusToken}`, since 2026-12-04 with an optional `acceptLongCodes: true`, "Lost your passkey?" (200 `vs-sim-recovery/v1` with the code, below) |
+| `POST /sim/my-code` | `{countyId, applicationId, statusToken}`, since 2026-12-04 with optional `acceptLongCodes: true` and `failedCode`: the applicant's own enrollment code, if one is held (200, below) |
 | `POST /sim/become-registrar` | `{countyId}`: a new registrar account of that county with a one-time code (201, below) |
 | `POST /sim/become-admin` | `{}`: a new federal election admin account with a one-time code (201, below) |
 
@@ -3625,6 +4079,16 @@ budget. Then:
   2000 of them, each for 5 minutes. It brings the simulated registrar's next pass forward, and the
   browser's next ask gets the code.
 
+Since 2026-12-04 (the enrollment passphrase, §6):
+- a held **16-character** code (a registration with a passphrase key) is released only to a
+  request with `acceptLongCodes: true`, which only the new site sends. Without it the answer keeps
+  its old shape with `enrollmentCode: null`, no code request is recorded, and the log says
+  `enrollment code withheld: page out of date`. 12-character codes are released either way;
+- the new site also names the code it just saw fail (`failedCode`). A held code equal to it is
+  dead (used, or cancelled after 5 wrong passphrases) and is dropped first, so the answer has no
+  code and a new one is requested, even for an application outside the registrar queue window
+  (log `held enrollment code dropped: it failed`).
+
 The status token passes through and is never stored, logged or echoed. The log records only
 `enrollment code released` or `enrollment code requested`, with the county. `issued-codes.json`
 lets the simulated registrar replace, after a restart, exactly the codes it lost (the county still
@@ -3646,8 +4110,13 @@ never approved by the automatic registrar. The simulator, as that county's regis
 `recover-account` on it once (10 s, one try). The county's 409 `no_registration`,
 `held_for_review`, `registration_year_passed` and `invalid_status` pass through with the same status
 and code (after `no_registration` or `held_for_review` the simulator also rejects the vehicle, best
-effort); a 429 becomes 429 `rate_limited`; anything else 503 `tier_unavailable`. On success it
-answers 200 `vs-sim-recovery/v1` with the outcome and the code. **The code is not held**: it goes
+effort); a 429 becomes 429 `rate_limited`; anything else 503 `tier_unavailable`. Since 2026-12-04
+the request's `acceptLongCodes` is forwarded to `recover-account` only when the page sent it (the
+deployed older site never does, and its recovery applications carry no key, so their codes stay
+12 characters). The county's 409 `long_code_not_accepted` (a key but no opt-in) becomes 409
+`long_code_not_accepted` with "This page is out of date: reload it and start the recovery again.",
+and the vehicle is rejected (reason `other`). On success it answers 200 `vs-sim-recovery/v1` with
+the outcome and the code. **The code is not held**: it goes
 only into this answer, to the holder of that application's status token, and is never stored,
 logged or shown in the status. The county records the recovery under the simulator's registrar
 account only, so every check-in and recovery log line carries the visitor's keyed 8-hex **client
@@ -3682,6 +4151,15 @@ asked. Its numbers are `SIM_AUTO_APPROVE` in `packages/shared/src/sim.ts`.
      answer was lost), never a human registrar's. An application that is no longer in the queue
      snapshot (50 recent) is still asked for, and the county refuses with 409 if it is not
      registered or already has a passkey.
+
+  Since 2026-12-04 approve and enrollment-code send `{acceptLongCodes: true}`, as the new site's
+  registrar page does, so an application with a passphrase key gets its 16-character, 14-day code
+  and one without gets the legacy 12-character code. Held codes may therefore live 14 days, still
+  in memory only, at most 2000 (the oldest dropped). An application gets **at most 3 long codes a
+  day** from here (memory only, so a restart forgets it; legacy codes don't count), because each
+  new code allows 5 more passphrase guesses: after that no code is issued for the day (log
+  `enrollment code not issued: daily limit for the application`), and the page points the voter to
+  "Lost your passkey?".
 - **Budgets.** Each pass makes at most 20 approvals and issues at most 20 codes. Each tier call is
   tried once, with a 10 s timeout.
 - **Failures.** A failure of the whole county skips that county for the pass and backs it off,
@@ -3780,7 +4258,7 @@ federal admin.
 | Button | What the simulator does |
 |---|---|
 | New election (Phase 5a; before, Randomize election) | Starts from a form: from `POST /sim/elections` (the website's New election form), or for `POST /sim/randomize` a random draw of it (`drawElectionForm`): Team C runs with probability 1/3; Team A and Team B are each drawn from 44–52% and Team C from 1–6%, rounded to whole percents of at least 1 that sum to 100; the name is "<year> Presidential Election" and the teams keep the template's names. The form's percents are the headline contest's national popularity. Each county then gets a random lean of −15 to +15 points: Team A gains half and Team B loses half, then the county's shares are normalised again. Twelve steps: sign in as the federal admin; read and verify the demo year (§7); create (id `sim-YYYYMMDD-HHMMSS`, with the form's name, team names and optional teams; the job now knows the election's id); the key ceremony (all four trustee keys through the trustee CLI's keygen); upload the keys; finalize; the trustees' checks, now also the name, the team names and the year (§8.2); the follower cross-check; open; wait for all 18 followers; and "Closing the previous simulator elections", which since Phase 5a runs **in both modes** (before, public mode only): it closes every earlier simulator election that federal still reports OPEN, so one simulator election is open at a time. In public mode the same step also deletes the trustee folders (only `sim-` ids inside the trustees folder), popularity files and votes folders of those beyond the newest 5 that federal reports as neither OPEN nor (since Phase 5b) TALLYING, so a count never loses its trustee files mid-way; it never touches the elections index, nor (Phase 5b) the small cheats and count files. A pruned election can no longer be counted: Count answers 409 `shares_unavailable`. A failure there is logged and skipped, never fails the job. The popularity numbers stay in `sim-data/`; no tier ever sees them, and `/sim` doesn't show them either. A 409 `election_limit` from federal fails the job with `election_limit` ("the operator can reset the demo") |
-| Simulate registration | Registers fake voters in every county through `/applications`, approves them as that county's registrar, and enrolls their software passkeys. The target per county is `clamp(round(population / 20 000), 20, 130)`, times an optional `scale` (0–10), or exactly `perCounty`; the six-tier fixture has no populations and defaults to 3. Pressing it again tops up to the target and resumes unfinished voters. Simulated voters live in real towns of their county with fictional streets. Since Phase 5a it registers for the simulator's current year `Y` (§5, read at the job's start): a voter with a passkey but no registration for `Y` **renews** (applies for `Y` with the same identity and is approved; the county links the existing account, so the same passkey signs in and no code is needed; counted as `renewed`); a voter without a passkey goes through the whole flow. A 503 `year_not_current` is retried until the job's timeout; a 409 `registration_year_passed` (the demo moved on during the run) fails the job with `year_changed` ("press again"). The repair rules below are scoped to `Y` |
+| Simulate registration | Registers fake voters in every county through `/applications`, approves them as that county's registrar, and enrolls their software passkeys. The target per county is `clamp(round(population / 20 000), 20, 130)`, times an optional `scale` (0–10), or exactly `perCounty`; the six-tier fixture has no populations and defaults to 3. Pressing it again tops up to the target and resumes unfinished voters. Simulated voters live in real towns of their county with fictional streets. Since Phase 5a it registers for the simulator's current year `Y` (§5, read at the job's start): a voter with a passkey but no registration for `Y` **renews** (applies for `Y` with the same identity and is approved; the county links the existing account, so the same passkey signs in and no code is needed; counted as `renewed`); a voter without a passkey goes through the whole flow. A 503 `year_not_current` is retried until the job's timeout; a 409 `registration_year_passed` (the demo moved on during the run) fails the job with `year_changed` ("press again"). The repair rules below are scoped to `Y`. Since 2026-12-04 every application carries the voter's passphrase key and every enrollment signs the county's challenge with the voter's seed (above, "Simulated voters' passphrases") |
 | Simulate voting | Built in Phase 4b (`tools/simulator/src/vote.ts`). It needs no simulator account: each voter signs in with their own login passkey. The target is the election named in the request (Phase 5a; it must be one of the simulator's), else the newest simulator election, and its federal records must verify against the pinned key and end in OPEN; otherwise the job fails with `no_open_election`. Since Phase 5a only voters registered for the election's year (`manifestYear` of the verified manifest) with a login passkey are eligible, since the county gives no one else an alias. Per county, the turnout is drawn once (55–85%) and kept in the votes file (§9), and the target is `round(eligible voters × turnout)`; a re-press selects more random voters until the target is met, so it tops up after new registrations. Every selected voter not yet voted, failed ones included, runs `@vs/voting-client`'s `runVote`, at most 8 at once: the same functions the ballot page calls, in the same order (load and verify, complete a ballot one tier lacks, the voting passkey, encrypt, sign, cast to all three tiers in parallel, check all three confirmations). A voting passkey lives in its own software authenticator, is saved before anything is cast, and is reused on a later press. Each choice is drawn from the county's popularity, so Team A usually wins but not always; it is never sent anywhere but encrypted, and only the tally counts are kept. A voter found already voted at all three tiers counts as voted, and as `untallied`. Each failure is recorded with its code (a tier's code, or `ballot_conflict` and `resend_failed` from the catch-up). The result lists per county the enrolled, turnout, target, voted and failed counts, plus `castThisRun` and `skipped`, every selected voter who had already voted. The job fails with `voting_failed` only when every voter it processed failed, and with `manifest_refused` at once if a ballot doesn't verify |
 | Close voting | Built in Phase 4b (`tools/simulator/src/close.ts`). As the federal admin, it closes the same target election (the one named in the request since Phase 5a, else the newest OPEN simulator election) through the admin API (§7, sent once), then asks every state and county for `/election-status` until all follow or the follow timeout runs out. A follower counts as closed only when it reports CLOSED or later with a federal record that verifies against the pinned key. A timeout is not a failure: the result says how many of the followers closed. Each county deletes its alias links as it applies CLOSED (§10.1) |
 | Start next year | Phase 5a (`tools/simulator/src/next-year.ts`), `POST /sim/next-year {year, confirm: true}`. As the federal admin: re-read and verify the demo year (federal's `DEMO_YEAR_ENABLED` off fails the job with `demo_year_disabled`; a year other than current + 1 with `demo_year_not_next`); close every election federal lists as OPEN, each detail verified first; ask federal once to sign the record (`POST /demo-year`, §7; federal's 409s fail the job with the same codes: `election_open`, `demo_year_not_next`, `demo_year_limit`, `demo_year_disabled`); then wait until every state and county reports the new year with that record verifying under the pinned key, at most the follow timeout (a timeout is not a failure: the result says how many followers reached it). Then it re-reads the year. Every earlier registration stops counting; the next Simulate registration renews the simulated voters. Logs carry years and counts only |
@@ -3806,9 +4284,11 @@ the route codes `shares_unavailable` 409 (Count), `cheat_unavailable` 503, `chea
 `unknown_option` 400 (Simulate cheating), and the job failures `not_closed`, `basis_refused`,
 `basis_equivocation`, `count_unconfirmed`, `trustee_decrypt_failed`, `lie_accepted`,
 `results_missing`, `results_mismatch` and `shares_missing` (Count), and `cheat_too_late` and
-`cheat_failed` (Simulate cheating).
+`cheat_failed` (Simulate cheating). The enrollment passphrase (2026-12-04) added the county's
+`long_code_not_accepted` 409, passed through by the recovery check-in.
 
-In test mode one machine holds every trustee share and every simulated voter's keys. That is a
+In test mode one machine holds every trustee share and every simulated voter's keys (since
+2026-12-04 their passphrase seeds too). That is a
 demonstration of the mechanisms, not a real separation of power (THREAT_MODEL R-11). The hosted
 demo is the same on its server, and there anyone can also hold a registrar or admin role
 (THREAT_MODEL R-17 to R-19) and, since Phase 5b, press Simulate cheating (R-27).

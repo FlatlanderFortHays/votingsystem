@@ -22,12 +22,22 @@
 // sim-data does not know (its answer was lost) is rejected as a duplicate in the registrar queue
 // and that voter applies again; a passkey the county holds for a voter sim-data has none for is
 // revoked through the registrar's recovery action and enrolled anew.
+//
+// The enrollment passphrase (DESIGN 5, 6, 20): a person chooses a passphrase and the browser derives
+// a key from it; a simulated voter has none. SIMULATION SHORTCUT: each voter gets a random 32-byte
+// seed (sim-data, a secret, never logged) whose Ed25519 public key it registers with every
+// application, claiming the website's KDF parameters and a random salt (no KDF runs), and it signs
+// the county's enrollment challenge with that seed exactly as the website does: the county cannot
+// tell. The registrar calls opt in to 16-character codes (acceptLongCodes), as the new site does.
+import { bytesToB64u, b64uToBytes, ed25519PublicKey, randomBytes } from '@vs/crypto/ledger';
 import { layoutOfCounty, simulatedVoterIdentity } from '@vs/identities';
 import {
   ApplicationCreatedSchema,
   ApplicationStatusViewSchema,
   IDENTITY_FIELDS,
   listCounties,
+  PASSPHRASE_KDF,
+  PASSPHRASE_SALT_BYTES,
   RegistrarActionResponseSchema,
   RegistrarQueueSchema,
   SIM_MAX_VOTERS_PER_COUNTY,
@@ -38,6 +48,7 @@ import {
   type CountyInfo,
   type IdentityInput,
   type JurisdictionsConfig,
+  type PassphraseKey,
   type SimRegisterCountyV5,
   type SimRegisterRequest,
   type SimRegisterResultV5,
@@ -56,6 +67,31 @@ import {
   type SimVoter,
 } from './store.js';
 import { TierError } from './tiers.js';
+
+/** The registrar bodies with the new site's opt-in to 16-character codes. */
+const CODE_BODY = { acceptLongCodes: true } as const;
+const RECOVERY_BODY = { identityReverified: true, acceptLongCodes: true } as const;
+
+/** A fresh passphrase seed (simulation shortcut: random, not derived from a passphrase). */
+export function newPassphraseSeed(): string {
+  return bytesToB64u(randomBytes(32));
+}
+
+/**
+ * The application's passphrase key for a seed: its public key, the website's KDF parameters and a
+ * fresh random salt (claimed only: the county cannot check them, and no KDF runs here).
+ */
+export function simPassphraseKey(seed: string): PassphraseKey {
+  const secret = b64uToBytes(seed);
+  try {
+    return {
+      publicKey: bytesToB64u(ed25519PublicKey(secret)),
+      kdf: { ...PASSPHRASE_KDF, salt: bytesToB64u(randomBytes(PASSPHRASE_SALT_BYTES)) },
+    };
+  } finally {
+    secret.fill(0);
+  }
+}
 
 /** A registration that needs nothing more from this run (besides 'registered' + a passkey). */
 const FAILED: ReadonlySet<SimRegistrationStatus> = new Set([
@@ -293,13 +329,17 @@ export async function runRegister(
       async () => {
         const layout = layoutOfCounty(sim.cfg, countyId);
         const identity = plain(simulatedVoterIdentity(layout, countyId, k));
+        // A voter keeps its seed from year to year; one from before the passphrase gets one now.
+        const passphraseSeed = voter?.passphraseSeed ?? newPassphraseSeed();
+        if (voter !== null) voter.passphraseSeed = passphraseSeed;
+        const passphraseKey = simPassphraseKey(passphraseSeed);
         const created = await yearRetry(() =>
           sim.client.call(
             countyId,
             {
               method: 'POST',
               path: '/applications',
-              body: { countyId, identity, registrationYear: year },
+              body: { countyId, identity, registrationYear: year, passphraseKey },
               schema: ApplicationCreatedSchema,
               once: true,
             },
@@ -319,6 +359,7 @@ export async function runRegister(
             k,
             identityIndex: SIM_VOTER_IDENTITY_OFFSET + k,
             credential: null,
+            passphraseSeed,
             registrations: [reg],
           });
         } else {
@@ -353,7 +394,7 @@ export async function runRegister(
             {
               method: 'POST',
               path: `/registrar/applications/${reg.applicationId}/approve`,
-              body: {},
+              body: CODE_BODY,
               schema: RegistrarActionResponseSchema,
             },
             signal,
@@ -468,7 +509,7 @@ export async function runRegister(
           {
             method: 'POST',
             path: `/registrar/applications/${reg.applicationId}/enrollment-code`,
-            body: {},
+            body: CODE_BODY,
             schema: RegistrarActionResponseSchema,
           },
           signal,
@@ -487,7 +528,7 @@ export async function runRegister(
           {
             method: 'POST',
             path: `/registrar/applications/${reg.applicationId}/recovery`,
-            body: { identityReverified: true },
+            body: RECOVERY_BODY,
             schema: RegistrarActionResponseSchema,
             once: true,
           },
@@ -507,7 +548,14 @@ export async function runRegister(
       }
       const code = answer.enrollmentCode.code;
       const va = newAuthenticator(sim.web);
-      await enrollWithCode(sim.client, countyId, va, code, signal);
+      // The voter's seed signs the county's challenge; none (a voter from before the passphrase
+      // whose registration is legacy): the county asks for no proof.
+      const seed = voter.passphraseSeed === undefined ? null : b64uToBytes(voter.passphraseSeed);
+      try {
+        await enrollWithCode(sim.client, countyId, va, code, signal, { seed });
+      } finally {
+        seed?.fill(0);
+      }
       const [credential] = va.exportCredentials();
       if (credential === undefined) throw new Error('the authenticator holds no credential');
       voter.credential = credential;

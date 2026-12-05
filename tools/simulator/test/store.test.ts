@@ -316,6 +316,40 @@ describe('SimStore', () => {
     assert.deepEqual(again?.voters[0]?.credential, credential);
   });
 
+  it('round-trips a passphrase seed; a v2 file without one loads unchanged; a bad seed is refused', async () => {
+    await store.ensureDirs();
+    const path = store.votersPath('birch');
+    // A v2 file written before the passphrase: no seed field at all.
+    const old = { format: 'vs-sim-voters/v2', countyId: 'birch', voters: [voter(0), voter(1)] };
+    await writeFile(path, JSON.stringify(old));
+    const loaded = await store.readVoters('birch');
+    assert.deepEqual(loaded?.voters, old.voters);
+    assert.equal(loaded?.voters[0]?.passphraseSeed, undefined);
+    // A seed added to one voter is written and read back; the other keeps none.
+    const seed = Buffer.alloc(32, 7).toString('base64url');
+    const withSeed = { ...voter(0), passphraseSeed: seed };
+    await store.writeVoters('birch', [withSeed, voter(1)]);
+    const back = await store.readVoters('birch');
+    assert.equal(back?.format, 'vs-sim-voters/v2');
+    assert.equal(back?.voters[0]?.passphraseSeed, seed);
+    assert.equal(back?.voters[1]?.passphraseSeed, undefined);
+    assert.equal('passphraseSeed' in (back?.voters[1] ?? {}), false);
+    if (!isWin) assert.equal((await stat(path)).mode & 0o777, 0o600);
+    // Not 32 bytes: refused without echoing it.
+    const short = Buffer.alloc(31, 9).toString('base64url');
+    await writeFile(
+      path,
+      JSON.stringify({ ...old, voters: [{ ...voter(0), passphraseSeed: short }] }),
+    );
+    await assert.rejects(store.readVoters('birch'), (error: unknown) => {
+      assert.ok(error instanceof SimDataError);
+      assert.equal(error.code, 'sim_data_invalid');
+      assert.match(error.message, /passphraseSeed/);
+      assert.equal(error.message.includes(short), false);
+      return true;
+    });
+  });
+
   it('putRegistration keeps one registration per year, ascending, at most 20 (newest kept)', () => {
     const v = voter(0);
     for (let year = 2027; year <= 2050; year++) putRegistration(v, registration(0, year));

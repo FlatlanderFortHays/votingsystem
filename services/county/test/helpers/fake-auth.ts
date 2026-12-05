@@ -1,16 +1,11 @@
 // A test AuthService without WebAuthn (spec 11.10). Sessions are `Authorization: Bearer
 // fake-<role>-<principalId>`; principals, codes and passkeys are real rows (the FKs need them), so
-// describePrincipals / revokeAllPasskeys behave like the real thing on the real tables.
+// describePrincipals / revokeAllPasskeys behave like the real thing on the real tables. Codes are
+// stored like the real ones: under the tier's keyed hash (v2), 16 characters and 14 days when bound
+// to a passphrase key (DESIGN 6).
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
-import {
-  bytesToB64u,
-  concatBytes,
-  lpUtf8,
-  randomBytes,
-  sha256,
-  utf8Encode,
-} from '@vs/crypto/ledger';
+import { bytesToB64u, randomBytes } from '@vs/crypto/ledger';
 import {
   HttpError,
   withTransaction,
@@ -22,9 +17,12 @@ import {
   type SessionInfo,
   type TierContext,
 } from '@vs/server-core';
+import { MAILED_CODE_TTL_MS } from '@vs/server-core/auth';
 import {
   crockfordFromRandomBytes,
+  ENROLLMENT_CODE_CHARS,
   formatEnrollmentCode,
+  LONG_ENROLLMENT_CODE_CHARS,
   type EnrollmentPurpose,
   type PrincipalRole,
 } from '@vs/shared';
@@ -120,30 +118,39 @@ export function createFakeAuth(ctx: TierContext): FakeAuth {
 
     async issueEnrollmentCode(
       client: PoolClient,
-      input: { principalId: string; purpose: EnrollmentPurpose },
+      input: { principalId: string; purpose: EnrollmentPurpose; passphraseKeyId?: string | null },
     ): Promise<IssuedEnrollmentCode> {
       const p = await roleOf(client, input.principalId);
       if (p === null || p.status !== 'active') throw new Error('unknown or disabled principal');
       const needed: PrincipalRole = input.purpose === 'registrar_bootstrap' ? 'registrar' : 'voter';
       if (p.role !== needed) throw new Error(`purpose ${input.purpose} needs a ${needed}`);
+      const keyId = input.passphraseKeyId ?? null;
+      if (keyId !== null && needed !== 'voter')
+        throw new Error('a staff code cannot need a passphrase');
       const now = ctx.now();
       await client.query(
         `UPDATE enrollment_codes SET superseded_at = $2
          WHERE principal_id = $1 AND used_at IS NULL AND superseded_at IS NULL`,
         [input.principalId, now],
       );
-      const canonical = crockfordFromRandomBytes(randomBytes(12));
-      const expiresAt = new Date(now.getTime() + ctx.env.enrollmentCodeTtlMs);
+      const canonical = crockfordFromRandomBytes(
+        randomBytes(keyId !== null ? LONG_ENROLLMENT_CODE_CHARS : ENROLLMENT_CODE_CHARS),
+      );
+      const expiresAt = new Date(
+        now.getTime() + (keyId !== null ? MAILED_CODE_TTL_MS : ctx.env.enrollmentCodeTtlMs),
+      );
       await client.query(
-        `INSERT INTO enrollment_codes (id, principal_id, code_hash, purpose, created_at, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
+        `INSERT INTO enrollment_codes (id, principal_id, code_hash, purpose, created_at, expires_at,
+           code_hash_version, passphrase_key_id)
+         VALUES ($1, $2, $3, $4, $5, $6, 2, $7)`,
         [
           randomUUID(),
           input.principalId,
-          Buffer.from(sha256(concatBytes(lpUtf8('vs/enrollment-code/v1'), utf8Encode(canonical)))),
+          Buffer.from(ctx.identity.enrollmentCodeHash(canonical)),
           input.purpose,
           now,
           expiresAt,
+          keyId,
         ],
       );
       return { code: formatEnrollmentCode(canonical), expiresAt, purpose: input.purpose };

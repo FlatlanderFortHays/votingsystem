@@ -1,6 +1,8 @@
 // 0100_registration: grants, constraints and the append-only audit trail (THREAT_MODEL R-1).
 // 0104_registration_year (Phase 5a): registration is per year; one account holds at most one
 // application per year; the app role can never change an application's year.
+// 0105_passphrase: an application's passphrase key (set at insert only, one per application) and
+// the county's own `enrollment_code_cancelled` event.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
@@ -302,5 +304,88 @@ describe('county schema (0100)', { skip: underHarness() ? false : 'run through n
          AND grantee = 'vote_app' AND privilege_type = 'UPDATE'`,
     );
     assert.equal(grants.rows[0]?.n, 0);
+  });
+
+  it('0105: the passphrase key is set at insert only, once per application', async () => {
+    const key = async (): Promise<string> => {
+      const id = randomUUID();
+      await app.query(
+        `INSERT INTO passphrase_keys (id, public_key, salt, kdf, kdf_version, memory_kib,
+           iterations, parallelism, created_at)
+         VALUES ($1, $2, $3, 'argon2id', 19, 32768, 3, 1, $4)`,
+        [id, randomBytes(32), randomBytes(16), T0],
+      );
+      return id;
+    };
+    const k1 = await key();
+    const id = await apply({
+      licence_number: 'AU01000105',
+      status_token_hash: randomBytes(32),
+      passphrase_key_id: k1,
+    });
+    // One application per key (UNIQUE), and only a stored key (FK).
+    await expectCode(
+      apply({
+        licence_number: 'AU01000106',
+        status_token_hash: randomBytes(32),
+        passphrase_key_id: k1,
+      }),
+      '23505',
+    );
+    await expectCode(
+      apply({
+        licence_number: 'AU01000107',
+        status_token_hash: randomBytes(32),
+        passphrase_key_id: randomUUID(),
+      }),
+      '23503',
+    );
+    // No UPDATE of the key by the app role.
+    const k2 = await key();
+    await expectCode(
+      app.query('UPDATE applications SET passphrase_key_id = $2 WHERE id = $1', [id, k2]),
+      '42501',
+    );
+    await expectCode(app.query('UPDATE applications SET passphrase_key_id = NULL'), '42501');
+  });
+
+  it("0105: enrollment_code_cancelled is the county's own event, with its one reason", async () => {
+    const registrar = await principal('registrar');
+    const id = await apply({ licence_number: 'AU01000108', status_token_hash: randomBytes(32) });
+    const cancelled = (actor: string, registrarId: string | null, reason: string | null) =>
+      app.query(
+        `INSERT INTO application_events (application_id, action, status, reason, actor,
+           registrar_id, created_at)
+         VALUES ($1, 'enrollment_code_cancelled', 'registered', $2, $3, $4, $5)`,
+        [id, reason, actor, registrarId, T0],
+      );
+    await cancelled('county', null, 'passphrase_failures');
+    await expectCode(cancelled('registrar', registrar, 'passphrase_failures'), '23514');
+    await expectCode(cancelled('county', null, null), '23514');
+    await expectCode(cancelled('county', null, 'other'), '23514');
+    await expectCode(cancelled('state', null, 'passphrase_failures'), '23514');
+    // 'county' is no registrar: it never names one.
+    await expectCode(cancelled('county', registrar, 'passphrase_failures'), '23514');
+    // The registrar actions keep their rules; 'county' cannot take them.
+    const action = (a: string, actor: string, registrarId: string | null, reason: string | null) =>
+      app.query(
+        `INSERT INTO application_events (application_id, action, status, reason, actor,
+           registrar_id, created_at)
+         VALUES ($1, $2, 'registered', $3, $4, $5, $6)`,
+        [id, a, reason, actor, registrarId, T0],
+      );
+    await action('enrollment_code_issued', 'registrar', registrar, null);
+    await action('passkey_recovery', 'registrar', registrar, null);
+    await expectCode(action('enrollment_code_issued', 'county', null, null), '23514');
+    await expectCode(action('passkey_recovery', 'registrar', registrar, 'other'), '23514');
+    await expectCode(action('something_else', 'county', null, null), '23514');
+    await action('status_change', 'state', null, null); // unchanged
+    // Append-only as before.
+    await expectCode(
+      owner.query(
+        "UPDATE application_events SET reason = NULL WHERE action = 'enrollment_code_cancelled'",
+      ),
+      'VS001',
+    );
   });
 });

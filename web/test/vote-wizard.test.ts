@@ -11,11 +11,13 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { describe, it } from 'node:test';
 import {
+  PASSPHRASE_KDF,
   SIM_CHECK_IN_FORMAT,
   SIM_RECOVERY_FORMAT,
   VOTER_REGISTRATIONS_FORMAT,
   type ApplicationCreated,
   type IdentityInput,
+  type PassphraseKey,
   type SimCheckInResponse,
   type SimRecoveryResponse,
   type VoterRegistrationsView,
@@ -736,6 +738,92 @@ describe('no state holds a code outside the passkey steps', () => {
       const passkeyStep =
         (s.step === 'checks' && s.flow.step === 'passkey') || s.step === 'recovery_passkey';
       assert.equal(holds, passkeyStep, `${s.step}${s.step === 'checks' ? `/${s.flow.step}` : ''}`);
+    }
+  });
+});
+
+describe('the enrollment passphrase in the wizard', () => {
+  const KEY: PassphraseKey = {
+    publicKey: 'YQpfbGYWs9824yqBB0zd3EQSP4S23YFdpnhYDtiQ1iQ',
+    kdf: { ...PASSPHRASE_KDF, salt: 'AAECAwQFBgcICQoLDA0ODw' },
+  };
+  const LONG = 'ABCD-EFGH-JKMN-PQRS';
+
+  it('details_done carries the key (public data only) into the check-in, next to the identity', () => {
+    const d = run(start(), { type: 'register' });
+    const c = run(d, { type: 'details_done', identity: IDENTITY, passphraseKey: KEY });
+    assert.ok(c.step === 'check_in');
+    assert.deepEqual(c.step === 'check_in' && c.passphraseKey, KEY);
+    // Without one (an older caller): null, so the application is filed without a key.
+    const legacy = run(d, { type: 'details_done', identity: IDENTITY });
+    assert.equal(legacy.step === 'check_in' && legacy.passphraseKey, null);
+    // The check-in's retry and busy transitions keep the key.
+    const busy = run(c, { type: 'check_in_started' });
+    assert.deepEqual(busy.step === 'check_in' && busy.passphraseKey, KEY);
+    // Once the application exists, the wizard drops the key with the identity.
+    const after = run(busy, { type: 'created', created: created(), nowMs: NOW });
+    assert.ok(!JSON.stringify(after).includes(KEY.publicKey));
+    assert.ok(!JSON.stringify(after).includes(KEY.kdf.salt));
+  });
+
+  it('no wizard state has a field for the passphrase itself', () => {
+    const c = run(
+      start(),
+      { type: 'register' },
+      {
+        type: 'details_done',
+        identity: IDENTITY,
+        passphraseKey: KEY,
+      },
+    );
+    const keys = JSON.stringify(c);
+    assert.ok(!/passphrase"\s*:/i.test(keys.replace(/passphraseKey/g, '')), keys);
+  });
+
+  it('recover mode: the fresh application carries the new key; a long recovery code is held', () => {
+    const d = run(start(), { type: 'already_registered' }, { type: 'lost_passkey' });
+    assert.ok(d.step === 'details' && d.mode === 'recover');
+    const c = run(d, { type: 'details_done', identity: IDENTITY, passphraseKey: KEY });
+    assert.deepEqual(c.step === 'check_in' && [c.mode, c.passphraseKey], ['recover', KEY]);
+    const p = run(
+      c,
+      { type: 'check_in_started' },
+      {
+        type: 'recovery_answer',
+        answer: {
+          format: SIM_RECOVERY_FORMAT,
+          countyId: 'pine',
+          applicationId: APP_ID,
+          outcome: 'recovered',
+          enrollmentCode: { code: LONG, expiresAt: AT },
+        },
+      },
+    );
+    assert.deepEqual(p.step === 'recovery_passkey' && p.code, { code: LONG, expiresAt: AT });
+    assert.ok(!JSON.stringify(p).includes(KEY.publicKey));
+    const wrong = run(p, {
+      type: 'recovery_enroll_failed',
+      error: new ApiError(400, 'passphrase_mismatch', 'That passphrase does not match this code'),
+    });
+    assert.deepEqual(wrong.step === 'recovery_passkey' && wrong.problem, {
+      kind: 'passphrase_mismatch',
+    });
+  });
+
+  it('describes a refused key and an out-of-date page', () => {
+    const c = run(atCheckIn(), { type: 'check_in_started' });
+    for (const [code, text] of [
+      [
+        'invalid_passphrase_key',
+        'The county could not use the passphrase key this page made. Reload the page and try again.',
+      ],
+      [
+        'long_code_not_accepted',
+        'This page is out of date for this registration. Reload the page and try again.',
+      ],
+    ] as const) {
+      const s = run(c, { type: 'apply_failed', error: new ApiError(400, code, 'x') });
+      assert.equal(s.step === 'check_in' && s.problem, text);
     }
   });
 });

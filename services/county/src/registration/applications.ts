@@ -5,8 +5,14 @@
 // year_not_current, retryable, while this county has not applied federal's year record yet; an
 // earlier one 409 registration_year_passed), and GET /applications/:id/registration tells the
 // applicant the year and whether the registration renewed an existing account (with its passkeys).
+//
+// The enrollment passphrase (DESIGN 5): an application may carry `passphraseKey`, the public half
+// of a key the browser derived from the voter's passphrase, with its salt and Argon2id parameters.
+// The county stores it (passphrase_keys) with the application and never sees the passphrase. The
+// answer does not change; codes issued for the registration then need a proof of the passphrase.
 import type { FastifyInstance } from 'fastify';
 import { b64uToBytes, randomBytes } from '@vs/crypto/ledger';
+import { isValidPassphrasePublicKey } from '@vs/crypto/passphrase';
 import {
   clientRateLimiter,
   enforceClientRateLimit,
@@ -17,6 +23,7 @@ import {
   VISITOR_TOTAL_LIMITS,
   withTransaction,
 } from '@vs/server-core';
+import { insertPassphraseKey } from '@vs/server-core/auth';
 import { readCurrentYear } from '@vs/server-core/lifecycle';
 import {
   ApplicationRequestSchema,
@@ -95,6 +102,20 @@ export function registerApplicationRoutes(
         `registration for ${body.registrationYear} has closed; this county is in ${year}`,
       );
     }
+    // The passphrase key: a canonical Ed25519 point of large order (the schema already bounded the
+    // KDF parameters and the salt length).
+    let passphrasePublicKey: Uint8Array | null = null;
+    if (body.passphraseKey !== undefined) {
+      const pk = b64uToBytes(body.passphraseKey.publicKey, 32);
+      if (!isValidPassphrasePublicKey(pk)) {
+        throw new HttpError(
+          400,
+          'invalid_passphrase_key',
+          'the passphrase key is not a valid Ed25519 public key',
+        );
+      }
+      passphrasePublicKey = pk;
+    }
     const id = newApplicationId();
     const token = randomBytes(32);
     const at = ctx.now();
@@ -110,6 +131,14 @@ export function registerApplicationRoutes(
           throw new HttpError(409, 'application_limit', limitText(year));
         }
       }
+      const passphraseKeyId =
+        passphrasePublicKey !== null && body.passphraseKey !== undefined
+          ? await insertPassphraseKey(client, {
+              publicKey: passphrasePublicKey,
+              kdf: body.passphraseKey.kdf,
+              now: at,
+            })
+          : null;
       await insertApplication(client, {
         id,
         countyId: ctx.tier.id,
@@ -117,6 +146,7 @@ export function registerApplicationRoutes(
         statusTokenHash: statusTokenHash(token),
         at,
         registrationYear: year,
+        passphraseKeyId,
       });
       await insertApplicationEvent(client, {
         applicationId: id,
@@ -127,7 +157,11 @@ export function registerApplicationRoutes(
         at,
       });
     });
-    ctx.log('info', 'application submitted', { applicationId: id, registrationYear: year });
+    ctx.log('info', 'application submitted', {
+      applicationId: id,
+      registrationYear: year,
+      passphrase: passphrasePublicKey !== null, // a boolean only: never the key or its salt
+    });
     void reply.code(201);
     return {
       applicationId: id,

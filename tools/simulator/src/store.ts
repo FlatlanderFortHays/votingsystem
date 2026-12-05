@@ -10,7 +10,8 @@
 // written back as v2 on the next write. Phase 5b (spec 8.7): cheats/<id>.json records each
 // Simulate cheating done on an election (method, tier, county, N, team, time, client tag) and
 // counts/<id>.json the Count job's summary with the simulator's own tally; nothing in them is
-// secret, but they live here too. The folder is 0700 and every file 0600, written atomically
+// secret, but they live here too. The enrollment passphrase: voters/<county>.json v2 may hold each
+// voter's `passphraseSeed` (a secret, the simulation's stand-in for a passphrase-derived key). The folder is 0700 and every file 0600, written atomically
 // (a temp file created with flag wx and mode 0600 in the same folder, then renamed); it is
 // gitignored and never printed. Errors name the path and the invalid fields only, never a value,
 // because the values are secrets.
@@ -166,6 +167,12 @@ export const SimVoterSchema = z
       .max(SIM_MAX_VOTERS_PER_COUNTY - 1),
     identityIndex: z.int(), // SIM_VOTER_IDENTITY_OFFSET + k: the identity is derived, not stored
     credential: PersistedCredentialSchema.nullable(),
+    // SECRET. The enrollment passphrase stand-in (simulation shortcut, DESIGN 20): a random 32-byte
+    // Ed25519 seed whose public key the voter registers with every application in place of a key
+    // derived from a passphrase, and with which it signs the county's enrollment challenge. Absent
+    // for a voter saved before the passphrase (it gets one at its next application); an older v2
+    // file loads unchanged.
+    passphraseSeed: B64u32Schema.optional(),
     registrations: z.array(SimRegistrationSchema).min(1).max(SIM_MAX_REGISTRATIONS),
   })
   .refine((v) => v.identityIndex === SIM_VOTER_IDENTITY_OFFSET + v.k, {

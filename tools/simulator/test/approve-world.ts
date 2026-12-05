@@ -3,7 +3,10 @@
 // enrollment-code, reject and recover-account, the public status check, and a stub federal that
 // only signs the simulator's admin in and answers GET /demo-year. A new application is, by default,
 // old enough for the unchecked fallback (SIM_AUTO_APPROVE.uncheckedApproveAfterMs): the deployed
-// site's path; `submittedAgoMs: 0` makes a fresh one that waits for its check-in.
+// site's path; `submittedAgoMs: 0` makes a fresh one that waits for its check-in. With `longCodes`
+// every application has a passphrase key (the new site's): its codes have 16 characters and live
+// 14 days, and are issued only to a request with `acceptLongCodes` (approve then answers no code,
+// enrollment-code and recover-account 409 long_code_not_accepted), as at the county.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { LightMyRequestResponse } from 'fastify';
@@ -35,14 +38,15 @@ import {
 
 export const NOW = new Date('2026-12-02T10:00:00.000Z');
 export const CODE_TTL_MS = 900_000;
+export const LONG_CODE_TTL_MS = 14 * 86_400_000;
 export const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 /** 32 bytes of `n`, base64url (a well-formed token, challenge or session). */
 export const b64 = (n: number): string => Buffer.alloc(32, n % 256).toString('base64url');
 /** A well-formed, distinct enrollment code per n. */
-export const codeFor = (n: number): string => {
+export const codeFor = (n: number, long = false): string => {
   let tail = '';
   for (let i = 0, v = n; i < 4; i++, v = Math.floor(v / 32)) tail = CROCKFORD[v % 32] + tail;
-  return `K7M2-QX9P-${tail}`;
+  return long ? `K7M2-QX9P-H3N8-${tail}` : `K7M2-QX9P-${tail}`;
 };
 export const plain = (i: IdentityInput): IdentityInput => {
   const out: Record<string, string> = {};
@@ -83,6 +87,10 @@ export class World {
   /** Every recover-account and reject request: application id and body. */
   readonly recoverCalls: { id: string; body: Record<string, unknown> }[] = [];
   readonly rejectCalls: { id: string; body: Record<string, unknown> }[] = [];
+  /** Every approve and enrollment-code request: application id, action and body. */
+  readonly actionCalls: { id: string; action: string; body: Record<string, unknown> }[] = [];
+  /** Every application has a passphrase key: 16-character, 14-day codes, only with the opt-in. */
+  longCodes = false;
   /** How GET /applications/:id/status fails per county: 'down' (503) or 'busy' (429). */
   readonly statusFail = new Map<string, 'down' | 'busy'>();
   #token = 100;
@@ -132,9 +140,10 @@ export class World {
   }
 
   issue(app: RegistrarApplication): { code: string; expiresAt: string; purpose: 'initial' } {
-    const code = codeFor(this.codes.length + 1);
+    const code = codeFor(this.codes.length + 1, this.longCodes);
     this.codes.push(code);
-    const expiresAt = new Date(this.clock.now().getTime() + CODE_TTL_MS).toISOString();
+    const ttl = this.longCodes ? LONG_CODE_TTL_MS : CODE_TTL_MS;
+    const expiresAt = new Date(this.clock.now().getTime() + ttl).toISOString();
     app.enrollment.activeCodeExpiresAt = expiresAt;
     return { code, expiresAt, purpose: 'initial' };
   }
@@ -273,16 +282,20 @@ export class World {
       const answer = this.recoverAnswer;
       if (typeof answer === 'object') return json(answer.status, { error: answer.error });
       if (app.status !== 'submitted') return json(409, { error: 'invalid_status' });
+      if (this.longCodes && body.acceptLongCodes !== true) {
+        return json(409, { error: 'long_code_not_accepted' });
+      }
       app.status = 'rejected';
       app.reason = 'duplicate_application';
       app.decidedAt = this.at();
       let enrollmentCode = null;
       if (answer !== 'revoked_held') {
-        const code = codeFor(this.codes.length + 1);
+        const code = codeFor(this.codes.length + 1, this.longCodes);
         this.codes.push(code);
+        const ttl = this.longCodes ? LONG_CODE_TTL_MS : CODE_TTL_MS;
         enrollmentCode = {
           code,
-          expiresAt: new Date(this.clock.now().getTime() + CODE_TTL_MS).toISOString(),
+          expiresAt: new Date(this.clock.now().getTime() + ttl).toISOString(),
           purpose: answer === 'recovered' ? 'recovery' : 'initial',
         };
       }
@@ -303,6 +316,8 @@ export class World {
         return json(404, { error: 'not_found' });
       }
       const app = entry.app;
+      this.actionCalls.push({ id: app.applicationId, action: action[2] ?? '', body });
+      const refusesLong = this.longCodes && body.acceptLongCodes !== true;
       if (action[2] === 'approve') {
         if (mode === 'approve_503') return json(503, { error: 'state_unavailable' });
         if (mode === 'approve_401') return json(401, { error: 'unauthenticated' });
@@ -310,12 +325,13 @@ export class World {
         app.status = this.approveResult;
         app.decidedAt = this.at();
         app.updatedAt = this.at();
-        const code = app.status === 'registered' ? this.issue(app) : null;
+        const code = app.status === 'registered' && !refusesLong ? this.issue(app) : null;
         return json(200, { application: app, enrollmentCode: code, stateContacted: true });
       }
       if (app.status !== 'registered' || app.enrollment.activePasskeys > 0) {
         return json(409, { error: 'not_registered' });
       }
+      if (refusesLong) return json(409, { error: 'long_code_not_accepted' });
       return json(200, {
         application: app,
         enrollmentCode: this.issue(app),

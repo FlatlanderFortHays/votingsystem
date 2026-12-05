@@ -544,7 +544,11 @@ describe('Phase 5a calls', () => {
     const { fetch, calls } = mockFetch(() => json(200, answer));
     assert.deepEqual(await createSimClient({ target: DEV, fetch }).recoveryCheckIn(HANDLE), answer);
     assert.equal(calls[0]?.url, '/sim/recovery-check-in');
-    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), HANDLE);
+    // The enrollment passphrase: this page can show a 16-character recovery code.
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), {
+      ...HANDLE,
+      acceptLongCodes: true,
+    });
     // revoked_held never carries a code; the others always do.
     for (const bad of [
       { ...answer, outcome: 'revoked_held' },
@@ -802,10 +806,36 @@ describe('my-code and staff grants', () => {
     assert.deepEqual(await sim.myCode(req), answer);
     assert.equal(calls[0]?.url, `${ORIGIN}/sim/my-code`);
     assert.equal(calls[0]?.init.method, 'POST');
-    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), req);
+    // The enrollment passphrase: this page can show a 16-character code.
+    assert.deepEqual(JSON.parse(calls[0]?.init.body as string), {
+      ...req,
+      acceptLongCodes: true,
+    });
     assert.ok(!calls[0]?.url.includes(STATUS_TOKEN));
     const headers = calls[0]?.init.headers as Record<string, string>;
     assert.equal(headers.authorization, undefined);
+    // review PP-1: the code that just failed travels only in the body, when known.
+    await sim.myCode({ ...req, failedCode: 'K7M2-QX9P-H3N8-0001' });
+    assert.deepEqual(JSON.parse(calls[1]?.init.body as string), {
+      ...req,
+      acceptLongCodes: true,
+      failedCode: 'K7M2-QX9P-H3N8-0001',
+    });
+    assert.ok(!calls[1]?.url.includes('K7M2'));
+  });
+
+  it('parses a 16-character code (a registration with a passphrase) and its 14 days', async () => {
+    const long = myCodeAnswer({
+      enrollmentCode: { code: 'ABCD-EFGH-JKMN-PQRS', expiresAt: '2026-12-18T12:00:00.000Z' },
+    });
+    const { fetch } = mockFetch(() => json(200, long));
+    const req = { countyId: 'pine', applicationId: APP_ID, statusToken: STATUS_TOKEN };
+    assert.deepEqual(await createSimClient({ target: DEV, fetch }).myCode(req), long);
+    for (const code of ['ABCD-EFGH-JKMN-PQR', 'ABCD-EFGH-JKMN-PQRS-TVWX']) {
+      const bad = myCodeAnswer({ enrollmentCode: { code, expiresAt: AT } });
+      const { fetch: f } = mockFetch(() => json(200, bad));
+      await assert.rejects(createSimClient({ target: DEV, fetch: f }).myCode(req), ApiError);
+    }
   });
 
   it('accepts "no code waiting" and refuses a code for an unregistered application', async () => {

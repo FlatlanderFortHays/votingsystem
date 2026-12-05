@@ -67,7 +67,7 @@ describe('AuthService API', { skip: underHarness() ? false : 'run through npm te
     assert.equal(gone.rowCount, 0);
   });
 
-  it('issueEnrollmentCode: display format, TTL, stored only as a tagged hash', async () => {
+  it('issueEnrollmentCode: display format, TTL, stored only as a keyed hash (v2)', async () => {
     const { principalId, code, expiresAt } = await newPrincipalWithCode(h);
     assert.ok(EnrollmentCodeSchema.safeParse(code).success, code);
     assert.equal(expiresAt.getTime(), h.clock.ms + 15 * 60_000);
@@ -78,8 +78,14 @@ describe('AuthService API', { skip: underHarness() ? false : 'run through npm te
     assert.equal(rows.length, 1);
     const row = rows[0] as Record<string, unknown>;
     const canonical = code.replace(/-/g, '');
-    const expected = sha256(concatBytes(lpUtf8(HASH_TAGS.enrollmentCode), utf8Encode(canonical)));
+    // v2: HMAC-SHA256 under the tier's code-hash key; the unkeyed v1 hash does not match it.
+    const expected = h.identity.enrollmentCodeHash(canonical);
     assert.ok(equalBytes(Uint8Array.from(row.code_hash as Buffer), expected));
+    const v1 = sha256(concatBytes(lpUtf8(HASH_TAGS.enrollmentCode), utf8Encode(canonical)));
+    assert.ok(!equalBytes(Uint8Array.from(row.code_hash as Buffer), v1));
+    assert.equal(row.code_hash_version, 2);
+    assert.equal(row.passphrase_key_id, null);
+    assert.equal(row.proof_failures, 0);
     assert.equal(row.purpose, 'initial');
     assert.equal(row.attempts, 0);
     for (const value of Object.values(row)) {

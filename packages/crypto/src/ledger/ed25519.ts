@@ -11,6 +11,9 @@ export const SIG_TAGS = {
   electionState: 'vs/sig/election-state/v1',
   demoYear: 'vs/sig/demo-year/v1', // Phase 5a: federal's "Start next year" record
   countBasis: 'vs/sig/count-basis/v1', // Phase 5b: federal's count basis
+  // The enrollment passphrase: a voter's passphrase key (not a tier key) signs the county's
+  // one-time challenge (@vs/crypto/passphrase enrollProofPayload).
+  enrollProof: 'vs/sig/enroll-proof/v1',
 } as const;
 export type SigTag = (typeof SIG_TAGS)[keyof typeof SIG_TAGS];
 

@@ -91,7 +91,8 @@ describe(
         reason: 'dmv_no_match',
         decided_at: T1,
       });
-      assert.deepEqual(await migrate(), ['0104_registration_year']);
+      // Up to 0104 only (later migrations, e.g. 0105_passphrase, are not this test's subject).
+      assert.deepEqual(await migrate('0104_registration_year'), ['0104_registration_year']);
     });
     after(async () => {
       await app?.end();

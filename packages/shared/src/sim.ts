@@ -255,11 +255,27 @@ export const SimMyCodeRequestSchema = z.strictObject({
   countyId: TierIdSchema,
   applicationId: UuidSchema,
   statusToken: StatusTokenSchema,
+  // New, optional: the page can show a 16-character code (a registration with a passphrase). The
+  // old site never sends it, so it is never given one.
+  acceptLongCodes: z.literal(true).optional(),
+  // New, optional (review PP-1): the code this page saw fail (used up, cancelled after 5 wrong
+  // passphrases, or expired). A held code equal to it is dropped and a new one requested, even when
+  // the county's registrar queue no longer shows the application. Never logged or stored.
+  failedCode: EnrollmentCodeSchema.optional(),
 });
 /** POST /sim/check-in: the wizard's "DMV check-in (simulated)" step, proved by the status token. */
-export const SimCheckInRequestSchema = SimMyCodeRequestSchema;
+export const SimCheckInRequestSchema = z.strictObject({
+  countyId: TierIdSchema,
+  applicationId: UuidSchema,
+  statusToken: StatusTokenSchema,
+});
 /** POST /sim/recovery-check-in ("Lost your passkey?"): a fresh application re-proves the details. */
-export const SimRecoveryCheckInRequestSchema = SimMyCodeRequestSchema;
+export const SimRecoveryCheckInRequestSchema = z.strictObject({
+  countyId: TierIdSchema,
+  applicationId: UuidSchema,
+  statusToken: StatusTokenSchema,
+  acceptLongCodes: z.literal(true).optional(), // forwarded to recover-account only when sent
+});
 
 // ---- job results ----
 

@@ -156,10 +156,16 @@ export function createSimClient(options: SimClientOptions) {
     if (origin === null) return Promise.reject(new SimUnavailableError());
     return sendJson(fetchFn, `${origin}${path}`, opts, schema);
   };
-  const handle = (req: SimMyCodeRequest): Record<string, unknown> => ({
+  const handle = (req: SimCheckInRequest): Record<string, unknown> => ({
     countyId: req.countyId,
     applicationId: req.applicationId,
     statusToken: req.statusToken,
+  });
+  // The enrollment passphrase: this page can show a 16-character code (a registration with a
+  // passphrase). The old site never sends it, so the simulator never gives it one.
+  const longCodes = (req: SimCheckInRequest): Record<string, unknown> => ({
+    ...handle(req),
+    acceptLongCodes: true,
   });
   const register = (request: SimRegisterRequest = {}): Promise<SimJobView> => {
     const body: Record<string, unknown> = {};
@@ -243,10 +249,14 @@ export function createSimClient(options: SimClientOptions) {
     /**
      * POST /sim/my-code: the enrollment code the simulator holds for this browser's own
      * application. The status token travels only in the JSON body (the simulator has the county
-     * verify it), never in a URL. The answer is shown once and never stored.
+     * verify it), never in a URL. The answer is shown once and never stored. `failedCode`: the
+     * code this page saw fail, so the simulator drops it if it still holds it and asks for a new
+     * one (review PP-1); sent only in the body.
      */
     myCode(req: SimMyCodeRequest): Promise<SimMyCodeResponse> {
-      return call(SIM_PATHS.myCode, { method: 'POST', body: handle(req) }, SimMyCodeResponseSchema);
+      const body = longCodes(req);
+      if (req.failedCode !== undefined) body.failedCode = req.failedCode;
+      return call(SIM_PATHS.myCode, { method: 'POST', body }, SimMyCodeResponseSchema);
     },
     /** POST /sim/check-in: the wizard's "DMV check-in (simulated)", proved by the status token. */
     checkIn(req: SimCheckInRequest): Promise<SimCheckInResponse> {
@@ -264,7 +274,7 @@ export function createSimClient(options: SimClientOptions) {
     recoveryCheckIn(req: SimRecoveryCheckInRequest): Promise<SimRecoveryResponse> {
       return call(
         SIM_PATHS.recoveryCheckIn,
-        { method: 'POST', body: handle(req) },
+        { method: 'POST', body: longCodes(req) },
         SimRecoveryResponseSchema,
       );
     },

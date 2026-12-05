@@ -5,6 +5,7 @@ import type { EnrollmentPurpose, PrincipalRole } from '@vs/shared';
 import type { PoolClient, Queryable } from '../db.js';
 import type { TierContext } from '../extension.js';
 import type {
+  AuthHooks,
   AuthService,
   IssuedEnrollmentCode,
   PrincipalSummary,
@@ -13,6 +14,7 @@ import type {
 import {
   ENROLLMENT_CODE_MAX_ATTEMPTS,
   insertEnrollmentCode,
+  MAILED_CODE_TTL_MS,
   ROLE_FOR_PURPOSE,
   supersedeOpenCodes,
 } from './enrollment-codes.js';
@@ -20,7 +22,11 @@ import { insertPrincipal, isUuid, loadPrincipal } from './principals.js';
 import { createAuthRoutes } from './routes.js';
 import { resolveSession, revokePrincipalSessions } from './sessions.js';
 
-export function createAuthService(ctx: TierContext): AuthService {
+/**
+ * `hooks` (optional): the tier's callbacks, e.g. the county's application event when a code is
+ * cancelled after too many wrong passphrases. Federal passes none.
+ */
+export function createAuthService(ctx: TierContext, hooks: AuthHooks = {}): AuthService {
   async function requireSession(
     request: FastifyRequest,
     roles: readonly PrincipalRole[],
@@ -44,10 +50,14 @@ export function createAuthService(ctx: TierContext): AuthService {
 
   async function issueEnrollmentCode(
     client: PoolClient,
-    input: { principalId: string; purpose: EnrollmentPurpose },
+    input: { principalId: string; purpose: EnrollmentPurpose; passphraseKeyId?: string | null },
   ): Promise<IssuedEnrollmentCode> {
     const requiredRole = ROLE_FOR_PURPOSE[input.purpose];
     if (requiredRole === undefined) throw new Error(`unknown enrollment purpose ${input.purpose}`);
+    const passphraseKeyId = input.passphraseKeyId ?? null;
+    if (passphraseKeyId !== null && input.purpose !== 'initial' && input.purpose !== 'recovery') {
+      throw new Error(`issueEnrollmentCode: a ${input.purpose} code cannot need a passphrase`);
+    }
     const principal = await loadPrincipal(client, input.principalId, true);
     if (!principal || principal.countyId !== ctx.tier.id) {
       throw new Error('issueEnrollmentCode: unknown principal');
@@ -58,11 +68,15 @@ export function createAuthService(ctx: TierContext): AuthService {
         `issueEnrollmentCode: a ${input.purpose} code needs a ${requiredRole}, not a ${principal.role}`,
       );
     }
+    // With a passphrase key the code is a mailed letter (16 characters, 14 days); without one it
+    // is handed over (12 characters, env.enrollmentCodeTtlMs). Both are stored keyed (v2).
     return insertEnrollmentCode(client, {
       principalId: principal.id,
       purpose: input.purpose,
       now: ctx.now(),
-      ttlMs: ctx.env.enrollmentCodeTtlMs,
+      ttlMs: passphraseKeyId !== null ? MAILED_CODE_TTL_MS : ctx.env.enrollmentCodeTtlMs,
+      hasher: ctx.identity,
+      passphraseKeyId,
     });
   }
 
@@ -143,7 +157,7 @@ export function createAuthService(ctx: TierContext): AuthService {
   }
 
   return {
-    extension: createAuthRoutes(ctx, requireSession),
+    extension: createAuthRoutes(ctx, requireSession, hooks),
     requireSession,
     createPrincipal,
     issueEnrollmentCode,
